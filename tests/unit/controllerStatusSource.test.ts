@@ -15,7 +15,7 @@ it.each([0, Infinity, Number.MAX_SAFE_INTEGER + 1])('keeps known work visible wh
     } }),
     refTitle: async () => null,
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
   try {
@@ -32,7 +32,7 @@ it.each(['Issue title', ''])('accepts only the required flow facts and a title s
     } }),
     refTitle: async () => title,
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
   try {
@@ -49,7 +49,7 @@ it('keeps publishing the work when a title or branch read throws before returnin
     } }),
     refTitle: () => { throw new Error('title read failed'); },
     branch: () => { throw new Error('branch read failed'); },
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
   try {
@@ -68,7 +68,7 @@ it('keeps delivering the work to every subscriber when one subscriber throws', a
     } }),
     refTitle: () => new Promise(resolve => { resolveTitle = resolve; }),
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   source.subscribe(work => { if (work.title === 'Fix the login redirect') throw new Error('subscriber broke'); });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
@@ -89,7 +89,7 @@ it('gives each status subscriber its own snapshot, including late subscribers', 
     } }),
     refTitle: async () => null,
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   source.subscribe(work => { work.attention?.reasons.push('Subscriber edit'); });
   let observed: ControllerWorkStatus | undefined;
   source.subscribe(work => { observed = work; });
@@ -109,7 +109,7 @@ it('publishes the latest loop message beside the flow\'s own error, and none whe
     } }),
     refTitle: async () => null,
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
   try {
@@ -132,7 +132,7 @@ function stepSource(initial: { step: string; loop: string; message: ControllerLo
     },
     refTitle: async () => null,
     branch: async () => null,
-  }, { branchRefreshMs: 1_000 });
+  }, { branchRefreshMs: 1_000, refreshMs: 300_000 });
   let shown: ControllerWorkStatus | undefined;
   source.subscribe(work => { shown = work; });
   source.refresh();
@@ -263,7 +263,7 @@ function identitySource(initial: { repoKey?: string; refs?: Refs; userTitle?: st
     } }),
     refTitle: (repoKey, kind, number) => new Promise(resolve => { titleRequests.push({ repoKey, kind, number, resolve }); }),
     branch: repoKey => new Promise((resolve, reject) => { branchRequests.push({ repoKey, resolve, reject }); }),
-  }, { branchRefreshMs });
+  }, { branchRefreshMs, refreshMs: 300_000 });
   sources.push(source);
   const seen: ControllerWorkStatus[] = [];
   let shown: ControllerWorkStatus | undefined;
@@ -496,5 +496,62 @@ describe('the branch a terminal reports', () => {
     timePasses();
     await flushPromises();
     expect(branchRequests).toHaveLength(2);
+  });
+});
+
+describe('the work a terminal reports while nothing announces a change', () => {
+  const REFRESH_MS = 10_000;
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function quietSource() {
+    const now = { step: 'first' };
+    let reads = 0;
+    const source = createControllerStatus({
+      current: () => {
+        reads += 1;
+        return { repoKey: '/repo', flowName: 'delivery', activity: { activity: 'quiet' }, loopMessage: null, view: {
+          stepName: now.step, status: 'in_progress', runStarted: 'started',
+        } };
+      },
+      refTitle: async () => null,
+      branch: async () => null,
+    }, { branchRefreshMs: 300_000, refreshMs: REFRESH_MS });
+    sources.push(source);
+    let shown: ControllerWorkStatus | undefined;
+    source.subscribe(work => { shown = work; });
+    source.refresh();
+    return { now, source, step: () => (shown?.flow.availability === 'known' ? shown.flow.step : undefined), reads: () => reads };
+  }
+
+  it('is not read again before the re-read interval has passed', () => {
+    const { reads } = quietSource();
+    const before = reads();
+    vi.advanceTimersByTime(REFRESH_MS - 1_000);
+    expect(reads()).toBe(before);
+  });
+
+  it('picks up a change nothing announced once the re-read interval passes, and not before', () => {
+    const { now, step } = quietSource();
+    now.step = 'second';
+    vi.advanceTimersByTime(REFRESH_MS - 1);
+    expect(step()).toBe('first');
+    vi.advanceTimersByTime(1);
+    expect(step()).toBe('second');
+  });
+
+  it('shows an announced change at once, without waiting for the re-read', () => {
+    const { now, source, step } = quietSource();
+    now.step = 'second';
+    source.refresh();
+    expect(step()).toBe('second');
+  });
+
+  it('is not read again once the status source is disposed', () => {
+    const { source, reads } = quietSource();
+    source.dispose();
+    const before = reads();
+    vi.advanceTimersByTime(REFRESH_MS * 3);
+    expect(reads()).toBe(before);
   });
 });

@@ -2,6 +2,9 @@
 
 // §27.9.1 N9b.5(e)
 export const AUTO_GATE_DECISION_DEFAULT_MS = 300_000;
+// Controller status refreshes on each change the terminal makes; this re-read only catches changes made on disk by
+// something else. A sub-second value re-loads the whole flow definition that often in every open window.
+export const CONTROLLER_STATUS_REFRESH_DEFAULT_MS = 10_000;
 // The largest delay `setTimeout` honours; a larger one fires at once.
 const TIMER_MAX_MS = 2_147_483_647;
 
@@ -41,6 +44,7 @@ export interface RuntimeConfig {
   startupExitGraceMs: number;
   shellQuitGraceMs: number;
   branchRefreshMs: number;
+  controllerStatusRefreshMs: number;
   autoGateDecisionMs: number;
   waitingLookupTimeoutMs: number;
   agentWaitMs: number;
@@ -85,6 +89,7 @@ export function resolveRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     startupExitGraceMs: posInt(env.APP_STARTUP_EXIT_GRACE_MS, DEFAULTS.startupExitGraceMs),
     shellQuitGraceMs: timerMs(env.APP_SHELL_QUIT_GRACE_MS, DEFAULTS.shellQuitGraceMs),
     branchRefreshMs: timerMs(env.APP_BRANCH_REFRESH_MS, DEFAULTS.branchRefreshMs),
+    controllerStatusRefreshMs: timerMs(env.APP_CONTROLLER_STATUS_REFRESH_MS, CONTROLLER_STATUS_REFRESH_DEFAULT_MS),
     autoGateDecisionMs: timerMs(env.APP_AUTO_GATE_DECISION_MS, AUTO_GATE_DECISION_DEFAULT_MS),
     waitingLookupTimeoutMs: timerMs(env.APP_WAITING_LOOKUP_TIMEOUT_MS, DEFAULTS.waitingLookupTimeoutMs),
     agentWaitMs: timerMs(env.APP_AGENT_WAIT_MS, DEFAULTS.agentWaitMs),

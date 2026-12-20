@@ -392,7 +392,10 @@ async function createWindow(): Promise<void> {
   let deliverMcpTodos: () => void = () => {};
   let notifyInjectable: () => void = () => {};
   let pushAgentState: () => void = () => {};
-  const pushFlowChanged = (): void => send(CH.flowOnStateChanged, { sessionId: SESSION_ID });
+  const pushFlowChanged = (): void => {
+    send(CH.flowOnStateChanged, { sessionId: SESSION_ID });
+    refreshControllerStatus();
+  };
 
   // Hold early PTY output until the renderer registers its pty:data listener (§8.1).
   const outputGate = createOutputGate((data) => send(CH.ptyData, { sessionId: SESSION_ID, data }));
@@ -1202,17 +1205,15 @@ async function createWindow(): Promise<void> {
     },
     refTitle: async (repoKey, kind, number) => (await createGithubRefs()(repoKey, kind, number))?.title ?? null,
     branch: repoKey => readBranchLabel(repoKey),
-  }, { branchRefreshMs: config.branchRefreshMs });
+  }, { branchRefreshMs: config.branchRefreshMs, refreshMs: config.controllerStatusRefreshMs });
   controllerStatus.subscribe(work => {
     currentWork = work;
     for (const listener of statusListeners) listener(work);
   });
   refreshControllerStatus = () => controllerStatus.refresh();
   const stopStatusCwd = cwdTracker.onChange(() => controllerStatus.refresh());
-  const statusTimer = setInterval(() => controllerStatus.refresh(), 250);
   controllerStatus.refresh();
   win.once('closed', () => {
-    clearInterval(statusTimer);
     stopStatusCwd();
     controllerStatus.dispose();
     statusListeners.clear();
@@ -1224,6 +1225,7 @@ async function createWindow(): Promise<void> {
     // §25.5: every view computation observes the loop mirror, so a §27 loop advance is recorded whether it
     // was fired from the strip or reconstructed on a state re-pull.
     audit.recordLoop(repoKey, view.loop ?? null);
+    refreshControllerStatus();
     return tokenMeter.withTokens(repoKey, view);
   };
   // todoTemplate:instantiate (§6/§4.1): add a named template's items to the repo's todo list; a

@@ -65,7 +65,7 @@ function createLatestRead<T>(what: string, initial: T, failed: T, settled: () =>
   };
 }
 
-export function createControllerStatus(source: ControllerStatusSource, { branchRefreshMs }: { branchRefreshMs: number }): {
+export function createControllerStatus(source: ControllerStatusSource, { branchRefreshMs, refreshMs }: { branchRefreshMs: number; refreshMs: number }): {
   refresh(): void;
   /** Each delivery is a detached value owned by the subscriber. */
   subscribe(listener: (work: ControllerWorkStatus) => void): () => void;
@@ -147,9 +147,11 @@ export function createControllerStatus(source: ControllerStatusSource, { branchR
   };
   const branchTimer = setInterval(() => refresh(true), branchRefreshMs);
   branchTimer.unref?.();
+  const refreshTimer = setInterval(() => refresh(), refreshMs);
+  refreshTimer.unref?.();
   return {
     refresh: () => refresh(),
     subscribe(listener) { listeners.add(listener); listener(structuredClone(work)); return () => { listeners.delete(listener); }; },
-    dispose() { alive = false; clearInterval(branchTimer); listeners.clear(); ticketTitle.forget(); prTitle.forget(); branch.forget(); },
+    dispose() { alive = false; clearInterval(branchTimer); clearInterval(refreshTimer); listeners.clear(); ticketTitle.forget(); prTitle.forget(); branch.forget(); },
   };
 }
