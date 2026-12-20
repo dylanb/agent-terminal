@@ -96,3 +96,27 @@ test('hidden terminal flow changes reach the controller including source dispatc
     await expect(cardLocator(controller.page, repo)).toContainText('Measure', { timeout: STATUS_BUDGET_MS });
   } finally { await h.dispose(); }
 });
+
+test('flow changes reach the controller without the periodic re-read', { tag: '@ownapp' }, async () => {
+  test.setTimeout(120_000);
+  const h = await createControllerDesktopHarness();
+  const repo = h.fixture.repositories[0];
+  try {
+    mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+    seedTrustedFlow(h.fixture.home, repo, 'evented-flow', autoGateFlowYaml([{ id: 'draft', kind: 'manual' }, { id: 'polish', kind: 'manual' }], 'evented-flow'));
+    writeFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'step: draft\nstatus: not_started\n');
+    h.fixture.env.APP_CONTROLLER_STATUS_REFRESH_MS = '2147483647';
+    const controller = await h.launch(controllerTarget, h.fixture.nonGit);
+    const terminal = await h.launch(terminalTarget, repo);
+    const pane = cardLocator(controller.page, repo);
+    const control = terminal.page.locator('#flow-strip .flow-control');
+    await expect(control).toHaveText('Start');
+    await expect(statusRowLocator(pane)).toHaveText(STAGE_STATUS.unassigned, { timeout: STATUS_BUDGET_MS });
+    await control.click();
+    await expect(control).toHaveText('Advance');
+    await expect(statusRowLocator(pane)).toHaveText(STAGE_STATUS.assigned, { timeout: STATUS_BUDGET_MS });
+    await control.click();
+    await expect(terminal.page.locator('#flow-strip')).toContainText('Polish');
+    await expect(pane).toContainText('Polish', { timeout: STATUS_BUDGET_MS });
+  } finally { await h.dispose(); }
+});

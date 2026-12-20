@@ -36,6 +36,13 @@ describe('resolveRuntimeConfig (§15.7 — env-overridable per-agent profile sea
     expect(resolveRuntimeConfig({ APP_BRANCH_REFRESH_MS: '0' }).branchRefreshMs).toBe(300_000);
   });
 
+  it('defaults the controller status re-read to ten seconds and parses a valid override, falling back on garbage', () => {
+    expect(resolveRuntimeConfig({}).controllerStatusRefreshMs).toBe(10_000);
+    expect(resolveRuntimeConfig({ APP_CONTROLLER_STATUS_REFRESH_MS: '60000' }).controllerStatusRefreshMs).toBe(60_000);
+    expect(resolveRuntimeConfig({ APP_CONTROLLER_STATUS_REFRESH_MS: 'nope' }).controllerStatusRefreshMs).toBe(10_000);
+    expect(resolveRuntimeConfig({ APP_CONTROLLER_STATUS_REFRESH_MS: '0' }).controllerStatusRefreshMs).toBe(10_000);
+  });
+
   it('defaults the wait for an agent to reach the prompt to sixty seconds and parses a valid override', () => {
     expect(resolveRuntimeConfig({}).agentWaitMs).toBe(60_000);
     expect(resolveRuntimeConfig({ APP_AGENT_WAIT_MS: '5000' }).agentWaitMs).toBe(5000);

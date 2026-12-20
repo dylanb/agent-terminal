@@ -1,3 +1,7 @@
+## #340 — controller status no longer polls (2026-12-19)
+
+§23.6: a terminal re-read its controller status four times a second, loading and validating its flow definition from disk each time, so every idle window used most of a CPU core. It now publishes on each change it makes or observes and re-reads the status only every `APP_CONTROLLER_STATUS_REFRESH_MS` (default 10000 ms, ten seconds, operator decision). A change made on disk by something other than the terminal can therefore take up to that interval to appear on the card, the second exception to §23.6's two-second publication beside the branch re-read. No IPC or protocol change.
+
 ## Reviewer cleanup and non-elevated permission repairs
 
 §18.1 and §27.4 (#279, operator decision 2026-11-20): stop generating privileged ownership-transfer repairs for mutable paths; same-owner commands explicitly run without elevation, while cross-owner access is referred for owner/administrator assessment. Whole-flow updates retire obsolete generated reviewers, retain other steps’ reviewers and require session restart after removals. Terminate and failed-install Cancel remove generated reviewers, preserving unrelated files and surfacing cleanup failures. Already-running agent sessions must restart to unload deleted reviewers.
