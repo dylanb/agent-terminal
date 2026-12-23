@@ -1,3 +1,4 @@
+import type { PolishPolicy, SelfCheck } from '../shared/engineCapabilities/loop';
 // The §27 (app-namespace) loop engine — the WRITE half of the coexistence seam (§27.15). On entry to an
 // `app` flow step it runs the def's declared context boundary, injects the composed work prompt once through
 // the §9.3 injector when injectable (§27.2), and gates the work turn's completion on the turn-keyed done-file
@@ -19,10 +20,10 @@
 import path from 'node:path';
 import { reviewerFix } from './reviewerPlacement';
 import { createTurnRunner, type HostedAgentState, type PrecomputedGate, type TurnRunner } from './loopOrchestrator';
-import { decisionOutput, type ArtifactBinding, type LoopDefV2, type LoopDefV2Result, type PolishPolicy, type SelfCheck } from './loopDefV2';
+import { decisionOutput, type ArtifactBinding, type LoopDefV2, type LoopDefV2Result } from './loopDefV2';
 import { sectionFile, type SectionedReport } from './reportSections';
 import type { LifecycleTerminateResult } from './flowLifecycle';
-import { artifactWellFormed, boundaryCommand, checkpointCompactCommand, completionArtifact, completionMarker, composeAppWorkPrompt, composeGoalCommand, goalProgressLines, sliceArtifact, type DecisionPrompt, type ReportSectionTarget } from './appWorkTurn';
+import { artifactWellFormed, boundaryCommand, checkpointCompactCommand, completionArtifact, composeAppWorkPrompt, composeGoalCommand, goalProgressLines, sliceArtifact, type DecisionPrompt, type ReportSectionTarget } from './appWorkTurn';
 import { goalLegEnd, type GoalProgress } from '../shared/goalProgress';
 import type { LoopCompletionPredicates } from './loopCompletionPredicates';
 import { GREEN_COMPLETING_OUTCOME, REFACTOR_COMPLETING_OUTCOME } from '../shared/phaseOutcome';
@@ -34,7 +35,7 @@ import type { ArtifactCheck } from './artifactCheck';
 import { composeConsolidatePrompt, composeVerdictRepairPrompt, lastTwoReportRounds, preConsolidateBoundaryCommand } from './consolidateTurn';
 import { errMsg } from './errno';
 import { clearTurnDone } from './turnDoneFile';
-import { TURN_DONE_FILENAME } from '../shared/loopTurn';
+import { completionMarker, composeTurnKey, CONSOLIDATE_TURN_PREFIX, REVIEW_TURN_PREFIX } from '../shared/loopTurn';
 import type { AdoptedRunRefs } from '../shared/currentTicket';
 import type { TicketRef } from '../shared/appBootstrap';
 import { failedReviewers, roundReportProblems, unloadedReviewers } from '../shared/roundReport';
@@ -42,18 +43,14 @@ import { consolidatorOutputProblems, parseConsolidatorOutput, verdictCarriesReas
 import { chainedTransitionAuditCmd, consolidateAuditCmd, reviewRoundAuditCmd } from '../shared/audit';
 import { sliceBriefReader, type SliceBriefDelivery } from './sliceBriefReader';
 import { baselineForBranch, clearGoalSessionFiles, phaseOutputFile, clearInterrupt, goalNotesRel, goalProgressFile, goalProgressRel, goalRefactorResultFile, goalRefactorResultRel, newGoalSession, goalPromptRel, readAppLoopState, readArmedInterrupt, writeGoalPrompt, type AppLoopRunState, type PhaseBaseline, type SliceBrief } from './appLoopState';
-import { APP_LOOP_DIR_SEGMENTS } from './appLoopPaths';
+import { APP_DONE_REL_PATH, APP_LOOP_DIR_SEGMENTS } from './appLoopPaths';
 import type { GitBranchRead } from './gitBranch';
 import type { AutoGate, GateCause } from './autoGate';
 import type { AgentKind } from '../shared/agentKind';
 
 /** The §27 done-file lives in the §27 loop area, disjoint from the retired engine's `.agent-loop/` (AC10 separation). */
 const APP_TURN_DONE_SUBDIR = path.join(...APP_LOOP_DIR_SEGMENTS);
-const APP_DONE_REL_PATH = APP_LOOP_DIR_SEGMENTS.join('/') + '/' + TURN_DONE_FILENAME;
 
-const WORK_TURN_PREFIX = 'work-';
-const REVIEW_TURN_PREFIX = 'review-';
-const CONSOLIDATE_TURN_PREFIX = 'consolidate-';
 /** The first review-and-fix round; the consolidator's `another round` verdict advances it (§27.6). */
 const FIRST_ROUND = 1;
 
@@ -547,7 +544,7 @@ function activeTurnFor(
     repoDir,
     loopName,
     stepId,
-    turnKey: `${WORK_TURN_PREFIX}${stepId}`,
+    turnKey: composeTurnKey('work', stepId),
     recipePath: def.work.recipe,
     ...(def.brief !== undefined ? { briefPath: def.brief } : {}),
     boundaryCmd: entryBoundaryCommand(def),
@@ -1492,7 +1489,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       repoDir: ctx.repoDir,
       loopName: ctx.loopName,
       stepId: ctx.stepId,
-      turnKey: `${REVIEW_TURN_PREFIX}${ctx.stepId}`,
+      turnKey: composeTurnKey('review', ctx.stepId),
       boundaryCmd: preReviewBoundaryCommand(r.def),
       round,
       reviewers,
@@ -1523,7 +1520,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       return;
     }
     const reason = 'cannot resolve the review round (def or report location unresolvable)';
-    active = { ...unresolvedReviewTurn({ ...ctx, turnKey: `${REVIEW_TURN_PREFIX}${ctx.stepId}`, round }), ...(chosenRoster ? { chosenRoster } : {}), ...(feedback !== undefined ? { feedback } : {}) };
+    active = { ...unresolvedReviewTurn({ ...ctx, turnKey: composeTurnKey('review', ctx.stepId), round }), ...(chosenRoster ? { chosenRoster } : {}), ...(feedback !== undefined ? { feedback } : {}) };
     setLiveError('turn-error', reason, round);
     persist('error', reason);
     deps.audit(ctx.repoDir, reviewRoundAuditCmd('error', round, reason), 1);
@@ -1544,7 +1541,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       repoDir: ctx.repoDir,
       loopName: ctx.loopName,
       stepId: ctx.stepId,
-      turnKey: `${CONSOLIDATE_TURN_PREFIX}${ctx.stepId}`,
+      turnKey: composeTurnKey('consolidate', ctx.stepId),
       boundaryCmd: preConsolidateBoundaryCommand(r.def),
       round,
       catalog: catalogPersonas(r.def),
@@ -1570,7 +1567,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       return;
     }
     const reason = 'cannot resolve the consolidator turn (def, report, or output location unresolvable)';
-    active = unresolvedConsolidateTurn({ ...ctx, turnKey: `${CONSOLIDATE_TURN_PREFIX}${ctx.stepId}`, round: review.round });
+    active = unresolvedConsolidateTurn({ ...ctx, turnKey: composeTurnKey('consolidate', ctx.stepId), round: review.round });
     setLiveError('turn-error', reason, review.round);
     persist('error', reason);
     deps.audit(ctx.repoDir, consolidateAuditCmd('error', review.round, reason), 1);

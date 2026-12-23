@@ -236,7 +236,41 @@ const EXPECTED_RESULTS_FIXTURES = [
   'tests/helpers/controllerCardOrderFixture.ts',
   'tests/helpers/tokenCountsUi.ts',
   'tests/helpers/tokenFormatFixture.ts',
+  'tests/helpers/engineCapabilityOracle.ts',
 ];
+
+const ONE_OF_MESSAGE =
+  'Check a value against a closed list with isOneOf from src/shared/oneOf.ts, never a hand-written includes (CODE-STANDARDS.md § Closed lists).';
+const ONE_OF = [
+  "CallExpression[callee.property.name='includes'][callee.object.type='TSAsExpression']",
+  "CallExpression[callee.property.name='includes'][callee.object.name=/^[A-Z][A-Z0-9_]*$/]",
+].map((selector) => ({ selector, message: ONE_OF_MESSAGE }));
+
+const ENGINE_GUIDE_PURE_MESSAGE =
+  'The engine guide is generated pure and deterministic: it renders only its descriptor and the constants it is handed, so every build writes the same bytes. No file system, environment, clock, randomness or engine module.';
+const ENGINE_GUIDE_PURE_RULES = {
+  'no-restricted-globals': ['error', ...['process', '__dirname', '__filename'].map((name) => ({ name, message: ENGINE_GUIDE_PURE_MESSAGE }))],
+  'no-restricted-properties': ['error',
+    { object: 'Date', property: 'now', message: ENGINE_GUIDE_PURE_MESSAGE },
+    { object: 'Math', property: 'random', message: ENGINE_GUIDE_PURE_MESSAGE },
+  ],
+  'no-restricted-syntax': ['error',
+    { selector: ":matches(NewExpression, CallExpression)[callee.name='Date']", message: ENGINE_GUIDE_PURE_MESSAGE },
+    { selector: "MemberExpression[property.name=/^(resolve|relative)$/]", message: ENGINE_GUIDE_PURE_MESSAGE },
+    { selector: "MetaProperty[meta.name='import']", message: ENGINE_GUIDE_PURE_MESSAGE },
+  ],
+};
+const ENGINE_GUIDE_LEAVES = {
+  appLoopPaths: ['APP_DONE_REL_PATH', 'APP_LOOP_DIR_SEGMENTS', 'ARTIFACTS_SUBDIR', 'LOOP_OVERRIDE_FILE', 'LOOP_OVERRIDE_MAP_KEY', 'loopDefRelPath'],
+  flowHome: ['STEPS_SUBDIR', 'STEP_DEF_EXT', 'FLOW_HOME_SUBDIR', 'FLOW_DEF_FILE', 'FLOWS_CATALOG_SUBDIR', 'TODO_TEMPLATES_SUBDIR'],
+  launchRoot: ['APP_HOME_DIR_ENV'],
+  userConfig: ['LOOPS_V2_SUBDIR', 'CLAUDE_CONFIG_DIR_ENV', 'CLAUDE_CONFIG_DEFAULT_SUBDIR'],
+  exampleAssets: ['EXAMPLE_SUBDIR', 'ENGINE_GUIDE_FILE'],
+};
+const ENGINE_GUIDE_LEAF_IMPORTS = Object.entries(ENGINE_GUIDE_LEAVES)
+  .map(([leaf, allowImportNames]) => ({ name: `./${leaf}`, allowImportNames, message: ENGINE_GUIDE_PURE_MESSAGE }));
+const ENGINE_GUIDE_PATH_IMPORTS = ['path', 'node:path']
+  .map((name) => ({ name, importNames: ['resolve', 'relative'], message: ENGINE_GUIDE_PURE_MESSAGE }));
 
 const INJECTED_TIME_MESSAGE =
   'Token counting reads time only through its injected now() and refresh scheduler; src/main/index.ts supplies the real ones (CLAUDE.md § Test-driven development, injection seams).';
@@ -316,6 +350,7 @@ Object.assign(localPlugin.rules, {
   'no-promise-sleep': selectorRule('Never sleep on a timer inside a promise.', [NO_PROMISE_SLEEP]),
   'no-test-new-date': selectorRule('Drive time through the fake clock, never the wall clock.', [TEST_NEW_DATE]),
   pressable: selectorRule('Run a control\'s action through pressable.ts.', RAW_CLICK),
+  'one-of': selectorRule('Check closed lists with isOneOf.', ONE_OF),
   'clock-seam': selectorRule('Read time through the clock dependency.', [CLOCK_SEAM_SYNTAX]),
   'no-live-region': selectorRule('A card, the card order and the sort control add no live region.', LIVE_REGION),
   'token-helper': selectorRule('Read token counts through the token-count helper.', TOKEN_DOM),
@@ -329,6 +364,11 @@ export default [
     languageOptions: { parser: tseslint.parser, ecmaVersion: 'latest', sourceType: 'module' },
     plugins: { local: localPlugin },
     rules: { 'local/no-todo-comments': 'error' },
+  },
+  {
+    files: ['src/**/*.{ts,tsx,mts,cts}'],
+    ignores: ['src/shared/oneOf.ts'],
+    rules: { 'local/one-of': 'error' },
   },
   {
     files: ['tests/**/*.ts'],
@@ -443,6 +483,26 @@ export default [
   {
     files: QUIET_CARD_CODE,
     rules: { 'local/no-live-region': 'error' },
+  },
+  {
+    files: ['src/main/engineGuide.ts'],
+    rules: {
+      ...ENGINE_GUIDE_PURE_RULES,
+      'no-restricted-imports': ['error', {
+        paths: [...ENGINE_GUIDE_LEAF_IMPORTS, ...ENGINE_GUIDE_PATH_IMPORTS],
+        patterns: [{
+          regex: `^(?!\\.\\./shared/|\\./(${Object.keys(ENGINE_GUIDE_LEAVES).join('|')})$|(node:)?path$)`,
+          message: ENGINE_GUIDE_PURE_MESSAGE,
+        }],
+      }],
+    },
+  },
+  {
+    files: ['src/shared/engineCapabilities/**/*.ts'],
+    rules: {
+      ...ENGINE_GUIDE_PURE_RULES,
+      'no-restricted-imports': ['error', { patterns: [{ regex: '^(?!\\./|\\.\\./(?!\\.\\./))', message: ENGINE_GUIDE_PURE_MESSAGE }] }],
+    },
   },
   {
     files: EXPECTED_RESULTS_FIXTURES,

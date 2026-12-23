@@ -11,6 +11,9 @@ import {
 import { flowCatalogDir } from '../../src/main/flow';
 import { RETIRED_FLOW_IDS } from '../../src/shared/retiredFlows';
 import type { InstallDestinationId, InstallExamplesResult } from '../../src/shared/ipc';
+import { useBuiltBundle } from '../helpers/builtBundle';
+
+const builtBundle = useBuiltBundle();
 
 // Whether installing the bundled examples would change anything on this machine (#290 condition 1), answered by
 // the installer's own pipeline over real destinations: a file it would create or replace, or a retired example it
@@ -32,7 +35,7 @@ afterEach(() => {
 });
 
 const destinations = (): InstallDestination[] =>
-  exampleInstallDirs({ packaged: false, appPath: process.cwd() }, { flowGlobalDir: home, configDir: configRoot, codexHome });
+  exampleInstallDirs(builtBundle(), { flowGlobalDir: home, configDir: configRoot, codexHome });
 
 const CURRENT = { ok: true, current: true };
 const STALE = { ok: true, current: false };

@@ -16,6 +16,7 @@ describe('an expected-results fixture never imports the code it checks', () => {
   beforeAll(() => ruleErrors(''));
 
   it.each([
+    ['an import in the engine oracle', "import { ENGINE_CAPABILITIES } from '../../src/shared/engineCapabilities';\n", 'tests/helpers/engineCapabilityOracle.ts'],
     ['an import in the reviewer fixture', "import { renderReviewerAgent } from '../../src/main/reviewerAgents';\n", 'tests/helpers/reviewerContracts.ts'],
     ['an import from the renderer', "import { cardStatus } from '../../src/renderer/src/controllerCardConditions';\n", FIXTURE],
     ['an import from shared code', "import { cardStatus } from '../../src/shared/controllerCardClassification';\n", FIXTURE],
@@ -40,6 +41,7 @@ describe('an expected-results fixture never imports the code it checks', () => {
 
   it('the expected-results fixtures in the tree follow the rule', async () => {
     const results = await eslint.lintFiles([
+      'tests/helpers/engineCapabilityOracle.ts',
       FIXTURE,
       'tests/helpers/controllerCards.ts',
       'tests/helpers/processTable.ts',

@@ -4,7 +4,8 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createFlowManager, flowCatalogDir, FLOW_DEF_FILE } from '../../src/main/flow';
+import { FLOW_DEF_FILE } from '../../src/main/flowHome';
+import { createFlowManager, flowCatalogDir } from '../../src/main/flow';
 import { createRunResolver } from '../../src/main/runResolver';
 import { writeActiveFlow } from '../../src/main/activeFlowPointer';
 import { createAuditRecorder } from '../../src/main/auditRecorder';

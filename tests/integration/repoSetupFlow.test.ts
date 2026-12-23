@@ -4,9 +4,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { applyInstallExamples, exampleInstallDirs } from '../../src/main/installExamples';
 import { resolveCatalogEntry } from '../../src/main/flowCatalog';
-import { FLOW_DEF_FILE, loadFlowDefinitionFromFile } from '../../src/main/flow';
+import { FLOW_DEF_FILE } from '../../src/main/flowHome';
+import { loadFlowDefinitionFromFile } from '../../src/main/flow';
 import { REPO_SETUP_FLOW_ID } from '../../src/shared/setupCheck';
 import { createStepLibrary, runtimeStepTiers } from '../../src/main/stepLibrary';
+import { useBuiltBundle } from '../helpers/builtBundle';
+
+const builtBundle = useBuiltBundle();
 
 // The repo-setup flow the setup popup's Run setup loop starts ships in the bundle: after the app's own install,
 // its catalog id resolves and its flow.yaml passes the app's loader. Load-validity only, never its configured
@@ -28,7 +32,7 @@ afterEach(() => {
 describe('the bundled repo-setup flow, after Install examples', () => {
   it('resolves from the global catalog and loads through the flow loader', () => {
     const dirs = exampleInstallDirs(
-      { packaged: false, appPath: process.cwd() },
+      builtBundle(),
       { flowGlobalDir: home, configDir: configRoot, codexHome: path.join(home, '.codex') },
     );
     applyInstallExamples(dirs, []);

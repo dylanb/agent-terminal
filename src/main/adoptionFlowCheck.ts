@@ -1,6 +1,7 @@
 import type { FlowDefinition, FlowStepDef } from './flow';
 import { isAdoptPickup, type GateSideEffect, type LoopDefV2, type LoopDefV2Result } from './loopDefV2';
-import { GH_ACTION, TICKET_RUN_EFFECTS } from './gateEffects';
+import { GH_ACTION } from '../shared/engineCapabilities/loop';
+import { TICKET_RUN_EFFECTS } from './gateEffects';
 
 const PUBLISH_PR_REVIEW = GH_ACTION.publishPrReview;
 

@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadFlowDefinitionFromFile, MAX_FLOW_STEPS, type FlowLoad } from '../../src/main/flow';
+import { MAX_FLOW_STEPS } from '../../src/shared/engineCapabilities/flow';
+import { loadFlowDefinitionFromFile, type FlowLoad } from '../../src/main/flow';
 import { createStepLibrary, stepLibraryDir } from '../../src/main/stepLibrary';
 
 describe('flow.yaml step references (§18.2)', () => {

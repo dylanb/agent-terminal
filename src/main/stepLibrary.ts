@@ -1,12 +1,10 @@
 import path from 'node:path';
-import { FLOW_HOME_SUBDIR, flowHomeDir } from './flowHome';
+import { STEPS_SUBDIR, STEP_DEF_EXT, FLOW_HOME_SUBDIR, flowHomeDir } from './flowHome';
 import { confinedRealPathResult, resolveJail, resolveOwnedDirJail } from './confinedPath';
 import { readBoundedNoFollow } from './boundedRead';
 import { errMsg } from './errno';
 import { isSafeCatalogId } from '../shared/pathSegment';
 
-export const STEPS_SUBDIR = 'steps';
-export const STEP_DEF_EXT = '.yaml';
 export const MAX_STEP_DEFINITION_BYTES = 64 * 1024;
 
 /** §18.2 */

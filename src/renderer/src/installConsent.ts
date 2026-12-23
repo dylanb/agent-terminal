@@ -21,6 +21,7 @@ const inWords = (names: readonly string[]): string =>
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 
 export const DESTINATION_LABEL: Record<InstallDestinationId, string> = {
+  engineGuide: 'Engine capabilities guide',
   flow: 'Flow home',
   flowCatalog: 'Flow catalog',
   stepLibrary: 'Step library',
@@ -67,7 +68,7 @@ export interface InstallConsent {
 
 export function createInstallConsent(doc: Document, titleId: string, preview: InstallPreview): InstallConsent {
   const conflicts = conflictsOf(preview);
-  const { retired, retiredFallback } = preview;
+  const { retired, retiredFallback, alwaysReplaced } = preview;
   const hasRetiredFlow = retired.some((r) => r.kind === 'retired-flow');
   const hasMovedLoop = retired.some((r) => r.kind === 'moved-loop');
   const hasMovedReviewer = retired.some((r) => r.kind === 'moved-reviewer');
@@ -88,6 +89,7 @@ export function createInstallConsent(doc: Document, titleId: string, preview: In
           'They are kept unless you choose to remove them.',
         ]
       : []),
+    ...(alwaysReplaced.length > 0 ? ['Files under Always replaced are updated on every install.'] : []),
     ...(conflicts.length === 0 ? ['The bundled examples are installed either way; only the ticked option removes anything.'] : []),
   ].join(' ');
 
@@ -150,6 +152,22 @@ export function createInstallConsent(doc: Document, titleId: string, preview: In
       boxes.set(conflict.destination, box);
     }
   }
+  if (alwaysReplaced.length > 0) {
+    const rows = consentGroup('always', 'Always replaced');
+    for (const entry of alwaysReplaced) {
+      const row = doc.createElement('div');
+      row.className = 'install-consent-opt ic-fixed';
+      const name = doc.createElement('span');
+      name.className = 'ic-name';
+      name.textContent = DESTINATION_LABEL[entry.destination];
+      const files = doc.createElement('span');
+      files.className = 'ic-files';
+      files.textContent = entry.files.join(', ');
+      row.append(name, files);
+      rows.append(row);
+    }
+  }
+
   let retiredBox: HTMLInputElement | null = null;
   if (retired.length > 0) {
     retiredBox = option(

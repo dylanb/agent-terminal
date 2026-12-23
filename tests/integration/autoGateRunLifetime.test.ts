@@ -15,7 +15,7 @@ import {
   composeRunInProgressAt,
   composeStartTransition,
 } from '../../src/main/autoGateComposition';
-import { catalogEntryDefFile, createFlowManager, flowHomeDir, FLOW_DEF_FILE, type FlowManager } from '../../src/main/flow';
+import { catalogEntryDefFile, createFlowManager, flowHomeDir, type FlowManager } from '../../src/main/flow';
 import { createRunResolver } from '../../src/main/runResolver';
 import { resolveRuntimeConfig } from '../../src/main/runtimeConfig';
 import type { DispositionRead } from '../../src/main/resolveRunDefinition';
@@ -39,6 +39,7 @@ import { createGitRepoFixture } from '../helpers/gitRepo';
 import { createWorktreeFixture } from '../helpers/worktreeFixture';
 import { productionRecoveryDeps } from '../helpers/heldRunRecoveryDeps';
 import { createVirtualClock } from '../helpers/virtualClock';
+import { FLOW_DEF_FILE } from '../../src/main/flowHome';
 import { repoOnlyDefTiers } from '../helpers/defTiers';
 
 // §27.9.1 N9b.2, N9b.5(b), N9b.8 — #137 plan rows "Terminate ends the engine-held run", "Restart and Undo

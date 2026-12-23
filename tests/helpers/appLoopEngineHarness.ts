@@ -21,7 +21,6 @@ import {
   writeAppLoopState,
   type AppLoopRunState,
 } from '../../src/main/appLoopState';
-import { completionMarker } from '../../src/main/appWorkTurn';
 import { probeChainedInput } from '../../src/main/chainedInputProbe';
 import { clearDecisionFile } from '../../src/main/stepDecision';
 import { assembleReportOnDisk } from '../../src/main/reportSections';
@@ -31,6 +30,7 @@ import type { HostedAgentState } from '../../src/main/loopOrchestrator';
 import { exampleRoundReport } from '../../src/shared/roundReport';
 import { roundReportWithStatuses } from './roundReports';
 import { verdictOutput } from './consolidatorOutputs';
+import { completionMarker } from '../../src/shared/loopTurn';
 
 export const STEP = 'plan';
 /** The command the harness hands a work turn for the capabilities self-check. */

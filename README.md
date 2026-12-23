@@ -27,7 +27,7 @@ Its implemented as a desktop app for running, monitoring and steering terminal c
 
 1. **Launch the controller and Agent Terminal.** The shell starts in `$HOME`; set `APP_LAUNCH_DIR` to start in a repo. Run your agent (`claude`, `codex`, …) exactly as you would in any terminal.
 2. **Install the `agent-terminal` launcher.** Open **Settings → Command line → Install**, then open a new shell. From then on, `agent-terminal [dir]` opens a terminal rooted at `dir` (default: the current directory), and `agent-terminal --controller` starts the controller. On Linux with AppImages, read [The `agent-terminal` command](#the-agent-terminal-command) first.
-3. **Install the examples.** Open **Settings** and choose **Install examples**. This copies the bundled flows, step definitions and loop definitions into `~/.agent-terminal/`, the Claude Code slash commands into `~/.claude/` (or `$CLAUDE_CONFIG_DIR`), and the Codex reviewer agents and skills into `~/.codex/` (or `$CODEX_HOME`, and skipped if that directory doesn't exist). You'll see a preview, and it asks before replacing any file you've changed. Run it again after upgrading to pick up updated loops. Claude Code reviewer sub-agents aren't installed here: each run installs its own in its run folder when you start it, so start your agent session after pressing Start, or restart it when the app asks.
+3. **Install the examples.** Open **Settings** and choose **Install examples**. This copies the bundled flows, reusable steps and engine guide into `~/.agent-terminal/`, the loop definitions and Claude Code slash commands into `~/.claude/` (or `$CLAUDE_CONFIG_DIR`), and the Codex loop definitions, reviewer agents and skills into `~/.codex/` (or `$CODEX_HOME`, and skipped if that directory doesn't exist). You choose which changed examples to replace. The generated `engine-capabilities.md` is always replaced. Run it again after upgrading to pick up updated loops. Claude Code reviewer sub-agents aren't installed here: each run installs its own in its run folder when you start it, so start your agent session after pressing Start, or restart it when the app asks.
 4. **Pick a flow and start it.** Open a terminal in your repo (`agent-terminal ~/path/to/repo`), choose a flow from the picker in the rail, give it a GitHub issue, and press **Start**. The ticket steps use the [GitHub CLI](https://cli.github.com/) (`gh`), signed in with `gh auth login`.
 5. **Steer.** Open the quick-send overlay to send todos to the agent or capture its latest report. Watch the status bar to see what the engine is doing. It turns red when a gate needs your decision.
 
@@ -115,7 +115,7 @@ A separate tray app (see [docs/controller.md](docs/controller.md)):
 ### Configuration
 
 - **Flow locations.** Flows are discovered at `~/.agent-terminal/flows/<id>/flow.yaml` (global) and `<repo>/.agent-terminal/flows/` (per repo; the repo wins a name clash).
-- **Install examples.** **Settings → Install examples** copies the example flows, step definitions, loops, slash commands, Codex reviewer agents and skills into place, and offers to remove the Claude Code reviewer sub-agents older builds installed in `~/.claude/agents`. It previews first and asks before replacing any file you've changed. See [Getting started](#getting-started) step 2 for where each goes.
+- **Install examples.** **Settings → Install examples** copies the example flows, step definitions, loops, slash commands, Codex reviewer agents and skills into place, and offers to remove the Claude Code reviewer sub-agents older builds installed in `~/.claude/agents`. It asks before replacing changed examples and always refreshes the [engine guide](#your-own-flows). See [Getting started](#getting-started) step 3 for where each goes.
 - **`loop-capabilities.yaml`** tells the loops about your project:
   - `test_globs`: which files are tests (also used by the frozen-tests check).
   - `test_command`, `build_command`: guidance strings for the agent, never executed by the engine.
@@ -182,7 +182,7 @@ Optional but handy. `agent-terminal [dir]` opens a new terminal rooted at `dir` 
 
 1. Install the newer release of both apps over the old ones: replace the two `.app`s in the same folder; or run `sudo apt install ./<newer>.deb` for each `.deb`; or replace the AppImage files.
 2. Relaunch both apps (macOS may block the replaced apps again; repeat the first-launch step).
-3. Open **Settings → Install examples** to pick up updated flows and loops. It previews the changes and asks before replacing any file you changed.
+3. Open **Settings → Install examples** to pick up updated flows and loops. It asks before replacing changed examples and always refreshes the generated engine guide.
 4. If the apps moved, reinstall the `agent-terminal` command.
 5. Upgrading a Linux `.deb` from v0.2.0 or earlier: choose **Settings → Command line → Install** once. Until then plain `agent-terminal` does nothing, though `agent-terminal --controller` works.
 
@@ -394,6 +394,8 @@ Legend: `manual` means a person completes the step. Neither step has reviewers.
 **When:** you want a starting point for writing your own flow from step definitions.
 
 ### Your own flows
+
+After **Settings → Install examples**, open `~/.agent-terminal/engine-capabilities.md` for the keys and values this build accepts, how it finds reusable steps and loops, and how a turn signals completion. If you set `APP_HOME_DIR`, look under that directory in place of `~`. Keep your notes elsewhere because each install replaces the guide.
 
 Write a `flow.yaml` in `~/.agent-terminal/flows/<id>/` (for every repo) or `<repo>/.agent-terminal/flows/<id>/` (that repo only). When names clash, the repo copy wins. The folder form lets a flow keep its own templates beside it. See [spec §18](docs/spec/18-flow-definitions-flow-yaml.md) for the format, [§27](docs/spec/27-in-terminal-loop-engine-the-live-design.md) for the loop engine, and [§28](docs/spec/28-the-full-tdd-development-process-a-chain-of-loops.md) for how the full TDD chain is built.
 

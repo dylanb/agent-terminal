@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadFlowDefinitionFromFile } from '../../src/main/flow';
 import { resolveExampleFlowsDir, resolveExampleStepsDir } from '../../src/main/exampleAssets';
-import { createStepLibrary, STEP_DEF_EXT } from '../../src/main/stepLibrary';
+import { STEP_DEF_EXT } from '../../src/main/flowHome';
+import { createStepLibrary } from '../../src/main/stepLibrary';
 import { REPO_DIR } from '../helpers/bundledLoops';
 
 const loc = { packaged: false, appPath: REPO_DIR } as const;

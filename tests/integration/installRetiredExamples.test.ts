@@ -9,7 +9,7 @@ import {
   previewInstallExamples,
   type InstallDestination,
 } from '../../src/main/installExamples';
-import { FLOW_DEF_FILE, flowCatalogDir, flowHomeDir } from '../../src/main/flow';
+import { flowCatalogDir, flowHomeDir } from '../../src/main/flow';
 import { RETIRED_LOOPS, removeRetiredEntry } from '../../src/main/retiredExamples';
 import { RETIRED_FLOW_IDS } from '../../src/shared/retiredFlows';
 import { resolveExampleFlowsDir, resolveExampleLoopsV2Dir } from '../../src/main/exampleAssets';
@@ -17,6 +17,10 @@ import { resolveLoopDefV2 } from '../../src/main/loopDefV2';
 import { listLoopFolders } from '../../src/main/loopFolders';
 import { SESSION_ID, type InstallDestinationId, type RetiredExample, type RetiredKind } from '../../src/shared/ipc';
 import { bundledLoopDir } from '../helpers/bundledLoops';
+import { useBuiltBundle } from '../helpers/builtBundle';
+import { FLOW_DEF_FILE } from '../../src/main/flowHome';
+
+const builtBundle = useBuiltBundle();
 
 // §18.1 — Install examples offers to remove what the retired feature-dev and feature-dev-v2 flows left
 // in an installation: their catalog entries, their loop folders, and the reviewer agents of the loops only they
@@ -28,7 +32,7 @@ let codexHome: string;
 let dirs: InstallDestination[];
 
 const seam = (): InstallDestination[] =>
-  exampleInstallDirs({ packaged: false, appPath: process.cwd() }, { flowGlobalDir: home, configDir: configRoot, codexHome });
+  exampleInstallDirs(builtBundle(), { flowGlobalDir: home, configDir: configRoot, codexHome });
 
 /** A Claude reviewer sub-agent as builds before the generated-by marker wrote it. */
 const olderBuildAgent = (loop: string, persona: string): string =>
@@ -638,16 +642,15 @@ describe('the coordinator removes only what its preview offered', () => {
 });
 
 describe('nothing the bundle still ships is ever offered for removal', () => {
-  const loc = { packaged: false as const, appPath: process.cwd() };
 
   it('ships no retired flow in the catalog or the loop tree', () => {
-    for (const root of [resolveExampleFlowsDir(loc), resolveExampleLoopsV2Dir(loc)]) {
+    for (const root of [resolveExampleFlowsDir(builtBundle()), resolveExampleLoopsV2Dir(builtBundle())]) {
       for (const id of RETIRED_FLOW_IDS) expect(readdirSync(root), root).not.toContain(id);
     }
   });
 
   it('ships no retired loop, under a flow or in the shared folder', () => {
-    const folders = listLoopFolders(resolveExampleLoopsV2Dir(loc));
+    const folders = listLoopFolders(resolveExampleLoopsV2Dir(builtBundle()));
     expect(folders.length).toBeGreaterThan(0);
     for (const folder of folders) expect(RETIRED_LOOPS, folder.dir).not.toContain(folder.name);
   });

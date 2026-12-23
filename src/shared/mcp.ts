@@ -1,10 +1,11 @@
+import { isOneOf } from './oneOf';
 export const MCP_SERVER_NAME = 'agent-terminal';
 
 export const MCP_TOOL_NAMES = ['read_state', 'approve', 'request_changes', 'redo', 'polish', 'retry', 'dismiss_loop_message', 'choose_flow', 'start', 'terminate', 'todo_create', 'todo_edit', 'todo_reorder', 'todo_complete', 'todo_delete', 'todo_send', 'capture_report'] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
 export function isMcpToolName(name: string): name is McpToolName {
-  return (MCP_TOOL_NAMES as readonly string[]).includes(name);
+  return isOneOf(MCP_TOOL_NAMES, name);
 }
 
 export const MCP_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;

@@ -1,3 +1,5 @@
+import { ACTED_SIDE_EFFECT_KINDS, APPROVE_OPTION, REQUEST_CHANGES_OPTION } from '../shared/engineCapabilities/loop';
+import { isOneOf } from '../shared/oneOf';
 // The §27 human-gate decision executor (§27.9/§27.13 / N5): it writes app-owned loop state and resolves
 // gate refs from the flow's typed inputs (AC8/§27.15).
 
@@ -193,7 +195,7 @@ export async function runAppGateDecisionOutcome(
   deps: AppGateDecisionDeps,
   note?: string,
 ): Promise<GateDecisionOutcome> {
-  if (option === 'approve') {
+  if (option === APPROVE_OPTION) {
     const outcome = await runAppApprove(repoDir, step, turnKey, deps, HUMAN_DECIDER);
     return outcome.kind === 'advanced' ? { taken: true } : { taken: false, reason: `Approve was not taken: ${outcome.kind}` };
   }
@@ -210,87 +212,93 @@ export async function runAppGateDecisionOutcome(
   const gateOpt = r.def.gate.find((g) => g.option === option);
   if (!gateOpt) return { taken: false, reason: 'The gate is no longer available for this decision.' };
 
-  // §27.9/§19.4 (AC4) — request-changes is not approve: a blank note fires no round, and the delivered/dropped
-  // result is RETURNED so the two-way caller (the feedback composer) holds open and keeps the human's feedback
-  // on a drop rather than losing it. A drop is audited (never a false-success exit 0); the caller surfaces it.
-  if (option === 'request-changes') {
-    const feedback = validFeedback(note);
-    if (feedback === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
-    if (deps.deliverFeedback(repoDir, step, turnKey, feedback)) {
-      humanAudit('decision', 0);
-      return { taken: true };
-    }
-    humanAudit('decision-dropped', 1, 'the loop was busy');
-    return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
-  }
-  // §27.9/AC5 — redo is request-changes' clean-slate twin: the note carries the human's instruction, the
-  // delivered/dropped result is RETURNED so the two-way caller (the redo composer) holds open and keeps the
-  // instruction on a drop, and a blank note fires nothing.
-  if (option === 'redo') {
-    const instruction = validInstruction(note);
-    if (instruction === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
-    if (deps.deliverRedo(repoDir, step, turnKey, instruction)) {
-      humanAudit('decision', 0);
-      return { taken: true };
-    }
-    humanAudit('decision-dropped', 1, 'the loop was busy');
-    return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
-  }
-  // §27.9/AC6 — polish stands the orchestrator down: write app-owned loop state only.
-  // Best-effort — an unresolvable loop area (a planted symlink) must not crash the decision path; it is surfaced
-  // and the operator can retry (§27.9.1 N9b.5(d)).
-  if (option === 'polish') {
-    let result: GateDecisionOutcome = { taken: true };
-    try {
-      deps.enterPolish(repoDir, step);
-      humanAudit('decision', 0);
-
-    } catch (e) {
-      const reason = e instanceof Error ? e.message : String(e);
-      deps.emitError(`could not enter polish: ${reason}`);
-      result = { taken: false, reason: `Could not enter polish: ${reason}` };
-    }
-    deps.onViewChanged();
-    return result;
-  }
-  // §28.4.2 — back-to-red is the human counterpart to §28.4.1's automatic loop-back: it re-enters the current
-  // slice's RED step (reopenSlice) so the operator can redo missed work. Like polish it carries no note to lose:
-  // it neither accepts nor advances — the flow jumps back and the loop re-runs from RED. Best-effort like polish
-  // (CWE-703/755): a throwing reopen (the flow-state write cannot land) is surfaced and the operator can retry,
-  // never rejecting the decision path.
-  if (option === 'back-to-red') {
-    const brief = validInstruction(note?.trim());
-    if (brief !== undefined) {
-      try {
-        deps.recordSliceBrief(repoDir, step, brief);
-      } catch (e) {
-        deps.emitError(`could not save the back-to-RED brief: ${e instanceof Error ? e.message : String(e)}`);
-        deps.onViewChanged();
-        return { taken: false, reason: 'The gate is no longer available for this decision.' };
+  switch (option) {
+    // §27.9/§19.4 (AC4) — request-changes is not approve: a blank note fires no round, and the delivered/dropped
+    // result is RETURNED so the two-way caller (the feedback composer) holds open and keeps the human's feedback
+    // on a drop rather than losing it. A drop is audited (never a false-success exit 0); the caller surfaces it.
+    case REQUEST_CHANGES_OPTION: {
+      const feedback = validFeedback(note);
+      if (feedback === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
+      if (deps.deliverFeedback(repoDir, step, turnKey, feedback)) {
+        humanAudit('decision', 0);
+        return { taken: true };
       }
+      humanAudit('decision-dropped', 1, 'the loop was busy');
+      return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
     }
-    let reopened = false;
-    let failure = 'the flow is not at a step that can return to RED';
-    try {
-      reopened = deps.reopenSlice(repoDir, () => humanAudit('decision', 0));
-    } catch (e) {
-      failure = e instanceof Error ? e.message : String(e);
+    // §27.9/AC5 — redo is request-changes' clean-slate twin: the note carries the human's instruction, the
+    // delivered/dropped result is RETURNED so the two-way caller (the redo composer) holds open and keeps the
+    // instruction on a drop, and a blank note fires nothing.
+    case 'redo': {
+      const instruction = validInstruction(note);
+      if (instruction === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
+      if (deps.deliverRedo(repoDir, step, turnKey, instruction)) {
+        humanAudit('decision', 0);
+        return { taken: true };
+      }
+      humanAudit('decision-dropped', 1, 'the loop was busy');
+      return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
     }
-    if (!reopened) {
-      if (brief !== undefined) deps.clearSliceBrief(repoDir);
-      deps.emitError(`could not reopen the slice: ${failure}`);
+    // §27.9/AC6 — polish stands the orchestrator down: write app-owned loop state only.
+    // Best-effort — an unresolvable loop area (a planted symlink) must not crash the decision path; it is surfaced
+    // and the operator can retry (§27.9.1 N9b.5(d)).
+    case 'polish': {
+      let result: GateDecisionOutcome = { taken: true };
+      try {
+        deps.enterPolish(repoDir, step);
+        humanAudit('decision', 0);
+
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        deps.emitError(`could not enter polish: ${reason}`);
+        result = { taken: false, reason: `Could not enter polish: ${reason}` };
+      }
+      deps.onViewChanged();
+      return result;
     }
-    deps.onViewChanged();
-    return reopened ? { taken: true } : { taken: false, reason: failure };
+    // §28.4.2 — back-to-red is the human counterpart to §28.4.1's automatic loop-back: it re-enters the current
+    // slice's RED step (reopenSlice) so the operator can redo missed work. Like polish it carries no note to lose:
+    // it neither accepts nor advances — the flow jumps back and the loop re-runs from RED. Best-effort like polish
+    // (CWE-703/755): a throwing reopen (the flow-state write cannot land) is surfaced and the operator can retry,
+    // never rejecting the decision path.
+    case 'back-to-red': {
+      const brief = validInstruction(note?.trim());
+      if (brief !== undefined) {
+        try {
+          deps.recordSliceBrief(repoDir, step, brief);
+        } catch (e) {
+          deps.emitError(`could not save the back-to-RED brief: ${e instanceof Error ? e.message : String(e)}`);
+          deps.onViewChanged();
+          return { taken: false, reason: 'The gate is no longer available for this decision.' };
+        }
+      }
+      let reopened = false;
+      let failure = 'the flow is not at a step that can return to RED';
+      try {
+        reopened = deps.reopenSlice(repoDir, () => humanAudit('decision', 0));
+      } catch (e) {
+        failure = e instanceof Error ? e.message : String(e);
+      }
+      if (!reopened) {
+        if (brief !== undefined) deps.clearSliceBrief(repoDir);
+        deps.emitError(`could not reopen the slice: ${failure}`);
+      }
+      deps.onViewChanged();
+      return reopened ? { taken: true } : { taken: false, reason: failure };
+    }
+    case 'impasse':
+      return { taken: false, reason: 'The gate is no longer available for this decision.' };
+    default: {
+      const unhandled: never = option;
+      return unhandled;
+    }
   }
-  // impasse is never executed here.
-  return { taken: false, reason: 'The gate is no longer available for this decision.' };
 }
 
 /** The approve operation both deciders invoke (§27.9.1 N9b.5(c)): the same identity check, accept, effects,
  *  audit and advance, returning the outcome the engine branches on. Every entry carries its decider (N9b.9). */
 export async function runAppApprove(repoDir: string, step: string, turnKey: string, deps: AppGateDecisionDeps, decider: ApproveDecider): Promise<GateApproveOutcome> {
-  const option: GateDecisionOption = 'approve';
+  const option: GateDecisionOption = APPROVE_OPTION;
   const by: GateDecider = decider.kind;
   const effectFailures: string[] = [];
   const gateAudit = (kind: GateDecisionAuditKind, exit: number, detail?: string): void => {
@@ -384,78 +392,88 @@ export async function runAppApprove(repoDir: string, step: string, turnKey: stri
     const refs = deps.refs(repoDir);
     /** False when the side-effect failed; an unknown kind is skipped. */
     const runEffect = async (se: GateSideEffect, notify: (notice: string) => void): Promise<boolean> => {
-      if (se.kind === 'gh') {
-        const action = typeof se.args.action === 'string' ? se.args.action : '';
-        const ctx: AppGateSideEffectCtx = {
-          pr: refs.pr,
-          ticket: refs.ticket,
-          bodyFile: resolveGateSideEffectBodyFile(r.def, se),
-          pickup: refs.pickup,
-        };
-        try {
-          const result = await deps.runSideEffect(action, ctx);
-          if (result.outcome === 'no-target') {
-            gateAudit('side-effect-skipped', 0, `${action}: ${result.reason}`);
-            notify(`${action} skipped: ${result.reason}`);
-          } else {
-            gateAudit('side-effect', 0, action);
-          }
-          return true;
-        } catch (e) {
-          const reason = e instanceof Error ? e.message : String(e);
-          gateAudit('side-effect-failed', 1, `${action}: ${reason}`);
-          deps.emitError(`approve side-effect failed: ${reason}`);
-          return false;
-        }
-      }
-      if (se.kind !== 'commit') return true;
-      // §28.3 — the label is the descriptor's identity; the executor sources it from se.args and never
-      // re-derives it from run-state/branch. An empty label is rejected by the port (surfaced as a failure).
-      const label = typeof se.args.label === 'string' ? se.args.label : '';
-      try {
-        const result = await deps.runCommitSideEffect({ label, dirtyAtPhaseStart: [] });
-        if (result.outcome === 'committed') {
-          // The commit LANDED — audit its success first, so a later baseline failure can never re-attribute it.
-          gateAudit('side-effect', 0, `commit: ${label}`);
-          // §28.5.1 — record the phase-commit SHA as the next phase's frozen-tests baseline, under the branch it
-          // landed on, from the value the side-effect returned (never a re-derived rev-parse). BEST-EFFORT in its OWN
-          // try — the disjoint store's fail-loud contract must never abort the accept (§27.13/AC3) NOR be caught by
-          // the commit `catch` below (that would falsely report the LANDED commit as a failed side-effect). A
-          // failure is recorded distinctly + surfaced as a non-blocking notice (the accept succeeded). If NO
-          // same-branch baseline is present the next phase's frozen check blocks (fail toward firing); a stale
-          // same-branch baseline from a prior phase is NOT yet refused (tracked in #123), so recovery there is a phase re-run, not
-          // an automatic block.
+      if (!isOneOf(ACTED_SIDE_EFFECT_KINDS, se.kind)) return true;
+      switch (se.kind) {
+        case 'gh': {
+          const action = typeof se.args.action === 'string' ? se.args.action : '';
+          const ctx: AppGateSideEffectCtx = {
+            pr: refs.pr,
+            ticket: refs.ticket,
+            bodyFile: resolveGateSideEffectBodyFile(r.def, se),
+            pickup: refs.pickup,
+          };
           try {
-            deps.recordBaseline(repoDir, result.branch, result.sha);
+            const result = await deps.runSideEffect(action, ctx);
+            if (result.outcome === 'no-target') {
+              gateAudit('side-effect-skipped', 0, `${action}: ${result.reason}`);
+              notify(`${action} skipped: ${result.reason}`);
+            } else {
+              gateAudit('side-effect', 0, action);
+            }
+            return true;
           } catch (e) {
             const reason = e instanceof Error ? e.message : String(e);
-            gateAudit('baseline-record-failed', 1, reason);
-            deps.emitNotice(`the phase commit landed but its §28.5.1 baseline could not be recorded — re-run this phase to record it before the next phase's frozen check runs: ${reason}`);
+            gateAudit('side-effect-failed', 1, `${action}: ${reason}`);
+            deps.emitError(`approve side-effect failed: ${reason}`);
+            return false;
           }
-        } else {
-          // §28.3 / AC3 — surface the benign no-op: a distinct audit outcome + a live notice. The notice
-          // wording must never read as a failure.
-          gateAudit('side-effect-skipped', 0, 'commit: nothing to commit');
-          notify(`nothing to commit for the "${stripStatusControlChars(label).slice(0, 120)}" phase — no changes were staged; the step completed`);
         }
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        gateAudit('side-effect-failed', 1, `commit: ${reason}`);
-        deps.emitError(`approve side-effect failed: ${reason}`);
-        return false;
-      }
-      // §28.3
-      if (refs.pickup === null || isAdoptedPickup(refs.pickup)) return true;
-      const branch = refs.pickup.branch;
-      try {
-        await deps.runPushSideEffect(branch);
-        gateAudit('side-effect', 0, `push: ${branch}`);
-        return true;
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        gateAudit('side-effect-failed', 1, `push: ${branch}: ${reason}`);
-        deps.emitError(`could not push ${branch} to the pull request: ${reason}`);
-        return false;
+        case 'commit': {
+          // §28.3 — the label is the descriptor's identity; the executor sources it from se.args and never
+          // re-derives it from run-state/branch. An empty label is rejected by the port (surfaced as a failure).
+          const label = typeof se.args.label === 'string' ? se.args.label : '';
+          try {
+            const result = await deps.runCommitSideEffect({ label, dirtyAtPhaseStart: [] });
+            if (result.outcome === 'committed') {
+              // The commit LANDED — audit its success first, so a later baseline failure can never re-attribute it.
+              gateAudit('side-effect', 0, `commit: ${label}`);
+              // §28.5.1 — record the phase-commit SHA as the next phase's frozen-tests baseline, under the branch it
+              // landed on, from the value the side-effect returned (never a re-derived rev-parse). BEST-EFFORT in its OWN
+              // try — the disjoint store's fail-loud contract must never abort the accept (§27.13/AC3) NOR be caught by
+              // the commit `catch` below (that would falsely report the LANDED commit as a failed side-effect). A
+              // failure is recorded distinctly + surfaced as a non-blocking notice (the accept succeeded). If NO
+              // same-branch baseline is present the next phase's frozen check blocks (fail toward firing); a stale
+              // same-branch baseline from a prior phase is NOT yet refused (tracked in #123), so recovery there is a phase re-run, not
+              // an automatic block.
+              try {
+                deps.recordBaseline(repoDir, result.branch, result.sha);
+              } catch (e) {
+                const reason = e instanceof Error ? e.message : String(e);
+                gateAudit('baseline-record-failed', 1, reason);
+                deps.emitNotice(`the phase commit landed but its §28.5.1 baseline could not be recorded — re-run this phase to record it before the next phase's frozen check runs: ${reason}`);
+              }
+            } else {
+              // §28.3 / AC3 — surface the benign no-op: a distinct audit outcome + a live notice. The notice
+              // wording must never read as a failure.
+              gateAudit('side-effect-skipped', 0, 'commit: nothing to commit');
+              notify(`nothing to commit for the "${stripStatusControlChars(label).slice(0, 120)}" phase — no changes were staged; the step completed`);
+            }
+          } catch (e) {
+            const reason = e instanceof Error ? e.message : String(e);
+            gateAudit('side-effect-failed', 1, `commit: ${reason}`);
+            deps.emitError(`approve side-effect failed: ${reason}`);
+            return false;
+          }
+          // §28.3
+          if (refs.pickup === null || isAdoptedPickup(refs.pickup)) return true;
+          const branch = refs.pickup.branch;
+          try {
+            await deps.runPushSideEffect(branch);
+            gateAudit('side-effect', 0, `push: ${branch}`);
+            return true;
+          } catch (e) {
+            const reason = e instanceof Error ? e.message : String(e);
+            gateAudit('side-effect-failed', 1, `push: ${branch}: ${reason}`);
+            deps.emitError(`could not push ${branch} to the pull request: ${reason}`);
+            return false;
+          }
+        }
+        case 'promote':
+          return true;
+        default: {
+          const unhandled: never = se.kind;
+          return unhandled;
+        }
       }
     };
     /** §27.10 — false when a report could not be rebuilt. */

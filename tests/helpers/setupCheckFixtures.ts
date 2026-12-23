@@ -62,6 +62,7 @@ export const cleanPreview = (id: string): InstallExamplesPreview => ({
   previewId: id as InstallPreviewId,
   destinations: [{ destination: 'flow', conflict: false }],
   retired: [],
+  alwaysReplaced: [],
   retiredFallback: null,
 });
 
@@ -74,6 +75,7 @@ export const differingPreview = (id: string, differing: InstallDestinationId[]):
     files: [`${destination}-file.yaml` as DestRelativePath],
   })),
   retired: [],
+  alwaysReplaced: [],
   retiredFallback: null,
 });
 
@@ -82,6 +84,7 @@ export const retiredPreview = (id: string): InstallExamplesPreview => ({
   previewId: id as InstallPreviewId,
   destinations: [{ destination: 'flow', conflict: false }],
   retired: [{ destination: 'flow', rel: 'old-flow' as DestRelativePath, kind: 'retired-flow' } satisfies RetiredExample],
+  alwaysReplaced: [],
   retiredFallback: null,
 });
 

@@ -20,6 +20,7 @@ describe('install consent molecule', () => {
       { destination: 'codexSkills' as const, conflict: false as const },
     ],
     retired,
+    alwaysReplaced: [],
     retiredFallback: null,
   });
   const RETIRED: RetiredExample[] = [{ destination: 'flowCatalog', rel: 'feature-dev-v2' as DestRelativePath, kind: 'retired-flow' }];

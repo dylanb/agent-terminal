@@ -5,6 +5,11 @@ import path from 'node:path';
 import { confinedRealPath, resolveJail } from './confinedPath';
 
 export const FLOW_HOME_SUBDIR = '.agent-terminal';
+export const STEPS_SUBDIR = 'steps';
+export const STEP_DEF_EXT = '.yaml';
+export const FLOW_DEF_FILE = 'flow.yaml';
+export const FLOWS_CATALOG_SUBDIR = 'flows';
+export const TODO_TEMPLATES_SUBDIR = 'todo-templates';
 
 /** Where a root keeps its flow definition and app state (§18.1/§19.1/§23.4). */
 export function flowHomeDir(root: string): string {
