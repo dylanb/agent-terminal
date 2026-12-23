@@ -1,3 +1,4 @@
+import { installBundledRunReviewers } from '../helpers/e2eExampleConfig';
 import { expect } from '@playwright/test';
 import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dump, load } from 'js-yaml';
@@ -38,6 +39,7 @@ export async function historyGate() {
     seedTrustedFlow(h.fixture.home, repo, 'history-flow', autoGateFlowYaml([
       { id: 'red', kind: 'loop', loop: 'red-loop', authority: 'auto' }, { id: 'verify', kind: 'manual' },
     ], 'history-flow'));
+    installBundledRunReviewers(repo, config, h.fixture.home);
     seedFakeAgentV2(binDir, {
       stepId: 'red', artifactRel: '.agent-terminal/loop/artifacts/red-result.json', work: 'red',
       roster: loopRoster('red-loop'),
@@ -84,7 +86,7 @@ export async function historyGate() {
           const turn = (await window.flow.state(directory)).loop!.appTurn!;
           window.flow.appGateDecision(directory, turn.step, turn.turnKey, 'approve');
         }, repo);
-        await expect(terminal.page.locator('#flow-strip')).toContainText('verify');
+        await expect(terminal.page.locator('#flow-strip')).toContainText('Verify');
       },
       async disconnect() { const current = relay; relay = undefined; await current?.dispose(); },
       async reconnect() { relay = await createControllerRegistrationRelay(h.fixture.home, controllerHome); },

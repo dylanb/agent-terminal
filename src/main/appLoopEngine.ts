@@ -17,11 +17,12 @@
 // signal, the stall timer, the §27 loop-state writer, and the flow — never the primitives behind them.
 
 import path from 'node:path';
+import { reviewerFix } from './reviewerPlacement';
 import { createTurnRunner, type HostedAgentState, type PrecomputedGate, type TurnRunner } from './loopOrchestrator';
-import type { ArtifactBinding, LoopDefV2, LoopDefV2Result, PolishPolicy, SelfCheck } from './loopDefV2';
+import { decisionOutput, type ArtifactBinding, type LoopDefV2, type LoopDefV2Result, type PolishPolicy, type SelfCheck } from './loopDefV2';
 import { sectionFile, type SectionedReport } from './reportSections';
 import type { LifecycleTerminateResult } from './flowLifecycle';
-import { artifactWellFormed, boundaryCommand, checkpointCompactCommand, completionArtifact, completionMarker, composeAppWorkPrompt, composeGoalCommand, goalProgressLines, sliceArtifact, type ReportSectionTarget } from './appWorkTurn';
+import { artifactWellFormed, boundaryCommand, checkpointCompactCommand, completionArtifact, completionMarker, composeAppWorkPrompt, composeGoalCommand, goalProgressLines, sliceArtifact, type DecisionPrompt, type ReportSectionTarget } from './appWorkTurn';
 import { goalLegEnd, type GoalProgress } from '../shared/goalProgress';
 import type { LoopCompletionPredicates } from './loopCompletionPredicates';
 import { GREEN_COMPLETING_OUTCOME, REFACTOR_COMPLETING_OUTCOME } from '../shared/phaseOutcome';
@@ -44,7 +45,7 @@ import { baselineForBranch, clearGoalSessionFiles, phaseOutputFile, clearInterru
 import { APP_LOOP_DIR_SEGMENTS } from './appLoopPaths';
 import type { GitBranchRead } from './gitBranch';
 import type { AutoGate, GateCause } from './autoGate';
-import type { AgentKind } from './agentKind';
+import type { AgentKind } from '../shared/agentKind';
 
 /** The §27 done-file lives in the §27 loop area, disjoint from the retired engine's `.agent-loop/` (AC10 separation). */
 const APP_TURN_DONE_SUBDIR = path.join(...APP_LOOP_DIR_SEGMENTS);
@@ -64,6 +65,7 @@ const SELF_CHECK_ARTIFACT_CHECK: Record<SelfCheck, ArtifactCheck> = {
 const RELAUNCH_INTERRUPTED_REASON = 'the turn was interrupted before it could finish — retry or terminate';
 
 export type AppRouteOut = 'retry' | 'accept' | 'terminate';
+export type AppRetryOutcome = { taken: true } | { taken: false; reason: string };
 
 /** §19.2/§27.10 */
 export type AppLoopEntry = 'chain-advance' | 'fresh-run' | 're-entry';
@@ -203,8 +205,12 @@ export interface AppLoopEngineDeps {
   currentBranch(repoDir: string): GitBranchRead;
   /** §27.10 */
   pickupBranch(repoDir: string): PickupBranch;
-  /** §27.4 — why this reviewer cannot run as the agent `kind` installed for it carrying its charter, or null when it can. */
-  reviewerAgentProblem(reviewer: RosterEntry, kind: AgentKind): string | null;
+  /** §27.4 — installs every reviewer of the run's flow and names each problem that stops the whole flow until it
+   *  is fixed, whether or not this turn has reviewers; empty when installation succeeded. */
+  ensureReviewerInstallation(repoDir: string): string[];
+  /** §27.4 — names every reviewer of this turn the agent `kind` cannot run as installed, carrying its charter,
+   *  in its current session; installs nothing, and is empty when every one can. */
+  unrunnableReviewers(repoDir: string, reviewers: readonly RosterEntry[], kind: AgentKind): string[];
   /** §27.4 */
   hostedAgentKind(): AgentKind;
   /** The GitHub refs the flow has resolved for a repo — the ticket/PR the work turn is operating on, the SAME
@@ -216,6 +222,9 @@ export interface AppLoopEngineDeps {
   sliceBrief(repoDir: string): SliceBrief | null;
   /** §28.4.2 — the step a back-to-red decision returns the repo's flow to, or null when its flow names none. */
   reopenStep(repoDir: string): string | null;
+  stepDecides(repoDir: string, stepId: string): readonly string[] | null;
+  /** Delete a deciding step's decision file; a missing file is not an error. The caller wraps it best-effort. */
+  clearDecision(file: string): void;
   /** §28.4 D1 */
   currentSlice(repoDir: string): number;
   /** §27.12 — the command line the agent runs to put a report or verdict through the loop's own format check. */
@@ -261,6 +270,7 @@ export interface AppLoopEngine {
   onAgentWaitElapsed(): void;
   /** The §27-only error route-out, acting on the payload's step+turn identity, never ambient state (§6). */
   routeOut(repoDir: string, stepId: string, turnKey: string, action: AppRouteOut): void;
+  retry(repoDir: string, stepId: string, turnKey: string): AppRetryOutcome;
   /** §27.9/§19.4 (AC4) — a request-changes gate decision: re-enter the review-and-fix turn at round+1
    *  carrying the operator's `feedback` alongside the reviewers' findings, over the def's full catalog (fresh
    *  eyes). Acts only on the persisted gate matching the step+turn identity it names (§6), and only when that
@@ -310,6 +320,7 @@ type ActiveAppTurn =
       inputs?: ChainedInput[];
       /** §27.10 */
       reportSections?: SectionedOutput[];
+      decisionRel?: string;
       /** §27.3 */
       run: WorkRun;
       /** §27.3 */
@@ -357,6 +368,7 @@ type ActiveAppTurn =
       inputs?: ChainedInput[];
       /** §27.3 */
       briefPath?: string;
+      decisionRel?: string;
     }
   | {
       phase: 'consolidate';
@@ -515,6 +527,11 @@ function isPhaseRound(c: Extract<ActiveAppTurn, { phase: 'review' }>['completion
   return c.kind === 'red-report' || c.kind === 'green-report' || c.kind === 'refactor-report';
 }
 
+function decisionRelField(def: LoopDefV2): { decisionRel?: string } {
+  const output = decisionOutput(def);
+  return output === undefined ? {} : { decisionRel: output.rel };
+}
+
 function activeTurnFor(
   repoDir: string,
   loopName: string,
@@ -558,6 +575,7 @@ function activeTurnFor(
     ...(opts?.inputs && opts.inputs.length > 0 ? { inputs: opts.inputs } : {}),
     ...(sectionedOf(def.outputs).length > 0 ? { reportSections: sectionedOf(def.outputs) } : {}),
     ...(def.work.selfCheck !== undefined ? { selfCheck: def.work.selfCheck } : {}),
+    ...decisionRelField(def),
   };
 }
 
@@ -1137,13 +1155,14 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
     return kindRead.kind;
   };
 
-  const reviewerAgentsRefusal = (reviewers: RosterEntry[]): string | null => {
+  const ensureReviewersOrRefusal = (repoDir: string, reviewers: RosterEntry[]): string | null => {
+    const installation = deps.ensureReviewerInstallation(repoDir);
+    if (installation.length > 0) return installation.join('\n');
     if (reviewers.length === 0) return null;
     const kind = hostedKind();
-    const problems = reviewers.map((r) => deps.reviewerAgentProblem(r, kind)).filter((p): p is string => p !== null);
+    const problems = deps.unrunnableReviewers(repoDir, reviewers, kind);
     if (problems.length === 0) return null;
-    const installed = kind === 'codex' ? 'the Codex agents' : 'the Claude Code sub-agents';
-    return `this turn's reviewers cannot run: ${problems.join('; ')}. Reviewers run as ${installed} installed with the example loops, each carrying its charter: install the example loops again, restart your agent session so it loads them, then Retry. A run whose charters were edited or overridden cannot run its reviewers`;
+    return `this turn's reviewers cannot run: ${problems.join('; ')}. ${reviewerFix(kind)}`;
   };
 
   /** §27.10 */
@@ -1177,6 +1196,22 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
 
   const readBrief = (a: { briefPath?: string }): string | undefined | null =>
     a.briefPath === undefined ? undefined : deps.readRecipe(a.briefPath);
+
+  const decisionFor = (a: { repoDir: string; stepId: string; decisionRel?: string }): { decision?: DecisionPrompt } => {
+    const decides = a.decisionRel !== undefined ? deps.stepDecides(a.repoDir, a.stepId) : null;
+    if (a.decisionRel === undefined || decides === null) return {};
+    return { decision: { rel: a.decisionRel, values: decides, checkCommand: deps.artifactCheckCommand({ kind: 'decision', rel: a.decisionRel, values: [...decides] }) } };
+  };
+
+  const clearDecision = (repoDir: string, loopName: string, stepId: string, def: LoopDefV2, moment: 'enter' | 'redo'): void => {
+    const output = decisionOutput(def);
+    if (output === undefined || deps.stepDecides(repoDir, stepId) === null) return;
+    try {
+      deps.clearDecision(output.path);
+    } catch (e) {
+      deps.audit(repoDir, `§27 ${loopName} ${stepId} ${moment} clear-decision failed: ${errMsg(e)}`, 1);
+    }
+  };
 
   runner = createTurnRunner({
     compose: (turnKey, retry) => {
@@ -1226,6 +1261,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
           ...(loopBrief !== undefined ? { loopBrief } : {}),
           ...(isPhaseRound(active.completion) ? { slice: deps.currentSlice(active.repoDir) } : {}),
           ...(active.feedback !== undefined ? { feedback: active.feedback } : {}),
+          ...decisionFor(active),
           // §28.5.3 — a refactor round carries its round-keyed result path so the composer appends the
           // phase-result instruction; a plain review round has no `refactor-report` completion and none.
           ...(active.completion.kind === 'refactor-report'
@@ -1253,6 +1289,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
         turnKey,
         doneRelPath: APP_DONE_REL_PATH,
         ...promptIntent(workRefs),
+        ...decisionFor(active),
         // §28.5.5 §7d
         completion:
           active.completion.kind === 'file'
@@ -1320,8 +1357,12 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
     injectionRefusal: () => {
       if (!active) return null;
       const reviewers = active.phase === 'review' ? active.reviewers : active.phase === 'work' && active.run.kind === 'goal' ? active.run.reviewers : [];
-      // §27.2 — with no agent at the prompt the runner says so; which agent's reviewers to check is unknowable.
-      return offPickupBranch(active.repoDir) ?? (deps.hostedAgent() === 'absent' ? null : reviewerAgentsRefusal(reviewers));
+      const offBranch = offPickupBranch(active.repoDir);
+      if (offBranch !== null) return offBranch;
+      // §27.4 — installed even with no agent at the prompt, so the session the operator starts next loads them; the
+      // refusal itself waits for an agent (§27.2: with none at the prompt the runner says so).
+      const reviewersRefusal = ensureReviewersOrRefusal(active.repoDir, reviewers);
+      return deps.hostedAgent() === 'absent' ? null : reviewersRefusal;
     },
     completionShortfall,
     unretryableShortfall: () => {
@@ -1465,6 +1506,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       ...(subject !== null ? { subjectRel: subject.rel } : {}),
       ...(inputs.length > 0 ? { inputs } : {}),
       ...(r.def.brief !== undefined ? { briefPath: r.def.brief } : {}),
+      ...decisionRelField(r.def),
     };
   };
 
@@ -1720,6 +1762,59 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
     routeConsolidateToGate(turn, verdict, reason, roster);
   };
 
+  const retry = (repoDir: string, stepId: string, turnKey: string): AppRetryOutcome => {
+    if (!active || active.repoDir !== repoDir || active.stepId !== stepId || active.turnKey !== turnKey) return { taken: false, reason: 'the stopped turn no longer matches' };
+    if (runner.state() === 'in-flight') return { taken: false, reason: 'the turn is already running' };
+    if (active.phase === 'work') {
+      const rr = deps.resolveDef(repoDir, active.loopName);
+      if (!rr.ok) {
+        const goal = goalReached(active);
+        active = unresolvedWorkTurn({
+          repoDir,
+          loopName: active.loopName,
+          stepId,
+          turnKey,
+          ...(active.instruction !== undefined ? { instruction: active.instruction } : {}),
+          ...(goal !== undefined ? { goal } : {}),
+        });
+        const reason = 'the bound def no longer resolves — retry or terminate';
+        refuseRouteOut('def-unresolvable', reason);
+        return { taken: false, reason };
+      }
+      const { inputs } = reEnter(repoDir, stepId, rr.def, readAppLoopState(repoDir));
+      active = activeTurnFor(repoDir, active.loopName, stepId, rr.def, {
+        ...(active.instruction !== undefined ? { instruction: active.instruction } : {}),
+        ...(goalReached(active) !== undefined ? { goal: goalReached(active) } : {}),
+        inputs,
+      });
+    } else if (active.phase === 'review') {
+      const { loopName, round, chosenRoster, feedback } = active;
+      const rebuilt = reviewTurnFor({ repoDir, loopName, stepId }, round, 're-enter', chosenRoster, feedback);
+      if (!rebuilt) {
+        active = {
+          ...unresolvedReviewTurn({ repoDir, loopName, stepId, turnKey, round }),
+          ...(chosenRoster ? { chosenRoster } : {}),
+          ...(feedback !== undefined ? { feedback } : {}),
+        };
+        const reason = 'the review round no longer resolves (def or report location) — retry or terminate';
+        refuseRouteOut('def-unresolvable', reason, round);
+        return { taken: false, reason };
+      }
+      active = rebuilt;
+    }
+    persist('working');
+    const retryAudit =
+      active.phase === 'review'
+        ? reviewRoundAuditCmd('retry', active.round)
+        : active.phase === 'consolidate'
+          ? consolidateAuditCmd('retry', active.round)
+          : `§27 work turn ${turnKey} retry`;
+    deps.audit(repoDir, retryAudit, null);
+    hook(() => deps.loopRunEvent?.(repoDir, stepId, turnKey, 'retried'));
+    runner.requestTurn(turnKey, { preamble: active.boundaryCmd });
+    return { taken: true };
+  };
+
   return {
     // §28.5.3 — surface the injected machine completion predicates; S3/S4's gate calls through this.
     completionPredicates: deps.completionPredicates,
@@ -1778,6 +1873,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
         ({ ids, inputs } = reEnter(repoDir, stepId, r.def, readAppLoopState(repoDir)));
       }
       setCarry(repoDir, stepId, ids);
+      clearDecision(repoDir, loopName, stepId, r.def, 'enter');
       start(activeTurnFor(repoDir, loopName, stepId, r.def, { inputs, ...(opts?.slice !== undefined ? { slice: opts.slice } : {}) }), opts?.deferRequest === true);
       return 'entered';
     },
@@ -1859,10 +1955,12 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
     onStall() {
       runner.onStall();
     },
+    retry,
     onAgentWaitElapsed() {
       runner.onAgentWaitElapsed();
     },
     routeOut(repoDir, stepId, turnKey, action) {
+      if (action === 'retry') { retry(repoDir, stepId, turnKey); return; }
       // §6 — act only on the turn the payload names; a decision for a turn the engine is not running is inert.
       if (!active || active.repoDir !== repoDir || active.stepId !== stepId || active.turnKey !== turnKey) return;
       // §27.12 — every goal leg shares the turn key, so a route-out for a leg that already moved on reaches a
@@ -2062,62 +2160,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
         acceptFinalize('the work turn was accepted but could not be saved — retry or terminate', `§27 work turn ${turnKey} accepted (artifact present)`);
         return;
       }
-      // retry — re-enter the same turn (boundary + prompt), gated on injectability (§27.12).
-      // §27.10 — after a relaunch the route-out handler reconstructs this turn first (`index.ts`, and only
-      // when no live turn for this repo holds), and that reconstruction announces nothing. Retry is the
-      // operator asking the turn to RUN, so rebuild it from ONE fresh def resolution: an input that vanished
-      // since is surfaced rather than dropped from the INPUTS block in silence, one that came back is
-      // carried, and the recipe, boundary and completion contract cannot be a revision older than the
-      // inputs they are graded beside. An unresolvable def refuses the retry exactly as Accept refuses.
-      if (active.phase === 'work') {
-        const rr = deps.resolveDef(repoDir, active.loopName);
-        if (!rr.ok) {
-          // Neutralize to the same unresolved shape `resume` builds so the sibling Accept lever honours the
-          // same def-resolves precondition — a `commits`/present-`file` turn otherwise stays acceptable
-          // (completionSatisfied() unconditionally true) and fabricates a pass on a def that no longer
-          // resolves. A later retry with a resolvable def rebuilds via `activeTurnFor` from the preserved id.
-          const goal = goalReached(active);
-          active = unresolvedWorkTurn({
-            repoDir,
-            loopName: active.loopName,
-            stepId,
-            turnKey,
-            ...(active.instruction !== undefined ? { instruction: active.instruction } : {}),
-            ...(goal !== undefined ? { goal } : {}),
-          });
-          refuseRouteOut('def-unresolvable', 'the bound def no longer resolves — retry or terminate');
-          return;
-        }
-        const { inputs } = reEnter(repoDir, stepId, rr.def, readAppLoopState(repoDir));
-        active = activeTurnFor(repoDir, active.loopName, stepId, rr.def, {
-          ...(active.instruction !== undefined ? { instruction: active.instruction } : {}),
-          ...(goalReached(active) !== undefined ? { goal: goalReached(active) } : {}),
-          inputs,
-        });
-      } else if (active.phase === 'review') {
-        const { loopName, round, chosenRoster, feedback } = active;
-        const rebuilt = reviewTurnFor({ repoDir, loopName, stepId }, round, 're-enter', chosenRoster, feedback);
-        if (!rebuilt) {
-          active = {
-            ...unresolvedReviewTurn({ repoDir, loopName, stepId, turnKey, round }),
-            ...(chosenRoster ? { chosenRoster } : {}),
-            ...(feedback !== undefined ? { feedback } : {}),
-          };
-          refuseRouteOut('def-unresolvable', 'the review round no longer resolves (def or report location) — retry or terminate', round);
-          return;
-        }
-        active = rebuilt;
-      }
-      persist('working');
-      const retryAudit =
-        active.phase === 'review'
-          ? reviewRoundAuditCmd('retry', active.round)
-          : active.phase === 'consolidate'
-            ? consolidateAuditCmd('retry', active.round)
-            : `§27 work turn ${turnKey} retry`;
-      deps.audit(repoDir, retryAudit, null);
-      hook(() => deps.loopRunEvent?.(repoDir, stepId, turnKey, 'retried'));
-      runner.requestTurn(turnKey, { preamble: active.boundaryCmd });
+
     },
     requestChanges(repoDir, stepId, turnKey, feedback) {
       if (runner.state() === 'in-flight') return false; // §27.2 — never interleave a second turn
@@ -2150,6 +2193,7 @@ export function createAppLoopEngine(deps: AppLoopEngineDeps): AppLoopEngine {
       if (!r.ok) return false;
       const { ids, inputs } = reEnter(repoDir, stepId, r.def, state);
       setCarry(repoDir, stepId, ids);
+      clearDecision(repoDir, state.loop, stepId, r.def, 'redo');
       start(activeTurnFor(repoDir, state.loop, stepId, r.def, { instruction, inputs }));
       return true;
     },

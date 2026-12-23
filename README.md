@@ -27,7 +27,7 @@ Its implemented as a desktop app for running, monitoring and steering terminal c
 
 1. **Launch the controller and Agent Terminal.** The shell starts in `$HOME`; set `APP_LAUNCH_DIR` to start in a repo. Run your agent (`claude`, `codex`, …) exactly as you would in any terminal.
 2. **Install the `agent-terminal` launcher.** Open **Settings → Command line → Install**, then open a new shell. From then on, `agent-terminal [dir]` opens a terminal rooted at `dir` (default: the current directory), and `agent-terminal --controller` starts the controller. On Linux with AppImages, read [The `agent-terminal` command](#the-agent-terminal-command) first.
-3. **Install the examples.** Open **Settings** and choose **Install examples**. This copies the bundled flows and loop definitions into `~/.agent-terminal/`, the Claude Code slash commands and reviewer sub-agents into `~/.claude/` (or `$CLAUDE_CONFIG_DIR`), and the Codex skills into `~/.codex/` (or `$CODEX_HOME`, and skipped if that directory doesn't exist). You'll see a preview, and it asks before replacing any file you've changed. Run it again after upgrading to pick up updated loops.
+3. **Install the examples.** Open **Settings** and choose **Install examples**. This copies the bundled flows, step definitions and loop definitions into `~/.agent-terminal/`, the Claude Code slash commands into `~/.claude/` (or `$CLAUDE_CONFIG_DIR`), and the Codex reviewer agents and skills into `~/.codex/` (or `$CODEX_HOME`, and skipped if that directory doesn't exist). You'll see a preview, and it asks before replacing any file you've changed. Run it again after upgrading to pick up updated loops. Claude Code reviewer sub-agents aren't installed here: each run installs its own in its run folder when you start it, so start your agent session after pressing Start, or restart it when the app asks.
 4. **Pick a flow and start it.** Open a terminal in your repo (`agent-terminal ~/path/to/repo`), choose a flow from the picker in the rail, give it a GitHub issue, and press **Start**. The ticket steps use the [GitHub CLI](https://cli.github.com/) (`gh`), signed in with `gh auth login`.
 5. **Steer.** Open the quick-send overlay to send todos to the agent or capture its latest report. Watch the status bar to see what the engine is doing. It turns red when a gate needs your decision.
 
@@ -62,7 +62,7 @@ For what each bundled flow does, which one fits your ticket, and what you decide
 
 ### Review and quality gates
 
-- **Reviewer sub-agent panels.** The plan-goal, infra, red, green, refactor and integration-slice loops each have their own reviewers, installed as `<loop>--<reviewer>` sub-agents.
+- **Reviewer sub-agent panels.** The plan-goal, infra, red, green, refactor and integration-slice loops each have their own reviewers, installed as named sub-agents. For Claude Code, each run installs its flow's reviewers in its own run folder (`<run>/.claude/agents`, kept out of git through the repository's `info/exclude`) at Start and Restart, so sessions that run no loop don't load them; Codex reviewers go to `~/.codex/agents`. Claude reviewers use the exact charters and tools the run resolves, including custom flows and edited loops, with collision-resistant names. Start authorizes replacing writable files at those required destinations without another approval; unrelated agents stay untouched. If installation fails, the whole flow stops with the affected reviewer and path, repair guidance, and Retry. A failed Start or Restart also offers Cancel and runs no step entry actions. Owner permission problems include commands to run without elevation; cross-owner problems require the owner or administrator to restore appropriate access without transferring ownership. A full disk requires freeing space. Successful writes are retained for Retry. Updates remove obsolete app-generated reviewers while keeping every reviewer the flow still needs; Terminate removes the run’s generated reviewers and refuses if cleanup fails. Unrelated agents remain. Restart the agent session after changes or termination to discard previously loaded reviewers.
   - **Security** reviewers in plan, infra, green and integration-slice.
   - **Taint** reviewers in infra, green and integration-slice.
   - **Accessibility** reviewers in green and integration-slice.
@@ -115,7 +115,7 @@ A separate tray app (see [docs/controller.md](docs/controller.md)):
 ### Configuration
 
 - **Flow locations.** Flows are discovered at `~/.agent-terminal/flows/<id>/flow.yaml` (global) and `<repo>/.agent-terminal/flows/` (per repo; the repo wins a name clash).
-- **Install examples.** **Settings → Install examples** copies the example flows, loops, reviewer sub-agents, slash commands and skills into place. It previews first and asks before replacing any file you've changed. See [Getting started](#getting-started) step 2 for where each goes.
+- **Install examples.** **Settings → Install examples** copies the example flows, step definitions, loops, slash commands, Codex reviewer agents and skills into place, and offers to remove the Claude Code reviewer sub-agents older builds installed in `~/.claude/agents`. It previews first and asks before replacing any file you've changed. See [Getting started](#getting-started) step 2 for where each goes.
 - **`loop-capabilities.yaml`** tells the loops about your project:
   - `test_globs`: which files are tests (also used by the frozen-tests check).
   - `test_command`, `build_command`: guidance strings for the agent, never executed by the engine.
@@ -230,7 +230,7 @@ A *flow* is a chain of steps the app runs against a GitHub issue. Most steps are
 - **`human`**: a person decides. A loop step with no `gate_authority` in its flow file is `human`.
 - **`manual`**: not a loop. A person does the step and marks it done ([spec §18](docs/spec/18-flow-definitions-flow-yaml.md)).
 
-Merging is always left to a person. The definitions live in [`example/flows/`](example/flows) and [`example/loops-v2/`](example/loops-v2).
+Merging is always left to a person. The definitions live in [`example/flows/`](example/flows), [`example/steps/`](example/steps) and [`example/loops-v2/`](example/loops-v2). `feature-dev-v3` and `simple-dev-v1` share their `preparation`, `plan-approve`, `impl-approve` and `finalize` steps through the `dev-` step definitions in `example/steps/`. [`docs/flows/`](docs/flows/README.md) has a page for each flow with a diagram of its steps, gates and loop-backs and what each step's loop does, plus a page on how the engine runs each kind of loop.
 
 ### Choosing a flow
 
@@ -240,6 +240,7 @@ Merging is always left to a person. The definitions live in [`example/flows/`](e
 | A multi-slice feature, or an epic to split into sub-tickets | `feature-dev-v3` |
 | "Plan this, don't build it" | `plan-only` |
 | Get a repository ready for agent loops (no ticket) | `repo-setup` (build from source until a release ships it) |
+| See the smallest flow built from reusable step definitions | `two-step-example-v1` (build from source until a release ships it) |
 
 `simple-dev-v1` runs fewer reviews. Its plan approval warns you when the ticket looks too big for it, and the way out is to terminate that run and start the ticket again under `feature-dev-v3`.
 
@@ -375,9 +376,53 @@ Legend: neither step has reviewers.
 
 **When:** a new repository, or one the setup-check popup says is missing its ignore rule or capabilities file.
 
+### `two-step-example-v1`
+
+Not yet in a published release; available when built from source.
+
+**What:** The smallest flow built from reusable step definitions: two manual steps (`basic-first`, `basic-second`) from the step library in `example/steps/`, each advanced by you.
+
+**How:** press **Advance** to complete each step.
+
+```mermaid
+flowchart TD
+  first["basic-first<br/>manual"] --> second["basic-second<br/>manual"]
+```
+
+Legend: `manual` means a person completes the step. Neither step has reviewers.
+
+**When:** you want a starting point for writing your own flow from step definitions.
+
 ### Your own flows
 
 Write a `flow.yaml` in `~/.agent-terminal/flows/<id>/` (for every repo) or `<repo>/.agent-terminal/flows/<id>/` (that repo only). When names clash, the repo copy wins. The folder form lets a flow keep its own templates beside it. See [spec §18](docs/spec/18-flow-definitions-flow-yaml.md) for the format, [§27](docs/spec/27-in-terminal-loop-engine-the-live-design.md) for the loop engine, and [§28](docs/spec/28-the-full-tdd-development-process-a-chain-of-loops.md) for how the full TDD chain is built.
+
+## Claude Code window tools
+
+In **Settings → Claude Code**, choose **Install the agent-terminal tools for Claude Code**. The explicit
+install adds a user-scope MCP server and hooks to your Claude Code configuration (`CLAUDE_CONFIG_DIR` is
+honored). It preserves other entries and writes no repository configuration or `.gitignore`. Use the Remove
+action in the same view to remove only this integration. Start a new Claude Code session after installing.
+
+Claude Code sessions inside an Agent Terminal window, including loop-engine sessions, get tools to read that
+window's state, decide gates, choose/start a flow with ticket inputs, terminate a run, manage and send todos,
+and capture the latest report. This also lets you operate your window through Claude Code Remote Control.
+Sessions outside Agent Terminal list no tools. Codex support is tracked separately in #323.
+
+Gate decisions, start/stop and sending a todo work only in a **human-started turn**: type or paste your request
+into the terminal, or send it over Remote Control. Engine prompts, app injections, scheduled work and unknown
+origins are refused with a reason. Reading state and other todo actions work in any turn. A send is accepted
+for delivery after the current turn ends; one may wait per turn, and an interruption drops it. Actions that
+need a blocking dialog tell you what is waiting at the machine.
+
+While a flow run is open, its audit contains full human prompt text and time, MCP calls and outcomes, and send
+submissions/drops. MCP actions are distinguishable from UI actions. Completed runs remain open until
+Terminate; nothing is recorded outside a run. Calls are attributed to the session's current turn, including
+background work, and nested terminals count as the window's terminal. See [the feature specification](docs/spec/30-claude-code-window-tools.md).
+
+**Do not put secrets in prompts.** Full prompt text is stored in the audit without secret detection or
+redaction. If a secret is entered accidentally, it can remain in the audit. This is an accepted limitation;
+keeping secrets out of prompts is the operator's responsibility.
 
 ## Settings (environment variables)
 
@@ -387,6 +432,7 @@ Write a `flow.yaml` in `~/.agent-terminal/flows/<id>/` (for every repo) or `<rep
 | `APP_LAUNCH_DIR` | `$HOME` | Directory the session starts in. An unusable directory falls back to the default. |
 | `APP_HOME_DIR` | `$HOME` | Where app state lives (`<dir>/.agent-terminal/`). Must be an absolute path. |
 | `APP_SUBMIT_DELAY_MS` | `50` | Settle delay between an injected paste and the submitting `\r`. Raise on loaded machines/CI if "Insert & submit" submissions are swallowed. |
+| `APP_MCP_ACK_TIMEOUT_MS` | `5000` | Time to acknowledge that a window can begin an MCP operation. It does not limit a running action. Positive integer milliseconds; invalid values use the default and values above 2147483647 are clamped. |
 | `APP_QUIET_MS` | `1000` | How long the screen must stay unchanged before the agent reads as quiet. |
 | `APP_STARTUP_EXIT_GRACE_MS` | `1000` | A shell that exits sooner than this is treated as a startup failure, and the window stays open to show the diagnostic. |
 | `APP_SHELL_INTEGRATION` | on | `0` disables the bash OSC 133 hooks used for command capture. |

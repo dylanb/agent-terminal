@@ -9,13 +9,15 @@
 
 import type { FlowAutoGateView, FlowLoopView, FlowRefs, GithubRef, GithubRefKind } from '../../shared/ipc';
 import { hasFlowRefs } from '../../shared/ipc';
-import { loopGateActionable } from '../../shared/loopGate';
+import { loopGateDecidable, loopRouteOutTurn, shownErrorReason, shownVerdictRows } from '../../shared/loopGate';
 import { stripDisplayControlChars } from '../../shared/controlChars';
+import { stepLabel } from '../../shared/stepLabel';
 import { githubHttpsHref } from '../../shared/githubUrl';
 import { spillTone } from './loopStatus';
-import { autoHaltReasonText, failedEffectNotice } from '../../shared/gateAuthority';
+import { failedEffectNotice, shownAutoHaltReason } from '../../shared/gateAuthority';
 import { captureSubtreeFocus } from './dom';
 import { createPressGroup, onPress, type PressGroup } from './pressable';
+import { createTokenTable, TOKEN_TABLE_NAME, type TokenTable, type TokenTableView } from './tokenTable';
 
 /** Display label for a gate `human_option` — matches loop-flow.html's "approve · changes · impasse"
  *  (the verbose `request-changes` reads as `changes` in the compact options row). The option is
@@ -24,7 +26,7 @@ import { createPressGroup, onPress, type PressGroup } from './pressable';
 function gateOptionLabel(option: string, reopenTarget: string): string {
   const cleaned = stripDisplayControlChars(option).trim();
   if (cleaned === 'request-changes') return 'changes';
-  if (cleaned === 'back-to-red') return `Back to ${reopenTarget}`;
+  if (cleaned === 'back-to-red') return `Back to ${stepLabel(reopenTarget)}`;
   return cleaned;
 }
 
@@ -79,7 +81,7 @@ export interface LoopPanel {
    *  identifies the step the panel mirrors (the rail step name). A clearing call (both absent) must be
    *  preceded by moving focus out of the host — the close-before-clear contract `syncDockedPanel` holds
    *  (UI §4.5) — so emptying never strands focus on `<body>`. */
-  render(loop: FlowLoopView | null, title: string, refs?: FlowRefs): void;
+  render(loop: FlowLoopView | null, title: string, refs?: FlowRefs, tokens?: TokenTableView): void;
   /** Move focus onto the gate decision, the work-turn route-out, or the stable Close entry, returning
    *  whether one was there to focus. The panel owns this so a sibling never reaches into its markup for the
    *  control (§27.9 / §27.12c; WCAG 2.4.3). */
@@ -111,9 +113,10 @@ function detailRow(doc: Document, key: string, value: string, valueClass = ''): 
  *  structuralSig, §24.2.2 S5). The async ref title/body/link fill the DOM in place keyed by (kind,
  *  number), so they are excluded too. The error reason is excluded because rebuilding the live region to
  *  show it would announce nothing at all (WCAG SC 4.1.3). */
-function structuralSig(loop: FlowLoopView | null, title: string, refs?: FlowRefs): string {
+function structuralSig(loop: FlowLoopView | null, title: string, refs?: FlowRefs, tokens?: TokenTableView): string {
   return JSON.stringify([
     title,
+    tokens?.steps ?? null,
     refs?.ticket ?? null,
     refs?.pr ?? null,
     // iteration PRESENCE and actionability are structural: the iteration row and the gate-decision
@@ -134,6 +137,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
   // src/main/githubRefs.ts — so a transient failure only self-heals if the caller re-fetches).
   let liveLoop: { statusVal: HTMLElement; iterVal: HTMLElement | null; ldl: HTMLElement; reasonAnchor: HTMLElement; body: HTMLElement; autoGate: { region: HTMLElement; key: string } | null } | null = null;
   let refRows: Array<{ retry: () => void; resolved: () => boolean }> = [];
+  let tokenTable: TokenTable | null = null;
   // One group per gate, so a decision still being answered holds its own gate and no other worktree's.
   const gateGroups = new Map<string, PressGroup>();
   const gateGroupFor = (id: string): PressGroup => {
@@ -144,19 +148,12 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
   };
   const routeOuts = createPressGroup();
 
-  /** §27.12 — the `reason` row. On the patch path (a status→error transition on an already-rendered view) it
-   *  is added INSIDE the surviving live region so it announces as an addition (WCAG SC 4.1.3); on a first
-   *  render the region is built with the row already present, so that render is silent (§K.5). `anchor` is
-   *  the iteration row when a round has run, else the status row (a run-less §27 failure carries no iteration).
-   *  The reason is repo-sourced, so it is stripped of display-unsafe bytes before the live region (CWE-117),
-   *  above both branches so create and patch are covered alike. */
-  const syncReasonRow = (ldl: HTMLElement, anchor: HTMLElement, reason: string | undefined): void => {
+  const syncReasonRow = (ldl: HTMLElement, anchor: HTMLElement, clean: string | null): void => {
     const existing = ldl.querySelector<HTMLElement>('[data-loop-reason]');
-    if (!reason) {
+    if (clean === null) {
       existing?.remove();
       return;
     }
-    const clean = stripDisplayControlChars(reason);
     if (existing) {
       const v = existing.querySelector('.lv')!;
       if (v.textContent !== clean) v.textContent = clean;
@@ -174,15 +171,16 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
    *  (WCAG 4.1.2). */
   const syncAppRouteOut = (body: HTMLElement, loop: FlowLoopView): void => {
     const existing = body.querySelector<HTMLElement>('[data-app-route-out-group]');
-    if (loop.status !== 'error' || !loop.appTurn || !deps.appRouteOut) {
+    const turn = loopRouteOutTurn(loop);
+    if (turn === null || !deps.appRouteOut) {
       existing?.remove();
       return;
     }
     if (existing) return;
-    const { step, turnKey } = loop.appTurn;
+    const { step, turnKey } = turn;
     // A display-only stripped copy for the accessible names; the dispatch keeps the RAW step, which the
     // receiver matches against persisted step identity (§6) — stripping there would dispatch an unmatchable id.
-    const stepLabel = stripDisplayControlChars(step);
+    const shownStep = stepLabel(stripDisplayControlChars(step));
     const group = doc.createElement('div');
     group.className = 'gatebar';
     group.dataset.appRouteOutGroup = '';
@@ -201,8 +199,8 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       btn.setAttribute(
         'aria-label',
         action === 'terminate'
-          ? `Terminate flow from the ${stepLabel} work turn`
-          : `${label} the ${stepLabel} work turn`,
+          ? `Terminate flow from the ${shownStep} work turn`
+          : `${label} the ${shownStep} work turn`,
       );
       routeOuts.bind(btn, () => deps.appRouteOut?.(step, turnKey, action));
       group.append(btn);
@@ -244,28 +242,22 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
    *  region so they are announced as additions when the consolidator routes to the gate (WCAG 4.1.3). Added
    *  after the reason anchor, ahead of any pr/branch rows, and removed in place when they fall away. */
   const syncVerdictRows = (ldl: HTMLElement, anchor: HTMLElement, loop: FlowLoopView): void => {
-    syncNamedRow(ldl, anchor, 'loopVerdict', 'verdict', loop.verdict);
-    syncNamedRow(ldl, anchor, 'loopVerdictReason', 'verdict reason', loop.verdictReason);
+    for (const row of shownVerdictRows(loop)) syncNamedRow(ldl, anchor, row.key, row.label, row.value);
   };
 
-  /** Add / update / remove a keyed detail row in `ldl`, anchored after `anchor`. `datasetKey` is the
-   *  camelCase name; the matching `data-*` attribute is its kebab form. The value (verdict / verdict reason)
-   *  is repo-sourced, so it is stripped of display-unsafe bytes before the live region (CWE-117), above both
-   *  branches so create and patch are covered alike. */
-  const syncNamedRow = (ldl: HTMLElement, anchor: HTMLElement, datasetKey: string, label: string, value: string | undefined): void => {
+  const syncNamedRow = (ldl: HTMLElement, anchor: HTMLElement, datasetKey: string, label: string, value: string | null): void => {
     const attr = `data-${datasetKey.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
     const existing = ldl.querySelector<HTMLElement>(`[${attr}]`);
-    if (!value) {
+    if (value === null) {
       existing?.remove();
       return;
     }
-    const clean = stripDisplayControlChars(value);
     if (existing) {
       const v = existing.querySelector('.lv')!;
-      if (v.textContent !== clean) v.textContent = clean;
+      if (v.textContent !== value) v.textContent = value;
       return;
     }
-    const rowEl = detailRow(doc, label, clean);
+    const rowEl = detailRow(doc, label, value);
     rowEl.dataset[datasetKey] = '';
     anchor.after(rowEl);
   };
@@ -323,14 +315,14 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
     const { step } = loop.appTurn;
     // A display-only stripped copy for the accessible name; the dispatch keeps the RAW step, matched against
     // persisted step identity by the receiver (§6) — stripping there would arm an unmatchable id.
-    const stepLabel = stripDisplayControlChars(step);
+    const shownStep = stepLabel(stripDisplayControlChars(step));
     const btn = doc.createElement('button');
     btn.className = 'pill arm-interrupt';
     btn.dataset.armInterrupt = '';
     btn.textContent = 'Hand back to me';
     // WCAG 2.5.3 Label in Name: the accessible name must contain the visible label contiguously, so a
     // speech-input user saying "click Hand back to me" can activate it.
-    btn.setAttribute('aria-label', `Hand back to me — return the ${stepLabel} loop at the next consolidation`);
+    btn.setAttribute('aria-label', `Hand back to me — return the ${shownStep} loop at the next consolidation`);
     onPress(btn, () => deps.armInterrupt?.(step));
     body.append(btn);
   };
@@ -405,7 +397,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       for (const { reason, detail } of ag.haltReasons) {
         const li = doc.createElement('li');
         li.dataset.autoHaltReason = reason;
-        li.textContent = stripDisplayControlChars(autoHaltReasonText({ reason, detail }));
+        li.textContent = shownAutoHaltReason({ reason, detail });
         halt.append(li);
       }
       nodes.push(halt);
@@ -421,9 +413,20 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
     live.region.replaceChildren(...nodes);
   };
 
-  /** Update the live loop values + re-attempt any unresolved ref, with no teardown so focus and the
-   *  resolved DOM survive a passive push whose structure is unchanged (§24.2.2 S5). */
-  function patchInPlace(loop: FlowLoopView | null): void {
+  const tokenSection = (tokens: TokenTableView): HTMLElement => {
+    const section = doc.createElement('div');
+    section.className = 'ltokens';
+    // WCAG 2.1.1, 4.1.2
+    section.setAttribute('role', 'region');
+    section.setAttribute('aria-label', TOKEN_TABLE_NAME);
+    section.tabIndex = 0;
+    tokenTable = createTokenTable(section);
+    tokenTable.update(tokens);
+    return section;
+  };
+
+  /** No teardown, so focus and the resolved DOM survive a passive push whose structure is unchanged (§24.2.2 S5). */
+  function patchInPlace(loop: FlowLoopView | null, tokens: TokenTableView | undefined): void {
     if (loop && liveLoop) {
       // WCAG 4.1.3 — only touch the live-region text on a real change; an unchanged passive push (refs
       // only) must not rewrite these nodes, or a screen reader re-announces content that did not change.
@@ -433,7 +436,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
         const iter = String(loop.iteration);
         if (liveLoop.iterVal.textContent !== iter) liveLoop.iterVal.textContent = iter;
       }
-      syncReasonRow(liveLoop.ldl, liveLoop.reasonAnchor, loop.errorReason);
+      syncReasonRow(liveLoop.ldl, liveLoop.reasonAnchor, shownErrorReason(loop));
       syncVerdictRows(liveLoop.ldl, liveLoop.reasonAnchor, loop);
       if (liveLoop.autoGate && loop.autoGate) syncAutoGate(liveLoop.autoGate, loop.autoGate);
       syncAppRouteOut(liveLoop.body, loop);
@@ -441,15 +444,16 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       syncCatalog(liveLoop.body, loop);
       syncArmInterrupt(liveLoop.body, loop);
     }
+    if (tokens) tokenTable?.update(tokens);
     for (const r of refRows) if (!r.resolved()) r.retry();
   }
 
   return {
-    render(loop, title, refs) {
+    render(loop, title, refs, tokens) {
       const showRefs = hasFlowRefs(refs);
-      const sig = !loop && !showRefs ? null : structuralSig(loop, title, refs);
+      const sig = !loop && !showRefs ? null : structuralSig(loop, title, refs, tokens);
       if (sig === lastSig && host.childElementCount > 0) {
-        patchInPlace(loop); // §24.2.2 S5
+        patchInPlace(loop, tokens); // §24.2.2 S5
         return;
       }
       if (sig === lastSig) return; // both empty — nothing to do
@@ -458,6 +462,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       lastSig = sig;
       liveLoop = null;
       refRows = [];
+      tokenTable = null;
       if (!loop && !showRefs) return;
 
       const head = doc.createElement('div');
@@ -502,13 +507,21 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
         host.append(refsEl);
       }
 
+      const scroller = doc.createElement('div');
+      scroller.className = 'lbody';
+
       if (!loop) {
+        if (tokens) {
+          scroller.append(tokenSection(tokens));
+          host.append(scroller);
+        }
         restoreFocus(() => host.querySelector<HTMLElement>('[data-loop-close]'));
         return;
       }
 
       const body = doc.createElement('div');
-      body.className = 'lbody';
+      scroller.append(body);
+      if (tokens) scroller.append(tokenSection(tokens));
       const segH = doc.createElement('div');
       segH.className = 'seg-h';
       segH.textContent = 'State';
@@ -533,7 +546,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       liveLoop = { statusVal: statusRow.querySelector('.lv')!, iterVal: iterRow?.querySelector('.lv') ?? null, ldl, reasonAnchor, body, autoGate: null };
       // §27.12 — WHY a turn stopped, adjacent to `status: error`. Present only in error; the surviving run
       // state drops the reason on recovery.
-      syncReasonRow(ldl, reasonAnchor, loop.errorReason);
+      syncReasonRow(ldl, reasonAnchor, shownErrorReason(loop));
       // §27.6/AC5 — the consolidator verdict + reason, adjacent to the status/iteration rows.
       syncVerdictRows(ldl, reasonAnchor, loop);
       if (loop.pr !== null) ldl.append(detailRow(doc, 'pr', `#${loop.pr}`, 'sig'));
@@ -617,7 +630,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       // §27 run-less def or a display-only preview — shows the read-only row above but no clickable control,
       // because a button with no turn identity to carry would be inert (WCAG 4.1.2).
       const appTurn = loop.appTurn;
-      if (appTurn && deps.appGateDecision && loop.gateOptions && loop.gateOptions.length > 0 && loopGateActionable(loop)) {
+      if (appTurn && deps.appGateDecision && loopGateDecidable(loop)) {
         const gate = doc.createElement('div');
         gate.className = 'gatebar';
         // A labelled group so a screen-reader user hears these controls' shared purpose, not three loose
@@ -672,7 +685,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       syncCatalog(body, loop);
       syncArmInterrupt(body, loop);
 
-      host.append(body);
+      host.append(scroller);
       restoreFocus(() => host.querySelector<HTMLElement>('[data-loop-close]'));
     },
     focusDecision() {
@@ -687,6 +700,7 @@ export function createLoopPanel(host: HTMLElement, deps: LoopPanelDeps = NOOP_DE
       lastSig = null;
       liveLoop = null;
       refRows = [];
+      tokenTable = null;
     },
   };
 }

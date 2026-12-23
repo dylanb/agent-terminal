@@ -15,7 +15,7 @@ import {
 
 const dirs = (p: string): string[] => readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
 const onDisk = (rel: (flow: string, loop: string) => string): string[] =>
-  dirs(BUNDLED_LOOPS_ROOT).flatMap((flow) =>
+  ['', ...dirs(BUNDLED_LOOPS_ROOT)].flatMap((flow) =>
     dirs(join(BUNDLED_LOOPS_ROOT, flow))
       .map((loop) => join(BUNDLED_LOOPS_ROOT, flow, loop, rel(flow, loop)))
       .filter((p) => statSync(p, { throwIfNoEntry: false })?.isFile() === true),
@@ -31,14 +31,14 @@ describe('bundled loop discovery (#207 drift-test infrastructure)', () => {
 
   it('resolves each pair from its own flow folder', () => {
     for (const p of bundledFlowLoops()) {
-      expect(resolveBundledFlowLoop(p).defDir, `${p.flow}/${p.loop}`).toBe(join(BUNDLED_LOOPS_ROOT, p.flow, p.loop));
+      expect(resolveBundledFlowLoop(p).defDir, `${p.flow}/${p.loop}`).toBe(join(BUNDLED_LOOPS_ROOT, p.flow ?? '', p.loop));
     }
   });
 
   it('finds every consolidator recipe on disk, each resolved within its own flow', () => {
     const recipes = bundledConsolidatorRecipes();
     expect(recipes.map((r) => r.path).sort()).toEqual(onDisk(() => join('prompts', 'consolidate.md')).sort());
-    for (const r of recipes) expect(r.path.startsWith(join(BUNDLED_LOOPS_ROOT, r.flow) + sep)).toBe(true);
+    for (const r of recipes) expect(r.path.startsWith(join(BUNDLED_LOOPS_ROOT, r.flow ?? '') + sep)).toBe(true);
   });
 
   it('finds exactly the defs that declare a work goal and reviewers, with every prompt file each names', () => {
@@ -47,9 +47,9 @@ describe('bundled loop discovery (#207 drift-test infrastructure)', () => {
       return typeof doc.work?.goal === 'string' && (doc.reviewers ?? []).length > 0;
     });
     const found = bundledGoalLoopsWithReviewers();
-    expect(found.map((g) => join(BUNDLED_LOOPS_ROOT, g.flow, g.loop, `${g.loop}.yaml`)).sort()).toEqual(byYaml.sort());
+    expect(found.map((g) => join(BUNDLED_LOOPS_ROOT, g.flow ?? '', g.loop, `${g.loop}.yaml`)).sort()).toEqual(byYaml.sort());
     for (const g of found) {
-      const doc = yaml.load(readFileSync(join(BUNDLED_LOOPS_ROOT, g.flow, g.loop, `${g.loop}.yaml`), 'utf8')) as { work: { goal: string } };
+      const doc = yaml.load(readFileSync(join(BUNDLED_LOOPS_ROOT, g.flow ?? '', g.loop, `${g.loop}.yaml`), 'utf8')) as { work: { goal: string } };
       expect(g.goal, `${g.flow}/${g.loop}`).toBe(doc.work.goal);
       expect(g.promptFiles, `${g.flow}/${g.loop}`).toContain(g.workRecipe);
     }

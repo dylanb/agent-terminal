@@ -67,7 +67,7 @@ async function approve(run: Adopted, gate: GateOptionDef[]): Promise<Outcome> {
   const def = { gate, inputs: [], outputs: [{ id: 'report', path: run.report }], work: { recipe: '/r', artifact: 'report' } } as unknown as LoopDefV2;
   const deps: AppGateDecisionDeps = {
     readRunState: () => AT_GATE,
-    resolveDef: () => ({ ok: true, def, tierRoot: run.w.repo, defDir: run.w.repo }),
+    resolveDef: () => ({ ok: true, def, tierRoot: run.w.repo, defDir: run.w.repo, definitionFile: join(run.w.repo, 'loop.yaml') }),
     refs: () => resolveAppGateRefs({ pr: run.w.prNumber }, run.pickup),
     runSideEffect: createRealAppGateGitHub(run.w.repo),
     runCommitSideEffect: createRealAppGateCommit(run.w.repo),
@@ -91,6 +91,9 @@ async function approve(run: Adopted, gate: GateOptionDef[]): Promise<Outcome> {
     reopenStep: () => null,
     sourceSliceCount: () => {},
     maybeBeginEpicPromotion: () => ({ kind: 'not-epic' }),
+    readStepDecision: () => ({ kind: 'none' }),
+    recordDecision: () => ({ undo: () => true }),
+    auditDecision: () => undefined,
   };
   await runAppGateDecision(run.w.repo, STEP, TURN_KEY, 'approve', deps);
   return outcome;

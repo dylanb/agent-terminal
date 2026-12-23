@@ -8,6 +8,7 @@ import {
   REVIEWER_HANDOFF_BEGIN,
   REVIEWER_HANDOFF_END,
   reviewRoster,
+  reviewerAgentFor,
 } from '../../src/main/reviewTurn';
 import { DOCUMENTATION_DEFINITION_LINES, NIT_DEFINITION_LINES } from '../../src/shared/reviewJudgement';
 import { sentenceStates, sentencesOf, statesText } from '../helpers/statesText';
@@ -101,7 +102,7 @@ describe('composeReviewAndFixPrompt — what it carries from its inputs (§27.5)
   it('names every roster persona by the sub-agent type that carries its charter, and never hands over a charter path', () => {
     const p = composeReviewAndFixPrompt(req());
     for (const r of reviewRoster(def())) {
-      expect(p).toContain(`${r.loop}--${r.persona}`);
+      expect(p).toContain(reviewerAgentFor('claude-code', r));
       expect(p).not.toContain(r.charter);
     }
   });
@@ -530,5 +531,32 @@ describe.each([
   it('still asks for file:line, issue, consequence and fix with no severity', () => {
     expect(handoff()).toMatch(/file:line, the issue, its concrete consequence, and the fix/);
     expect(handoff()).toMatch(/do not rate severity/i);
+  });
+});
+
+describe('composeReviewAndFixPrompt: a deciding step is told where its decision goes', () => {
+  const base = {
+    roster: reviewRoster(def()),
+    sections: def().report.sections,
+    reportRel: '.agent-terminal/loop/reports/2.json',
+    round: 2,
+    turnKey: 'review-triage',
+    doneRelPath: '.agent-terminal/loop/turn-done',
+    agentKind: 'claude-code' as const,
+  };
+  const decision = { rel: '.agent-terminal/loop/artifacts/d.json', values: ['confirmed', 'rejected'], checkCommand: 'DECISION-CHECK-CMD' };
+
+  it("a deciding round's prompt names its decision file, each value and the check command", () => {
+    const prompt = composeReviewAndFixPrompt({ ...base, decision });
+    expect(prompt).toContain(decision.rel);
+    expect(prompt).toContain('confirmed');
+    expect(prompt).toContain('rejected');
+    expect(prompt).toContain('DECISION-CHECK-CMD');
+  });
+
+  it('a round with no decision names no decision file and no decision check', () => {
+    const prompt = composeReviewAndFixPrompt(base);
+    expect(prompt).not.toContain(decision.rel);
+    expect(prompt).not.toContain('DECISION-CHECK-CMD');
   });
 });

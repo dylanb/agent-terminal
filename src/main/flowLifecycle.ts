@@ -1,14 +1,16 @@
 // §18.7.2 / §18.7.4 / §25
 
+import { REVIEWERS_REMOVED_NOTICE } from './runReviewers';
+import type { FlowLike } from '../shared/audit';
 import type { FlowStateView, RebindChoice, RebindResult, StepMissingConsent } from '../shared/ipc';
-import type { FlowManager } from './flow';
+import type { FlowManager, TerminateResult } from './flow';
 import type { HeldRunRecovery } from './heldRunRecovery';
 import type { PendingNotices } from './pendingNotices';
 import type { LockedResult, WorktreeLock } from './worktreeLock';
 import { errMsg } from './errno';
 
 export type LifecycleTerminateResult =
-  | { outcome: 'reset'; view: FlowStateView }
+  | { outcome: 'reset'; view: FlowStateView; cleanupFailures?: string[] }
   | { outcome: 'refused'; cause: 'not-begun'; view: FlowStateView }
   | { outcome: 'refused'; cause: 'locked' | 'failed'; reason: string; view: FlowStateView };
 
@@ -23,7 +25,9 @@ export interface FlowLifecycleDeps {
   forgetRunEntry(repoKey: string): void;
   /** §27.9.1 — end the engine-held run: called on every reset of the run to not_started. */
   endRun(repoKey: string): void;
+  removeReviewers(repoKey: string): string[];
   recordTerminate(repoKey: string): void;
+  recordRollback(repoKey: string, before: FlowLike, after: FlowLike): void;
   clearTodos(repoKey: string): void;
   clearSliceBrief(repoKey: string): void;
   clearMonitor(): void;
@@ -48,28 +52,48 @@ const ACTIVE_TURN_REASON =
 
 const ROLLBACK_FAILED_REMEDY = 'The step was not rolled back; Terminate the run to end it.';
 
-function bestEffort(effect: () => void): void {
+function bestEffort(effect: () => void): string | null {
   try {
     effect();
+    return null;
   } catch (e) {
-    console.error('flow lifecycle side effect failed:', errMsg(e));
+    const reason = errMsg(e);
+    console.error('flow lifecycle side effect failed:', reason);
+    return reason;
   }
 }
 
+export function terminateWithReviewers(flow: Pick<FlowManager, 'terminate' | 'state'>, repoKey: string, removeReviewers: (repoKey: string) => string[]): TerminateResult {
+  const problems = removeReviewers(repoKey);
+  if (problems.length > 0) {
+    const reason = `Reviewer cleanup failed; repair the named problem and retry Terminate. ${problems.join('\n')}`;
+    return { outcome: 'refused', cause: 'failed', reason, view: { ...flow.state(repoKey), notice: reason } };
+  }
+  const result = flow.terminate(repoKey);
+  if (result.outcome === 'reset') result.view = { ...result.view, notice: [result.view.notice, REVIEWERS_REMOVED_NOTICE].filter(Boolean).join(' ') };
+  return result;
+}
+
 export function createFlowLifecycle(deps: FlowLifecycleDeps): FlowLifecycle {
-  const afterTerminateReset = (repoKey: string): void => {
-    bestEffort(() => deps.forgetRunEntry(repoKey));
-    bestEffort(() => deps.endRun(repoKey));
-    bestEffort(() => deps.releaseLoopTurn(repoKey));
-    bestEffort(() => deps.recordTerminate(repoKey));
-    bestEffort(() => deps.clearTodos(repoKey));
-    bestEffort(() => deps.clearSliceBrief(repoKey));
-    bestEffort(() => deps.clearMonitor());
-    bestEffort(() => deps.flowChanged());
+  const afterTerminateReset = (repoKey: string): string[] => {
+    const failures: string[] = [];
+    const apply = (name: string, effect: () => void): void => {
+      const reason = bestEffort(effect);
+      if (reason !== null) failures.push(`${name}: ${reason}`);
+    };
+    apply('Forget run entry', () => deps.forgetRunEntry(repoKey));
+    apply('End run', () => deps.endRun(repoKey));
+    apply('Release loop turn', () => deps.releaseLoopTurn(repoKey));
+    apply('Record termination', () => deps.recordTerminate(repoKey));
+    apply('Clear todos', () => deps.clearTodos(repoKey));
+    apply('Clear slice brief', () => deps.clearSliceBrief(repoKey));
+    apply('Clear captures', () => deps.clearMonitor());
+    apply('Refresh flow', () => deps.flowChanged());
+    return failures;
   };
 
   const terminate = (repoKey: string): LifecycleTerminateResult => {
-    const locked = deps.lock.withWorktreeLock(repoKey, () => deps.flow.terminate(repoKey));
+    const locked = deps.lock.withWorktreeLock(repoKey, () => terminateWithReviewers(deps.flow, repoKey, deps.removeReviewers));
     if (!locked.ok) {
       const { reason } = locked;
       return { outcome: 'refused', cause: 'locked', reason, view: deps.presentView(repoKey, { ...deps.flow.state(repoKey), notice: reason }) };
@@ -77,8 +101,8 @@ export function createFlowLifecycle(deps: FlowLifecycleDeps): FlowLifecycle {
     const result = locked.value;
     const view = deps.presentView(repoKey, result.view);
     if (result.outcome === 'reset') {
-      afterTerminateReset(repoKey);
-      return { outcome: 'reset', view };
+      const cleanupFailures = afterTerminateReset(repoKey);
+      return { outcome: 'reset', view, ...(cleanupFailures.length > 0 ? { cleanupFailures } : {}) };
     }
     return result.cause === 'failed'
       ? { outcome: 'refused', cause: 'failed', reason: result.reason, view }
@@ -96,16 +120,21 @@ export function createFlowLifecycle(deps: FlowLifecycleDeps): FlowLifecycle {
       return result;
     },
     rollbackStep(repoKey, stepId) {
-      let locked: LockedResult<FlowStateView>;
+      let locked: LockedResult<{ before: FlowStateView; after: FlowStateView }>;
       try {
-        locked = deps.lock.withWorktreeLock(repoKey, () => deps.flow.revertStep(repoKey, stepId));
+        locked = deps.lock.withWorktreeLock(repoKey, () => {
+          const before = deps.flow.state(repoKey);
+          return { before, after: deps.flow.revertStep(repoKey, stepId) };
+        });
       } catch (e) {
         bestEffort(() => deps.flowChanged());
         throw new Error(`${errMsg(e)} ${ROLLBACK_FAILED_REMEDY}`);
       }
       if (!locked.ok) throw new Error(`${locked.reason} ${ROLLBACK_FAILED_REMEDY}`);
-      if (locked.value.status === 'not_started') bestEffort(() => deps.endRun(repoKey));
-      return locked.value;
+      const { before, after } = locked.value;
+      bestEffort(() => deps.recordRollback(repoKey, before, after));
+      if (after.status === 'not_started') bestEffort(() => deps.endRun(repoKey));
+      return after;
     },
     rebind(repoKey, choice, ifStepMissing) {
       if (deps.loopTurnActive(repoKey)) return { ok: false, reason: ACTIVE_TURN_REASON };

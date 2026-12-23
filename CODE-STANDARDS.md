@@ -105,6 +105,17 @@ discriminated union, never a flat record with fields dead in some modes — a fl
 dummy the mode ignores. `BundleLocation` (`packaged: true` carries `resourcesPath`; `packaged: false`
 carries `appPath`) is the shape to copy.
 
+**The same boundary rule applies to every module interface, not only injected dependencies.** A module
+owns its domain rules and the coordination needed to carry out its operations. Callers request operations
+and consume domain results; they do not inspect internal state to reconstruct validation, reproduce a
+required sequence of calls, or depend on persistence and audit serialization shapes. Expose only the
+information the caller's task requires. Litmus: can the implementation or storage change while callers
+and their behavior tests remain unchanged, provided the public behavior stays the same?
+
+`flow.ts` owns entry validation through `validateEntryInputs`; `mcpGateOperations.ts` owns gate
+coordination; MCP todo results use a public projection instead of exposing stored records. These are
+examples of ownership, not a requirement to add an adapter to every module.
+
 ## Code that acts on a kind handles every kind
 
 When a value names its kind (a discriminated union's tag, a string-literal union, a `kind` field), every place
@@ -143,6 +154,13 @@ pass, with the tally shown. A suite never observed green in a valid environment 
 redness gets pre-explained as "the environment" and stops being a signal, which is how a real defect hides
 behind a red bar. A failing, unrunnable or broken suite is never normalized or deferred to CI; only when
 the Podman harness itself cannot run is it grounds to stop and escalate.
+
+In an agent-loop flow, *done* is the ticket's end (spec §28.8 item 4). A build step (infra, RED, GREEN and
+refactor, and `simple-dev-v1`'s dev step) shows a run of the unit, integration and `browser` suites plus the
+e2e specs for its slice or increment, if it has one, and those that cover the files it changed (a spec that
+uses a changed harness, fixture or fake covers it), all passing except the new or edited tests a RED expects
+to fail by assertion. The full Podman e2e runs at the integration-slice gate and at finalization, and the test
+proof runs everything before a PR is ready or merges.
 
 ## Untrusted data crosses a boundary as data, never as syntax
 
@@ -200,6 +218,12 @@ lexical escape (CWE-22), a symlink the caller would follow out (CWE-59), and a l
 the read (CWE-367). It lives in `src/main/`, not `src/shared/`, because it needs `node:fs` and `src/shared/`
 must stay renderer-importable.
 
+An `unresolvable` refusal carries the `error` that stopped resolution (`realpathBoundedResult` does the same
+for a bare path). A caller that reports it to a human names the path, `errMsg(error)`, and the
+[repair advice](#recovery-advice-for-a-filesystem-failure--srcmainfilerepairadvicets-never-hand-written)
+for that path scoped `within` the same jail: an unreadable folder has a fix the operator can run, and
+"unresolvable" alone does not say which folder or why.
+
 ## Who can write a path — `src/main/ownerOnlyPath.ts`, never inline
 
 Code that trusts a location not to be swapped by another local user (a folder it reuses, a file the app will
@@ -224,6 +248,25 @@ module. `isErrno(e, code)` narrows `unknown` (a thrown non-`Error` fails closed)
 misspelled code compiles, never matches, and silently turns a handled failure into an escaping one.
 `errMsg(e)` is the same rule for the message. Inline casts grow back at every new filesystem callsite. An
 unused `ErrnoCode` member is a claim about the code that is not true — widen it only when a caller needs it.
+
+## Recovery advice for a filesystem failure — `src/main/fileRepairAdvice.ts`, never hand-written
+
+A filesystem failure shown to the operator gets its recovery steps from `repairAdvice(error, target, access,
+scope)`, never from inline chmod or "…, then Retry" text. The advice is a command the operator may paste,
+so its safety rules live in one place:
+
+- A full disk (`ENOSPC`) gets no command: free space, then Retry.
+- A permission failure names the first ancestor folder that blocks entry, else the target (or its nearest
+  existing parent), and offers `chmod` with the narrowest mode for the `access` needed, its path quoted
+  through `shellQuote` — only to the operator who owns that path, never with `sudo`. A path owned by someone
+  else, or an app running as root, gets instructions to ask the owner or an administrator, not a command.
+- A path derived from repo content passes `within(jail)` with the jail it was confined to, so the advice
+  never points outside it; an unconfinable path gets manual instructions instead of a command.
+- Any other error says to correct or restore the named file, then Retry.
+
+A message that hand-writes its own recovery is the one that will suggest an elevated or unquoted command, or
+a path outside the jail. A failure that is not about filesystem access — a malformed declaration, a git
+rule that un-ignores a file — states its own correction, because no errno decides it.
 
 ## Tree-walks that must distinguish absent from unreadable — `src/main/dirEntries.ts`
 
@@ -350,11 +393,23 @@ them — a per-file entry is redundant where the directory is already ignored, a
 and leaves a pre-existing one **byte-for-byte unchanged**.
 
 This generalizes: production never **silently** rewrites a user's tooling config — `.git/`, editor
-configs, shell rc files — to tidy its own state. The exemption is an **explicit, user-invoked install
-action** (§23.5; the §18.1 install-examples action and its destinations), and it is an exemption from
-*silence*, not from care: it writes only where the user asked, asks before replacing a file it did not
-create, leaves a declined file byte-for-byte unchanged, and never deletes. Writing into a directory another
-tool owns — `~/.claude/skills`, `~/.claude/commands` — is permitted on exactly those terms and no others.
+configs, shell rc files — to tidy its own state. There are two exemptions, each on its own terms.
+
+**Installing into the user's global directories.** An **explicit, user-invoked install action** (§23.5;
+the §18.1 install-examples action and its destinations) writes files into the user's global directories for
+use — `~/.claude/skills`, `~/.claude/commands`, `~/.claude/agents`, the flow home, the Codex home. It is an
+exemption from *silence*, not from care: it writes only where the user asked, asks before replacing a file
+it did not create, leaves a declined file byte-for-byte unchanged, and never deletes. Writing into a
+directory another tool owns is permitted on exactly those terms and no others.
+
+**Installing a run's reviewers into the repository at flow start.** The terms above do **not** apply to a
+run's own reviewer install (§27.4), which pressing Start or Restart authorizes with no further approval. It
+writes only the run folder's `.claude/agents/agent-terminal--*.md` reviewer files and one app-owned line,
+`/.claude/agents/agent-terminal--*.md`, in the repository's `info/exclude`, at Start, at Restart, or when a
+reviewed turn is checked. It replaces any writable file at a required reviewer destination regardless of
+who wrote it, removes the generated reviewers it wrote that the flow no longer needs, and leaves every
+other file untouched. It never writes `.gitignore` or the user's global agents directory. When an install
+fails, the flow stays stopped until the operator fixes the cause and retries.
 
 ## IPC payloads carry resource identity; the receiver never re-derives it from ambient state
 
@@ -416,6 +471,18 @@ surface's first read replies is newer than that reply and wins, and a refused or
 surface on the last value the owner reported. Always-on-top is the live instance: `controllerAlwaysOnTop.ts`
 owns it in main, and the window switch (`alwaysOnTopControl.ts`) and the tray item both request it. A value
 with a single surface that cannot be refused (the controller theme) needs none of this.
+
+## Resources follow their owner's lifetime, including asynchronous startup
+
+A window, session or operation that owns a resource also owns its release. Establish that lifetime
+relationship as part of acquisition, before later startup work can leave cleanup unwired. If the owner
+ends while acquisition is pending, release the acquired resource instead of publishing it as live.
+Repeated close paths must be safe; callers must not each reproduce the startup/teardown sequence.
+
+Tests cover owner closure before, during and after asynchronous acquisition, including connected clients
+where applicable. A cleanup test keeps the containing process alive so process exit cannot supply the
+cleanup the application omitted, and must fail when that cleanup is disabled. The MCP window bridge's
+lifetime owner and its real-socket and Electron tests are the live example.
 
 ## A best-effort or cosmetic side effect must never abort the critical path it sits on
 
@@ -550,6 +617,17 @@ return a value that names each outcome and choose the entry from it — the epic
 `EpicGateOutcome` and records "confirmation shown" only on `preview-raised`, with a block recorded as a
 distinct kind. RED-test both directions: the entry appears when the outcome happened, and is absent when a
 different one did — a bug that writes the entry every time passes a one-direction test.
+
+**Authorization and its audit record consume the same observation.** When a record explains why an
+action was allowed or refused, carry the evidence used by that decision into the record; never perform a
+second lookup of mutable state and present its answer as the original reason. If freshness checks require
+a new observation before acting, the decision and its record both use that new observation. This extends
+the occurrence-identity rule: shared classification logic alone cannot prevent two reads at different
+times from disagreeing. Record the actual operation outcome separately from its authorization evidence.
+
+`mcpCallHandler.ts` passes one paired origin/prompt observation to authorization and audit. Tests change
+the surrounding state or overlap calls and verify each record retains the evidence used for its own
+decision, without borrowing a later prompt or another call's attribution.
 
 ## Comments state ONLY what the code cannot
 
