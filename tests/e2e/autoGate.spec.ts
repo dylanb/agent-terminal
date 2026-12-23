@@ -21,6 +21,7 @@ import {
   b64,
   exampleConfigDir,
   goalBlockedCmd,
+  FAKE_AGENT_READY,
   goalProgressCmd,
   seedFakeAgentSteps,
   seedFakeAgentV2,
@@ -154,6 +155,7 @@ async function launchInto(
   await typeCommand(`cd ${shellQuote(repo)}`);
   if (control !== null) await expect(flowControl()).toHaveText(control, { timeout: UI_MS });
   await typeCommand('fake-agent');
+  await expect(page.locator('.xterm-rows')).toContainText(FAKE_AGENT_READY, { timeout: UI_MS });
   return { home, repo, logFile };
 }
 
@@ -392,7 +394,7 @@ test('a gate that stops for the operator asks the agent why: a `human` gate says
     .poll(() => injectedLog(repo), { timeout: UI_MS })
     .toContain('Why does this gate need me?')
     .catch(failWithDiagnosis(home, repo));
-  expect(injectedLog(repo)).toMatch(/the operator's by design/);
+  await expect.poll(() => injectedLog(repo), { timeout: UI_MS }).toMatch(/the operator's by design/);
   expect(flowState(repo)).toMatch(/^step: green$/m);
 });
 
@@ -1136,7 +1138,7 @@ test('#251 relaunch reconstructs finalization evidence and preserves the human s
   recordDisposition(repo, { source: 'catalog', tier: 'global', id: FEATURE_DEV_ID });
   createFlowStateStore(repo).write({ step: 'finalize', status: 'in_progress', ...run, inputs: { ticket: '176' } });
   createTrustedPickups({ currentRun: () => run, persistFailed: (_repo, reason) => { throw new Error(reason); }, forgetFailed: (_repo, reason) => { throw new Error(reason); } })
-    .set(repo, { pr: 4242, issue: 176, branch: 'plan-loop/issue-176', initialStatus: 'planning' });
+    .set(repo, { kind: 'opened', pr: 4242, issue: 176, branch: 'plan-loop/issue-176', initialStatus: 'planning' });
   writeAppLoopState(repo, {
     loop: 'finalize-loop', step: 'finalize', turnKey: 'work-finalize', status: 'complete',
     verdict: 'stop for a human', verdictReason: 'Theme choice and billing need answers.',

@@ -1,3 +1,6 @@
+import { createMcpGateOperations } from '../../src/main/mcpGateOperations';
+import { mcpActions as createMcpActions } from '../helpers/mcpActions';
+import type { McpWindowState } from '../../src/shared/mcpWindowState';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -11,15 +14,19 @@ import {
   type DefResolution,
   type StartRun,
 } from '../../src/main/autoGate';
-import { stepScopedAdvance, type AppGateDecisionDeps, type ApproveClaim, type ApproveDecider, type GateApproveOutcome } from '../../src/main/appGateDecision';
+import { recordOnFlow, stepScopedAdvance, type AppGateDecisionDeps, type ApproveClaim, type ApproveDecider, type GateApproveOutcome } from '../../src/main/appGateDecision';
 import {
   composeEngineApprove,
+  composeHumanApprove,
   composeHumanDecisionRunners,
   composeLoopBindingResolve,
   composeObservedResolveDef,
   composeRecordFlowTransition,
   composeStartTransition,
+  composeStepDecisionRead,
 } from '../../src/main/autoGateComposition';
+import { readStepDecision } from '../../src/main/stepDecision';
+import { decisionProblemText } from '../../src/shared/flowBranch';
 import { createFlowManager } from '../../src/main/flow';
 import type { GateDecisionOption } from '../../src/shared/ipc';
 import { createWorktreeFixture } from '../helpers/worktreeFixture';
@@ -30,6 +37,7 @@ import {
   armInterrupt,
   clearBaselineCommit,
   loopAreaFile,
+  isGateAccepted,
   readAppLoopState,
   readArmedInterrupt,
   readBaselineCommit,
@@ -53,6 +61,7 @@ import type { ConsolidatorVerdict } from '../../src/shared/consolidatorOutput';
 import type { FlowStepDef } from '../../src/main/flow';
 import { gateDecisionDecider, gateDecisionKind, parseAutoHaltReasons } from '../../src/shared/audit';
 import type { AutoHaltReason } from '../../src/shared/gateAuthority';
+import { MARKED_BINDING_REASON, RETIRED_LOOP_NAMESPACE, type LoopBinding } from '../../src/shared/loopNamespace';
 import { createVirtualClock, type VirtualClock } from '../helpers/virtualClock';
 import { createAppLoopEngineHarness, CONSOLIDATE_KEY, REVIEW_KEY, ROSTER, STEP, TEST_BRANCH, TURN_KEY } from '../helpers/appLoopEngineHarness';
 import { roundReportWithDisposition } from '../helpers/roundReports';
@@ -172,13 +181,15 @@ const flowView = (loop: FlowLoopView): FlowStateView => ({
   stepName: STEP,
   runStarted: 'never-started' as const,
   steps: [STEP, 'next'],
+  stepRuns: ['runs', 'runs'],
+  decisions: {},
   position: 1,
   total: 2,
   status: 'in_progress',
   loop,
 });
 
-function makeRig(opts: { approveAttached?: boolean; auditThrows?: boolean; defThrows?: () => boolean; defFor?: (loop: string) => DefResolution | null; runInProgress?: () => boolean; onPush?: (repoKey: string) => void; env?: NodeJS.ProcessEnv } = {}): Rig {
+function makeRig(opts: { approveAttached?: boolean; auditThrows?: boolean; decisionRead?: AutoGateDeps['readStepDecision']; defThrows?: () => boolean; defFor?: (loop: string) => DefResolution | null; runInProgress?: () => boolean; onPush?: (repoKey: string) => void; env?: NodeJS.ProcessEnv } = {}): Rig {
   const clock = createVirtualClock(0);
   const audits: Rig['audits'] = [];
   const errors: Rig['errors'] = [];
@@ -223,6 +234,7 @@ function makeRig(opts: { approveAttached?: boolean; auditThrows?: boolean; defTh
     askAgentWhy: (question: string) => void asked.push(question),
     withdrawAgentQuestion: () => void (withdrawn += 1),
     currentSlice: () => sliceNow,
+    readStepDecision: opts.decisionRead ?? composeStepDecisionRead(composeObservedResolveDef(ctxFor)),
   } as AutoGateDeps);
   if (opts.approveAttached !== false) gate.attachApprove((dir, step, turnKey, decider) => {
     const a: Approval = { repoDir: dir, step, turnKey, decider: decider.kind };
@@ -800,6 +812,24 @@ describe('autoGate — a gate that stops for the operator asks the agent why (N9
     expect(rig.withdrawn()).toBe(before + 1);
   });
 
+  it('a halt on a resumable stall asks the agent to finish its turn by writing its done-file', () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    rig.gate.loopRunEvent(repoDir, STEP, TURN, { resumableStall: { doneRelPath: '.agent-terminal/loop/turn-done' } });
+    expect(rig.asked).toHaveLength(1);
+    expect(rig.asked[0]).toContain('(b) loop error or accepted failed turn');
+    const line = rig.asked[0]!.split('\n').find((l) => l.includes('.agent-terminal/loop/turn-done'));
+    expect(line).toContain(TURN);
+  });
+
+  it('a halt on a turn error that is not a stall names no done-file', () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    rig.gate.loopRunEvent(repoDir, STEP, TURN, 'error');
+    expect(rig.asked).toHaveLength(1);
+    expect(rig.asked[0]).not.toContain('turn-done');
+  });
+
   it('an agent question that throws never aborts the halt', async () => {
     const rig = makeRig();
     startTrusted(rig);
@@ -1204,6 +1234,7 @@ describe('autoGate — S1 fail-closed halts from real captures (N9b.6)', () => {
 
 describe('autoGate — every engine approve outcome other than `advanced` halts the gate (N9b.6(k)/(l), #137 S1)', () => {
   it.each([
+    ['input-invalid', { kind: 'input-invalid', reason: 'ticket is required' } as GateApproveOutcome, 1, 'approve-not-persisted', 'ticket is required'],
     ['refused', { kind: 'refused', reason: 'the run-state no longer matches the gate' } as GateApproveOutcome, 1, 'approve-not-persisted', 'the run-state no longer matches the gate'],
     ['accept-failed', { kind: 'accept-failed', reason: 'ENOSPC' } as GateApproveOutcome, 0, 'approve-not-persisted', 'ENOSPC'],
     ['blocked', { kind: 'blocked' } as GateApproveOutcome, 1, 'epic-promotion', undefined],
@@ -1662,8 +1693,8 @@ const COMMIT_GATE = { gate: [{ option: 'approve', sideEffects: [{ kind: 'commit'
 function approveDeps(over: Partial<AppGateDecisionDeps> & { advances?: string[] } = {}): AppGateDecisionDeps {
   return {
     readRunState: () => GATE_RUN,
-    resolveDef: () => ({ ok: true, def: COMMIT_GATE, tierRoot: '/tmp/tier', defDir: '/tmp/tier/loop' }),
-    refs: () => ({ pr: null, ticket: null, bootstrap: null }),
+    resolveDef: () => ({ ok: true, def: COMMIT_GATE, tierRoot: '/tmp/tier', defDir: '/tmp/tier/loop', definitionFile: '/tmp/tier/loop/loop.yaml' }),
+    refs: () => ({ pr: null, ticket: null, pickup: null }),
     runSideEffect: async () => ({ outcome: 'done' }),
     runCommitSideEffect: async () => ({ outcome: 'committed', sha: SHA, branch: 'main' }),
     runPushSideEffect: async () => {},
@@ -1686,6 +1717,9 @@ function approveDeps(over: Partial<AppGateDecisionDeps> & { advances?: string[] 
     reopenStep: () => null,
     sourceSliceCount: () => {},
     maybeBeginEpicPromotion: () => ({ kind: 'not-epic' }),
+    readStepDecision: () => ({ kind: 'none' }),
+    recordDecision: () => null,
+    auditDecision: () => {},
     ...over,
   };
 }
@@ -1694,7 +1728,7 @@ function approveDeps(over: Partial<AppGateDecisionDeps> & { advances?: string[] 
 const plantedApproveDeps = (over: Partial<AppGateDecisionDeps> & { advances?: string[] } = {}): AppGateDecisionDeps =>
   approveDeps({ readRunState: (dir) => readAppLoopState(dir), resolveDef: (dir, name) => resolveLoopDefV2(name, ctxFor(dir)), ...over });
 
-const inProgress = (stepName: string): FlowStateView => ({ stepName, runStarted: 'never-started' as const, steps: [stepName], position: 1, total: 1, status: 'in_progress' });
+const inProgress = (stepName: string): FlowStateView => ({ stepName, runStarted: 'never-started' as const, steps: [stepName], stepRuns: ['runs'], decisions: {}, position: 1, total: 1, status: 'in_progress' });
 
 // The S1 production composition (plan "The slice that introduces each factory"): built in `index.ts`'s order
 // against the real controller, so a missing attach or a factory that needs a later one fails here, not at startup.
@@ -1702,13 +1736,14 @@ describe('autoGate — the S1 composition, built in order (#137 S1)', () => {
   const git = { fx: null as ReturnType<typeof createGitRepoFixture> | null };
   afterEach(() => git.fx?.cleanup());
 
-  it('constructs createAutoGate → composeObservedResolveDef, composeRecordFlowTransition → composeEngineApprove → attachApprove → composeStartTransition, composeLoopBindingResolve, and the first clean `auto` gate advances', async () => {
+  it('constructs composeObservedResolveDef → createAutoGate, composeRecordFlowTransition → composeEngineApprove → attachApprove → composeStartTransition, composeLoopBindingResolve, and the first clean `auto` gate advances', async () => {
     git.fx = createGitRepoFixture();
     repoDir = git.fx.makeGitRepo('autogate-compose');
     git.fx.writeRepoFile(repoDir, 'README.md', 'compose\n');
     git.fx.commitAll(repoDir, 'init');
     const clock = createVirtualClock(0);
     const advances: string[] = [];
+    const observed = composeObservedResolveDef((dir) => ({ tiers: tiers(), repoDir: dir }));
     const gate = createAutoGate({
       audit: () => {},
       resolveDef: (dir) => plantedResolution(dir),
@@ -1722,8 +1757,8 @@ describe('autoGate — the S1 composition, built in order (#137 S1)', () => {
       askAgentWhy: () => {},
       withdrawAgentQuestion: () => {},
       currentSlice: () => 1,
+      readStepDecision: composeStepDecisionRead(observed),
     });
-    const observed = composeObservedResolveDef((dir) => ({ tiers: tiers(), repoDir: dir }));
     const record = composeRecordFlowTransition({ recordTransition: () => {} }, gate);
     const engineApprove = composeEngineApprove(() => plantedApproveDeps({ advances }), () => 'app');
     gate.attachApprove(engineApprove);
@@ -1957,6 +1992,8 @@ const flowAt = (steps: FlowStepDef[], stepName: string, status: FlowStateView['s
   stepName,
   runStarted: 'never-started' as const,
   steps: steps.map((st) => st.id),
+  stepRuns: steps.map(() => 'runs' as const),
+  decisions: {},
   position: Math.max(1, steps.findIndex((st) => st.id === stepName) + 1),
   total: steps.length,
   status,
@@ -2246,6 +2283,94 @@ describe('autoGate — one decider per gate, through the composed runners (AC10,
   });
 });
 
+describe('autoGate — the human approve the Approve control and the MCP approve share (#322)', () => {
+  const PICKUP_HOLD = 'confirm or cancel the ticket pickup before deciding the gate';
+  const humanApprove = (rig: Rig, opts: { pickupHold?: string; binding?: LoopBinding; outcome?: GateApproveOutcome } = {}) =>
+    composeHumanApprove(rig.gate, {
+      pickupHold: () => opts.pickupHold ?? null,
+      bindingOf: () => opts.binding ?? 'app',
+      approve: async (dir, step, turnKey) => {
+        if (opts.outcome !== undefined) return opts.outcome;
+        writeAppLoopState(dir, { loop: LOOP, step, turnKey, status: 'accepted' }, FIXED);
+        return { kind: 'advanced', effectFailures: [] };
+      },
+    });
+  const accepted = (): boolean => readAppLoopState(repoDir)?.status === 'accepted';
+
+  it('an approve at a halted auto gate is taken, settles the halt and withdraws the question the halt asked', async () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    await reachGate(rig, 'stop for a human');
+    const withdrawnBefore = rig.withdrawn();
+    const outcome = await humanApprove(rig)(repoDir, STEP, TURN);
+    await flush();
+    expect({ outcome, accepted: accepted(), haltReasons: rig.view().autoGate?.haltReasons ?? [], questionsWithdrawn: rig.withdrawn() - withdrawnBefore }).toEqual({
+      outcome: { kind: 'advanced', effectFailures: [] },
+      accepted: true,
+      haltReasons: [],
+      questionsWithdrawn: 1,
+    });
+  });
+
+  it('an approve that reaches the deciding gate before the engine stands the engine down: no engine approve runs', async () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    rig.gate.gateReaching(repoDir, STEP, TURN, 'clean', 'verdict');
+    writeAppLoopState(repoDir, { loop: LOOP, step: STEP, turnKey: TURN, status: 'complete', round: 1, verdict: 'clean' }, FIXED);
+    const outcome = await humanApprove(rig)(repoDir, STEP, TURN);
+    rig.gate.gateReached(repoDir, STEP, TURN);
+    await flush();
+    expect({ outcome: outcome.kind, engineApprovals: rig.approvals, engineEntries: engineDecided(rig) }).toEqual({ outcome: 'advanced', engineApprovals: [], engineEntries: [] });
+  });
+
+  it.each([
+    ['a pending pickup confirmation', { pickupHold: PICKUP_HOLD }, PICKUP_HOLD],
+    ['a step bound to the retired engine', { binding: RETIRED_LOOP_NAMESPACE }, MARKED_BINDING_REASON],
+  ] as const)('%s refuses the approve, naming why, before it is accepted; as at the Approve control, the attempt still withdraws the halt\'s question and the halt stays', async (_name, opts, reason) => {
+    const rig = makeRig();
+    startTrusted(rig);
+    await reachGate(rig, 'stop for a human');
+    const withdrawnBefore = rig.withdrawn();
+    const outcome = await humanApprove(rig, opts)(repoDir, STEP, TURN);
+    await flush();
+    expect({ outcome, accepted: accepted(), haltReasons: rig.view().autoGate?.haltReasons ?? [], questionsWithdrawn: rig.withdrawn() - withdrawnBefore }).toEqual({
+      outcome: { kind: 'refused', reason },
+      accepted: false,
+      haltReasons: [{ reason: 'stop-for-a-human' }],
+      questionsWithdrawn: 1,
+    });
+  });
+
+  it.each<[string, GateApproveOutcome, boolean]>([
+    ['taken with a failed side effect', { kind: 'advanced', effectFailures: ['mark-ready: HTTP 502'] }, true],
+    ['held at the gate', { kind: 'held', effectFailures: ['side-effect-failed: mark-ready: HTTP 502'] }, false],
+    ['whose accept could not be saved', { kind: 'accept-failed', reason: 'ENOSPC' }, false],
+    ['waiting on the epic-promotion preview', { kind: 'preview-raised' }, false],
+    ['whose epic promotion is blocked', { kind: 'blocked' }, false],
+  ])('an approve %s at a halted auto gate returns its outcome, and settles the halt only when it advanced', async (_name, outcome, settles) => {
+    const rig = makeRig();
+    startTrusted(rig);
+    await reachGate(rig, 'stop for a human');
+    const got = await humanApprove(rig, { outcome })(repoDir, STEP, TURN);
+    await flush();
+    expect({ got, haltReasons: rig.view().autoGate?.haltReasons ?? [] }).toEqual({ got: outcome, haltReasons: settles ? [] : [{ reason: 'stop-for-a-human' }] });
+  });
+
+  it.each([
+    ['a pending pickup confirmation', { pickupHold: PICKUP_HOLD }, PICKUP_HOLD],
+    ['a step bound to the retired engine', { binding: RETIRED_LOOP_NAMESPACE }, MARKED_BINDING_REASON],
+  ] as const)('an approve %s refuses that reaches the deciding gate before the engine still stands the engine down', async (_name, opts, reason) => {
+    const rig = makeRig();
+    startTrusted(rig);
+    rig.gate.gateReaching(repoDir, STEP, TURN, 'clean', 'verdict');
+    writeAppLoopState(repoDir, { loop: LOOP, step: STEP, turnKey: TURN, status: 'complete', round: 1, verdict: 'clean' }, FIXED);
+    const outcome = await humanApprove(rig, opts)(repoDir, STEP, TURN);
+    rig.gate.gateReached(repoDir, STEP, TURN);
+    await flush();
+    expect({ outcome, engineApprovals: rig.approvals, engineEntries: engineDecided(rig) }).toEqual({ outcome: { kind: 'refused', reason }, engineApprovals: [], engineEntries: [] });
+  });
+});
+
 describe('autoGate — a manual Advance at the deciding gate stands the engine down (AC10, N9b.5(e))', () => {
   it('a manual Advance that reaches the gate before the engine approve stands the engine down: no engine approve and no engine entry', async () => {
     const rig = makeRig();
@@ -2416,6 +2541,220 @@ describe('autoGate — a run that ends with the marker set reports it (AC13 run 
     await markerSet(rig);
     const { record } = recorded(rig);
     record(repoDir, 'advance', flowAt(STEPS_MARKER, STEP), flowAt(STEPS_MARKER, 'human-step'));
+    expect(rig.errors).toEqual([]);
+    expect(autoHalts(rig)).toEqual([]);
+  });
+});
+
+// §27.9.1 N9b.6(m)/(n): an `auto` step that decides a value halts on a value its flow lists, or on a decision it
+// cannot read, and the engine approves any other value onto its path.
+describe('autoGate — an `auto` deciding step', () => {
+  const VERDICT_REL = '.agent-terminal/loop/artifacts/verdict.json';
+  const DECIDING_DEF_YAML = `${DEF_YAML}outputs:\n  - id: verdict\n    path: verdict.json\ndecision:\n  output: verdict\n`;
+  const TRIAGE: FlowStepDef = { id: STEP, kind: 'loop', loop: LOOP, loopNamespace: 'app', gateAuthority: 'auto', decides: ['a', 'b'], haltOnDecision: ['a'] };
+  const BRANCHED: FlowStepDef[] = [TRIAGE, { id: 'b1', kind: 'manual', when: { step: STEP, value: 'b' } }, { id: 'a2', kind: 'loop', loop: LOOP, loopNamespace: 'app', when: { step: STEP, value: 'a' } }];
+
+  const writeDecision = (text: string, dir = repoDir): void => {
+    mkdirSync(dirname(join(dir, VERDICT_REL)), { recursive: true });
+    writeFileSync(join(dir, VERDICT_REL), text);
+  };
+
+  beforeEach(() => plantDef(DECIDING_DEF_YAML));
+
+  it('a halting decision value halts the auto gate', async () => {
+    const rig = makeRig();
+    startTrusted(rig, BRANCHED);
+    writeDecision('{"decision":"a"}');
+    await reachGate(rig, 'clean');
+    expect(rig.approvals).toEqual([]);
+    const v = rig.view();
+    expect(v.humanNeeded).toBe(true);
+    expect(v.autoGate?.haltReasons).toEqual([{ reason: 'decision-held', detail: 'a' }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-held']]);
+  });
+
+  it('an invalid decision halts the auto gate', async () => {
+    const rig = makeRig();
+    startTrusted(rig, BRANCHED);
+    writeDecision('{"decision":"c"}');
+    await reachGate(rig, 'clean');
+    expect(rig.approvals).toEqual([]);
+    const v = rig.view();
+    expect(v.humanNeeded).toBe(true);
+    expect(v.autoGate?.haltReasons).toEqual([{ reason: 'decision-invalid', detail: decisionProblemText('undeclared-value') }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-invalid']]);
+  });
+
+  it('a decision file missing at the approve halts the auto gate as an invalid decision, not as an approve that did not persist', async () => {
+    const rig = makeRig({ decisionRead: () => ({ kind: 'ok', decision: { value: 'b' }, haltsAuto: false }) });
+    rig.gate.attachApprove(composeEngineApprove(() => plantedApproveDeps({ readStepDecision: (_dir, step, def) => readStepDecision(BRANCHED, step, def) }), () => 'app'));
+    startTrusted(rig, BRANCHED);
+    await reachGate(rig, 'clean');
+    expect(rig.view().autoGate?.haltReasons).toEqual([{ reason: 'decision-invalid', detail: decisionProblemText('missing') }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-invalid']]);
+  });
+
+  it('a value that turns into a held one after the gate check is refused at the approve and halts as decision held, not (l)', async () => {
+    const rig = makeRig({ decisionRead: () => ({ kind: 'ok', decision: { value: 'b' }, haltsAuto: false }) });
+    const accepts: AppLoopRunState[] = [];
+    rig.gate.attachApprove(
+      composeEngineApprove(
+        () =>
+          plantedApproveDeps({
+            readStepDecision: () => ({ kind: 'ok', decision: { value: 'a' }, haltsAuto: true }),
+            persistAccept: (_dir, state) => void accepts.push(state),
+          }),
+        () => 'app',
+      ),
+    );
+    startTrusted(rig, BRANCHED);
+    await reachGate(rig, 'clean');
+    expect(accepts).toEqual([]);
+    expect(rig.view().humanNeeded).toBe(true);
+    expect(rig.view().autoGate?.haltReasons).toEqual([{ reason: 'decision-held', detail: 'a' }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-held']]);
+  });
+
+  it('a deciding auto step whose loop def does not resolve halts as an invalid decision and runs no approve', async () => {
+    const rig = makeRig();
+    rmSync(join(appDir, 'loops-v2', LOOP), { recursive: true, force: true });
+    startTrusted(rig, BRANCHED);
+    writeDecision('{"decision":"b"}');
+    await reachGate(rig, 'clean');
+    expect(rig.approvals).toEqual([]);
+    expect(rig.view().autoGate?.haltReasons).toEqual([{ reason: 'decision-invalid', detail: decisionProblemText('loop-unresolved') }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-invalid']]);
+  });
+
+  it('a decision that turns invalid after the gate check is refused at the approve and halts as decision invalid, not (l)', async () => {
+    const rig = makeRig({ decisionRead: () => ({ kind: 'ok', decision: { value: 'b' }, haltsAuto: false }) });
+    const accepts: AppLoopRunState[] = [];
+    rig.gate.attachApprove(
+      composeEngineApprove(
+        () =>
+          plantedApproveDeps({
+            readStepDecision: () => ({ kind: 'invalid', problem: 'undeclared-value' }),
+            persistAccept: (_dir, state) => void accepts.push(state),
+          }),
+        () => 'app',
+      ),
+    );
+    startTrusted(rig, BRANCHED);
+    await reachGate(rig, 'clean');
+    expect(accepts).toEqual([]);
+    expect(rig.view().humanNeeded).toBe(true);
+    expect(rig.view().autoGate?.haltReasons).toEqual([{ reason: 'decision-invalid', detail: decisionProblemText('undeclared-value') }]);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['decision-invalid']]);
+  });
+
+  it('a decision the flow cannot record stops the auto gate for a person before anything is accepted', async () => {
+    const rig = makeRig({ decisionRead: () => ({ kind: 'ok', decision: { value: 'b' }, haltsAuto: false }) });
+    const accepts: AppLoopRunState[] = [];
+    const decisionAudits: string[] = [];
+    rig.gate.attachApprove(
+      composeEngineApprove(
+        () =>
+          plantedApproveDeps({
+            readStepDecision: () => ({ kind: 'ok', decision: { value: 'b' }, haltsAuto: false }),
+            recordDecision: () => {
+              throw new Error('EACCES: flow-state.yaml');
+            },
+            auditDecision: (_dir, _step, value) => void decisionAudits.push(value),
+            persistAccept: (_dir, state) => void accepts.push(state),
+          }),
+        () => 'app',
+      ),
+    );
+    startTrusted(rig, BRANCHED);
+    await reachGate(rig, 'clean');
+    await vi.waitFor(() => expect(rig.view().humanNeeded).toBe(true), { timeout: 5000 });
+    expect(accepts).toEqual([]);
+    expect(decisionAudits).toEqual([]);
+    expect(rig.view().autoGate?.haltReasons.map((r) => r.reason)).toEqual(['approve-not-persisted']);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['approve-not-persisted']]);
+  });
+
+  it('a decision read that throws halts the auto gate as an unreadable decision', async () => {
+    const rig = makeRig({
+      decisionRead: () => {
+        throw new Error('decision read failed');
+      },
+    });
+    startTrusted(rig, BRANCHED);
+    await reachGate(rig, 'clean');
+    expect(rig.approvals).toEqual([]);
+    expect(rig.view().autoGate?.haltReasons).toEqual([{ reason: 'decision-invalid', detail: decisionProblemText('unreadable') }]);
+  });
+
+  it('a decision value on a `human` step changes nothing: no approve and no halt reason', async () => {
+    const rig = makeRig();
+    startTrusted(rig, [{ ...TRIAGE, gateAuthority: 'human' }, ...BRANCHED.slice(1)]);
+    writeDecision('{"decision":"a"}');
+    await reachGate(rig, 'clean');
+    expect(rig.approvals).toEqual([]);
+    expect(autoHalts(rig)).toEqual([]);
+  });
+
+  describe('over the real flow manager', () => {
+    const fx = createWorktreeFixture();
+    afterEach(() => fx.cleanup());
+
+    it('a non-halting decision is engine-approved and takes its path', async () => {
+      const wt = fx.makeWorktree('engine-decides-b');
+      const flowFile = fx.writeFlowHome(wt, { name: 'branched', stepIds: [STEP] });
+      writeFileSync(
+        flowFile,
+        [
+          'name: branched',
+          'steps:',
+          `  - { id: ${STEP}, kind: loop, loop: ${LOOP}, loop_namespace: app, gate_authority: auto, decides: [a, b], halt_on_decision: [a] }`,
+          `  - { id: a1, kind: manual, when: { ${STEP}: a } }`,
+          `  - { id: b1, kind: manual, when: { ${STEP}: b } }`,
+          '  - { id: wrap, kind: manual }',
+          '',
+        ].join('\n'),
+      );
+      const flow = createFlowManager({ globalDir: fx.outsideDir('engine-decides-b-global'), onEnterStep: () => {}, gateAccepted: isGateAccepted });
+      expect(flow.start(wt).stepName).toBe(STEP);
+      const steps: FlowStepDef[] = [TRIAGE, { id: 'a1', kind: 'manual' }, { id: 'b1', kind: 'manual' }, { id: 'wrap', kind: 'manual' }];
+      const rig = makeRig();
+      rig.gate.attachApprove(
+        composeEngineApprove(
+          () =>
+            plantedApproveDeps({
+              readStepDecision: (_dir, step, def) => readStepDecision(steps, step, def),
+              recordDecision: recordOnFlow(flow),
+              persistAccept: (dir, state) => writeAppLoopState(dir, state),
+              advanceFlow: stepScopedAdvance((dir) => flow.state(dir).stepName, (dir) => void flow.advance(dir)),
+            }),
+          () => 'app',
+        ),
+      );
+      startTrusted(rig, steps, wt);
+      writeDecision('{"decision":"b"}', wt);
+      await reachGate(rig, 'clean', 'verdict', wt);
+      await vi.waitFor(() => expect(flow.state(wt).stepName).toBe('b1'), { timeout: 5000 });
+      expect(autoHalts(rig)).toEqual([]);
+    });
+  });
+
+  it('reachedRunEnd ignores skipped loop steps: with decision b, a later loop step taken only on a does not keep the run open', async () => {
+    const rig = makeRig();
+    writeDecision('{"decision":"b"}');
+    await markerSet(rig, BRANCHED);
+    const record = composeRecordFlowTransition({ recordTransition: () => {} }, rig.gate);
+    record(repoDir, 'advance', flowAt(BRANCHED, STEP), { ...flowAt(BRANCHED, 'b1'), decisions: { [STEP]: { value: 'b' } } });
+    expect(rig.errors).toHaveLength(1);
+    expect(rig.errors[0].reason).toContain(EFFECT_FAILURE);
+    expect(autoHalts(rig).map((c) => parseAutoHaltReasons(c))).toEqual([['failed-effect']]);
+  });
+
+  it('negative pair: with no decision recorded, a later loop step that may still run keeps the run open', async () => {
+    const rig = makeRig();
+    writeDecision('{"decision":"b"}');
+    await markerSet(rig, BRANCHED);
+    const record = composeRecordFlowTransition({ recordTransition: () => {} }, rig.gate);
+    record(repoDir, 'advance', flowAt(BRANCHED, STEP), flowAt(BRANCHED, 'b1'));
     expect(rig.errors).toEqual([]);
     expect(autoHalts(rig)).toEqual([]);
   });
@@ -3194,5 +3533,130 @@ describe('autoGate — the approve-time frozen check (AC12, N9b.7, #137 S4)', { 
     expect(readArmedInterrupt(repoDir)).toBeNull();
     held.release();
     await held.drained();
+  });
+});
+
+describe('autoGate — an engine approve whose step report cannot be assembled (#322)', () => {
+  it('advances with the Loop error only: no failed-effect marker, as before the MCP approve named report failures', async () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    const withReport = { ...COMMIT_GATE, outputs: [{ id: 'impl-report', path: 'r.md', sectionsDir: 'r' }] } as unknown as LoopDefV2;
+    const errors: string[] = [];
+    rig.gate.attachApprove(
+      composeEngineApprove(
+        () =>
+          approveDeps({
+            resolveDef: () => ({ ok: true, def: withReport, tierRoot: '/tmp/tier', defDir: '/tmp/tier/loop', definitionFile: '/tmp/tier/loop/loop.yaml' }),
+            assembleReport: () => {
+              throw new Error('EACCES: permission denied');
+            },
+            emitError: (reason) => void errors.push(reason),
+          }),
+        () => 'app',
+      ),
+    );
+    await reachGate(rig, 'clean');
+    expect({ loopErrors: errors.length, failedEffect: rig.view().autoGate?.failedEffect }).toEqual({ loopErrors: 1, failedEffect: undefined });
+  });
+});
+
+describe('autoGate — two human approves of one gate at once (#322)', () => {
+  it('the Approve control and an MCP approve over the same gate run the approve once: the one that arrives second is refused, naming why, and the gate is not told of it', async () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    await reachGate(rig, 'stop for a human');
+    const waiting: (() => void)[] = [];
+    const release = (): void => waiting.splice(0).forEach((resolve) => resolve());
+    const approves: string[] = [];
+    const deps = {
+      pickupHold: () => null,
+      bindingOf: (): LoopBinding => 'app',
+      approve: async (_dir: string, step: string): Promise<GateApproveOutcome> => {
+        approves.push(step);
+        await new Promise<void>((resolve) => void waiting.push(resolve));
+        return { kind: 'advanced', effectFailures: [] };
+      },
+    };
+    const fromUi = composeHumanApprove(rig.gate, deps);
+    const fromMcp = composeHumanApprove(rig.gate, deps);
+    const first = fromUi(repoDir, STEP, TURN);
+    const withdrawnBefore = rig.withdrawn();
+    const pendingSecond = fromMcp(repoDir, STEP, TURN);
+    await flush();
+    const questionsWithdrawnBySecond = rig.withdrawn() - withdrawnBefore;
+    release();
+    const second = await pendingSecond;
+    expect({ first: (await first).kind, second: second.kind, namesWhy: second.kind === 'refused' && /already running/.test(second.reason), approves, questionsWithdrawnBySecond }).toEqual({
+      first: 'advanced',
+      second: 'refused',
+      namesWhy: true,
+      approves: [STEP],
+      questionsWithdrawnBySecond: 0,
+    });
+  });
+});
+
+describe('autoGate — the Approve control pressed while an MCP approve of the gate runs (#322)', () => {
+  it('is refused with the reason the control posts as its Loop error', async () => {
+    const rig = makeRig();
+    startTrusted(rig);
+    await reachGate(rig, 'stop for a human');
+    const waiting: (() => void)[] = [];
+    const deps = {
+      pickupHold: () => null,
+      bindingOf: (): LoopBinding => 'app',
+      approve: async (): Promise<GateApproveOutcome> => {
+        await new Promise<void>((resolve) => void waiting.push(resolve));
+        return { kind: 'advanced', effectFailures: [] };
+      },
+    };
+    const posted: string[] = [];
+    const fromMcp = composeHumanApprove(rig.gate, deps)(repoDir, STEP, TURN);
+    await flush();
+    const fromUi = await composeHumanApprove(rig.gate, { ...deps, onRefused: (reason) => void posted.push(reason) })(repoDir, STEP, TURN);
+    waiting.splice(0).forEach((resolve) => resolve());
+    await fromMcp;
+    expect({ fromUi: fromUi.kind, posted: posted.length === 1 && fromUi.kind === 'refused' && posted[0] === fromUi.reason }).toEqual({ fromUi: 'refused', posted: true });
+  });
+});
+
+describe('MCP gate decisions stand down the automatic gate', () => {
+  async function callDecision(rig: Rig, tool: string): Promise<boolean> {
+    const state: McpWindowState = {
+      window: { id: 'gate-window' }, repo: { key: repoDir },
+      flow: { selected: null, steps: [STEP], step: STEP, status: 'in_progress', runStarted: true },
+      selectionUnusable: false,
+      gate: { step: STEP, turn: TURN, options: ['approve', 'request-changes', 'redo', 'polish'], reasons: [], engineDeciding: false },
+      stalledTurn: null, loopMessage: null, roundReport: null, todos: [], startable: null, startableError: null, terminateTodoCount: 0,
+    };
+    const ports = {
+      windowId: 'gate-window', originOf: async () => 'human' as const,
+      readState: async () => state, readActionState: () => state,
+      gate: createMcpGateOperations({ autoGate: rig.gate, pickupHold: () => null, bindingOf: () => 'app' as const,
+        approve: async () => ({ kind: 'refused' as const, reason: 'not this action' }),
+        decide: async () => ({ taken: true as const }) }),
+    };
+    try {
+      await createMcpActions(ports).call({ tool, args: { window: state.window.id, repo: repoDir, step: STEP, turn: TURN,
+        ...(tool === 'request_changes' ? { feedback: 'Revisit the boundary' } : {}), ...(tool === 'redo' ? { instruction: 'Rebuild the boundary' } : {}) } }, { session: 501 });
+      return true;
+    } catch { return false; }
+  }
+
+  it.each(['request_changes', 'redo', 'polish'])('%s withdraws the held question and settles the shown auto halt', async tool => {
+    const rig = makeRig(); startTrusted(rig); await reachGate(rig, 'stop for a human');
+    expect(rig.asked.length).toBeGreaterThan(0);
+    const before = rig.withdrawn();
+    const answered = await callDecision(rig, tool); await flush();
+    expect({ answered, withdrawn: rig.withdrawn() > before, reasons: rig.view().autoGate?.haltReasons ?? [] }).toEqual({ answered: true, withdrawn: true, reasons: [] });
+  });
+
+  it.each(['request_changes', 'redo', 'polish'])('%s at a deciding gate prevents the competing engine approval', async tool => {
+    const rig = makeRig(); startTrusted(rig);
+    rig.gate.gateReaching(repoDir, STEP, TURN, 'clean', 'verdict');
+    writeAppLoopState(repoDir, { loop: LOOP, step: STEP, turnKey: TURN, status: 'complete', round: 1, verdict: 'clean' }, FIXED);
+    const answered = await callDecision(rig, tool);
+    rig.gate.gateReached(repoDir, STEP, TURN); await flush();
+    expect({ answered, approvals: rig.approvals, entries: engineDecided(rig) }).toEqual({ answered: true, approvals: [], entries: [] });
   });
 });

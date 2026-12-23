@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { BundleLocation } from './bundleLocation';
-import { FLOWS_CATALOG_SUBDIR } from './flowHome';
+import { FLOWS_CATALOG_SUBDIR, STEPS_SUBDIR } from './flowHome';
 import { LOOPS_V2_SUBDIR } from './userConfig';
 
 export const EXAMPLE_SUBDIR = 'example';
@@ -36,6 +36,11 @@ export function resolveExampleCommandsDir(loc: BundleLocation): string {
  *  bundled def tree. */
 export function resolveExampleLoopsV2Dir(loc: BundleLocation): string {
   return path.join(bundleRoot(loc), EXAMPLE_SUBDIR, LOOPS_V2_SUBDIR);
+}
+
+/** §18.2. The bundled step library the `stepLibrary` install destination seeds. */
+export function resolveExampleStepsDir(loc: BundleLocation): string {
+  return path.join(bundleRoot(loc), EXAMPLE_SUBDIR, STEPS_SUBDIR);
 }
 
 /** §18.1. */

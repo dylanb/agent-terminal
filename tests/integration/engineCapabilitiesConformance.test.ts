@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ENGINE_CAPABILITIES, type KeyCapability, type PositionCapability } from '../../src/shared/engineCapabilities';
 import { loadFlowDefinitionFromFile } from '../../src/main/flow';
-import { resolveExampleFlowsDir, resolveExampleLoopsV2Dir } from '../../src/main/exampleAssets';
+import { createStepLibrary } from '../../src/main/stepLibrary';
+import { resolveExampleStepsDir, resolveExampleFlowsDir, resolveExampleLoopsV2Dir } from '../../src/main/exampleAssets';
 import { resolveLoopDefV2 } from '../../src/main/loopDefV2';
 import { parseLoopCapabilities } from '../../src/shared/loopCapabilities';
 import {
@@ -84,6 +85,26 @@ const workWith = (keys: readonly string[], values: Record<string, unknown> = {})
 
 /** For each cross-field rule, a definition that breaks only it, and the same definition with the break mended. */
 const RULE_CASES: Readonly<Record<OracleRuleId, { breaks: () => DefLoad; mended: () => DefLoad }>> = {
+  'only-loops-decide': {
+    breaks: () => loadAt('flow.steps[]', { id: 'second', kind: 'manual', decides: ['go'] }),
+    mended: () => loadAt('flow.steps[]', { id: 'second', kind: 'loop', loop: 'plan-loop', decides: ['go'] }),
+  },
+  'when-needs-earlier-outcome': {
+    breaks: () => loadAt('flow.steps[]', { id: 'second', kind: 'manual', when: { start: 'stop' } }),
+    mended: () => loadAt('flow.steps[]', { id: 'second', kind: 'manual', when: { start: 'go' } }),
+  },
+  'halt-needs-declared-outcome': {
+    breaks: () => loadAt('flow.steps[]', { id: 'second', kind: 'loop', loop: 'plan-loop', decides: ['go'], halt_on_decision: ['stop'] }),
+    mended: () => loadAt('flow.steps[]', { id: 'second', kind: 'loop', loop: 'plan-loop', decides: ['go'], halt_on_decision: ['go'] }),
+  },
+  'repeat-same-branch': {
+    breaks: () => loadAt('flow.steps[]', { id: 'second', kind: 'manual', when: { start: 'go' }, repeat: { back_to: 'start', count_input: 'slices' } }),
+    mended: () => loadAt('flow.steps[]', { id: 'second', kind: 'manual', when: { start: 'go' }, repeat: { back_to: 'first', count_input: 'slices' } }),
+  },
+  'decision-needs-output': {
+    breaks: () => loadAt('loop.decision', { output: 'absent' }),
+    mended: () => loadAt('loop.decision', { output: 'plan' }),
+  },
   'loop-step-needs-loop': {
     breaks: () => loadAt('flow.steps[]', { id: 'second', kind: 'loop' }),
     mended: () => loadAt('flow.steps[]', { id: 'second', kind: 'loop', loop: 'plan-loop' }),
@@ -308,9 +329,10 @@ describe('the descriptor’s lookup order is the order the loop resolver uses (#
 describe('every bundled definition loads (#276 B1)', () => {
   it('loads each flow.yaml in the bundled flow catalog', () => {
     const catalog = resolveExampleFlowsDir({ packaged: false, appPath: REPO_ROOT });
+    const library = createStepLibrary([{ name: 'bundled', dir: resolveExampleStepsDir({ packaged: false, appPath: REPO_ROOT }) }]);
     const flows = readdirSync(catalog, { withFileTypes: true }).filter((e) => e.isDirectory());
     const failed = flows.flatMap((e) => {
-      const load = loadFlowDefinitionFromFile(path.join(catalog, e.name, FLOW_DEF_FILE));
+      const load = loadFlowDefinitionFromFile(path.join(catalog, e.name, FLOW_DEF_FILE), library);
       return load.ok ? [] : [`${e.name}: ${load.error}`];
     });
     expect({ flows: flows.length > 1, failed }).toEqual({ flows: true, failed: [] });

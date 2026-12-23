@@ -34,6 +34,9 @@ extraResources:
   # by resolveEngineGuideFile.
   - from: out/main/example/engine-capabilities.md
     to: example/engine-capabilities.md
+  # The step library (§18.2), read back by resolveExampleStepsDir.
+  - from: example/steps
+    to: example/steps
 mac:
   # Release signing is chosen on the command line by .github/workflows/release.yml (ad-hoc today; see
   # docs/releasing.md § macOS signing). Do not pin an identity here; development bundle signing belongs
@@ -42,6 +45,7 @@ mac:
     - dmg
     - zip
 linux:
+  executableName: agent-terminal-app
   target:
     - AppImage
     - deb

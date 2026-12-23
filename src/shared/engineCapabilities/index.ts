@@ -119,7 +119,7 @@ export const ENGINE_CAPABILITIES: EngineCapabilities = {
     intro:
       'What the engine and an agent running a loop step agree on: the lines and files a turn writes, the file a repository describes its tests in, and the `{…}` slots a definition may hold.',
     marker:
-      'The marker line a work turn that produces a file writes as the last line of that file, with the step id in place of `<step>`. The engine counts the file as produced only when it holds this line.',
+      'The marker line a work turn that produces a work artifact writes as the last line of that file, with the step id in place of `<step>`. The engine counts the file as produced only when it holds this line.',
     doneFile:
       'The file a turn writes as its very last action, holding only its turn key. Writing it is what ends the turn; anything the agent prints is ignored.',
     turnKeys: {
@@ -144,8 +144,8 @@ export const ENGINE_CAPABILITIES: EngineCapabilities = {
   turnComposition: [
     'A loop step runs as turns, each one prompt the engine types into the agent’s session and one done-signal file the agent writes back.',
     '',
-    '- **Work turn.** The prompt is the loop’s `brief`, when it has one, followed by the `work.recipe` file’s body. The engine then adds what the run knows: the ticket the loop works, the paths of the step’s inputs, the report section the step writes, and the instruction to end the produced file with the marker line and to write the done-signal file last.',
-    '- **Review-and-fix turn.** The agent runs each reviewer in `reviewers[]` as a sub-agent installed from that reviewer’s `charter`, so the charter is the reviewer’s whole instructions. The engine hands every reviewer the same short hand-off naming the ticket and the inputs, and the agent fixes or dismisses what they find. The loop’s `brief`, when it has one, follows as standing instructions every fix must meet; a step in it that only the work turn takes, such as interviewing the operator, does not run again there.',
+    '- **Work turn.** The prompt is the loop’s `brief`, when it has one, followed by the `work.recipe` file’s body. The engine then adds what the run knows: the ticket or adopted PR, any decision output and allowed outcomes, the paths of the step’s inputs, the report section the step writes, and the instruction to end the produced file with the marker line and to write the done-signal file last.',
+    '- **Review-and-fix turn.** Claude Code installs reviewers for the run from the loop definitions it resolves. Use the agent names in the prompt. The agent runs each reviewer in `reviewers[]` as a sub-agent installed from that reviewer’s `charter`, so the charter is the reviewer’s whole instructions. The engine hands every reviewer the same short hand-off naming the run and the inputs, and the agent fixes or dismisses what they find. The loop’s `brief`, when it has one, follows as standing instructions every fix must meet; a step in it that only the work turn takes, such as interviewing the operator, does not run again there.',
     '- **Consolidating turn.** When the loop has a `consolidator`, its `recipe` body, with the last two rounds’ reports, decides whether another round runs.',
     '- **Goal loops.** When `work.goal` is set, one goal session does the work and the reviews together, in legs when `work.checkpoint` is set, and records its progress in a file the engine reads to decide when the step is done.',
     '',

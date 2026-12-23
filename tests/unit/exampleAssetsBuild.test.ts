@@ -7,6 +7,7 @@ import {
   copyExampleLoopsV2,
   copyExampleCommands,
   copyExampleCodexSkills,
+  copyExampleSteps,
   placeBuildOutputs,
 } from '../../src/main/exampleAssetsBuild';
 import { renderEngineGuide } from '../../src/main/engineGuide';
@@ -17,6 +18,7 @@ import {
   resolveExampleCommandsDir,
   resolveExampleCodexSkillsDir,
   resolveEngineGuideFile,
+  resolveExampleStepsDir,
 } from '../../src/main/exampleAssets';
 
 // The unpackaged runtime resolvers read <app.getAppPath()>/example/<tree>, and app.getAppPath() is the
@@ -47,6 +49,10 @@ beforeEach(() => {
   const skillDir = path.join(root, 'example', 'codex-skills', 'agent-terminal-loops');
   mkdirSync(skillDir, { recursive: true });
   writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: agent-terminal-loops\n---\n');
+
+  const stepsDir = path.join(root, 'example', 'steps');
+  mkdirSync(stepsDir, { recursive: true });
+  writeFileSync(path.join(stepsDir, 'basic-first.yaml'), 'kind: manual\n');
 });
 
 afterEach(() => {
@@ -65,6 +71,14 @@ describe('copyExampleFlows — places the catalog bundle where the unpackaged re
     expect(existsSync(path.join(out, 'example', 'flows'))).toBe(false);
     copyExampleFlows(root, out);
     expect(readFileSync(path.join(out, 'example', 'flows', 'feature-dev', 'todo-templates', 'a.md'), 'utf8')).toContain('# A');
+  });
+});
+
+describe('copyExampleSteps: places the bundled step library where the unpackaged resolver reads it', () => {
+  it('copies example/steps to the path resolveExampleStepsDir reads for that out dir', () => {
+    const dest = copyExampleSteps(root, out);
+    expect(dest).toBe(resolveExampleStepsDir({ packaged: false, appPath: out }));
+    expect(readFileSync(path.join(dest, 'basic-first.yaml'), 'utf8')).toBe('kind: manual\n');
   });
 });
 
@@ -100,15 +114,17 @@ describe('copyExampleCommands — places the bundled commands where the unpackag
 });
 
 describe('placeBuildOutputs — places every bundled tree where its unpackaged resolver reads it', () => {
-  it('lays out the flows, loops, commands and Codex skills under the out dir', () => {
+  it('lays out the flows, steps, loops, commands and Codex skills under the out dir', () => {
     placeBuildOutputs(root, out);
     const loc = { packaged: false as const, appPath: out };
     expect({
+      step: readFileSync(path.join(resolveExampleStepsDir(loc), 'basic-first.yaml'), 'utf8'),
       flow: readFileSync(path.join(resolveExampleFlowsDir(loc), 'feature-dev', 'todo-templates', 'a.md'), 'utf8'),
       loop: readFileSync(path.join(resolveExampleLoopsV2Dir(loc), 'plan-loop', 'charter', 'principal.md'), 'utf8'),
       command: readFileSync(path.join(resolveExampleCommandsDir(loc), 'groom-ticket.md'), 'utf8'),
       skill: readFileSync(path.join(resolveExampleCodexSkillsDir(loc), 'agent-terminal-loops', 'SKILL.md'), 'utf8'),
     }).toEqual({
+      step: 'kind: manual\n',
       flow: '# A\n- one\n',
       loop: '# principal\n',
       command: '# groom\n',

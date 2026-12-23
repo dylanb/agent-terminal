@@ -1,3 +1,4 @@
+import { DECISION_FILE_MAX_BYTES, DECISION_NOTE_MAX } from '../flowBranch';
 import { GATE_DECISION_OPTIONS, type GateDecisionOption } from '../ipc/flow';
 import type { ActedName, ClosedValue, Explanation, KeyCapability, KeyValues, PositionCapability } from './index';
 
@@ -13,6 +14,9 @@ type LoopDefVersion = (typeof LOOP_DEF_VERSIONS)[number];
 export const WORK_COMPLETIONS = ['red', 'green', 'refactor'] as const;
 export type WorkCompletion = (typeof WORK_COMPLETIONS)[number];
 
+export const SELF_CHECKS = ['loop-capabilities'] as const;
+export type SelfCheck = (typeof SELF_CHECKS)[number];
+export const ADOPTION_TARGETS = ['pr'] as const;
 export const FROZEN_CHECK_VALUES = [true] as const;
 
 export const BOUNDARY_MODES = ['clear', 'compact'] as const;
@@ -39,7 +43,14 @@ export const PROMOTE_KIND = 'promote' satisfies ActedSideEffectKind;
 /** The side-effect kind the loader refuses: a program is declared once, on the top-level `exec` key (CWE-829). */
 export const EXEC_SIDE_EFFECT_KIND = 'exec';
 
-export const ACTED_GH_ACTIONS = ['mark-ready', 'update-issue-body', 'publish-pr-body'] as const;
+export const GH_ACTION = {
+  markReady: 'mark-ready',
+  updateIssueBody: 'update-issue-body',
+  publishPrBody: 'publish-pr-body',
+  publishPrReview: 'publish-pr-review',
+} as const;
+
+export const ACTED_GH_ACTIONS = Object.values(GH_ACTION);
 export type ActedGhAction = (typeof ACTED_GH_ACTIONS)[number];
 
 /** The agent caps a goal at 4000 characters, and the engine's framing around the condition must fit beside it. */
@@ -163,7 +174,7 @@ const SIDE_EFFECT_KIND_DOCS: Record<ActedSideEffectKind, Explanation> = {
     when: 'Choose it to publish a loop’s output to GitHub or mark the pull request ready.',
   },
   commit: {
-    does: 'Commits the work under `label`, then pushes the branch when pickup opened one.',
+    does: 'Commits the work under `label`, then pushes a ticket run’s branch. On an adopted PR it commits locally only.',
     when: 'Choose it on each phase loop of a flow that should record one commit per phase.',
   },
   promote: {
@@ -180,6 +191,10 @@ const GH_ACTION_DOCS: Record<ActedGhAction, Explanation> = {
   'update-issue-body': {
     does: 'Replaces the ticket’s body with the file named by `artifact`. With no ticket it is skipped with a notice; an empty file fails.',
     when: 'Choose it on a grooming loop whose output is the ticket itself.',
+  },
+  'publish-pr-review': {
+    does: 'Comments on the adopted PR with the report when there are no fixes. With fixes, opens or updates a draft fix PR and links it, or includes a patch in the comment for a fork or a branch without push access.',
+    when: 'Use it on the adopting step’s human approval gate. Name its report output in `artifact`. A ticket run cannot publish a PR review.',
   },
   'publish-pr-body': {
     does: 'Replaces the pull request’s description with the file named by `artifact`. With no pull request it is skipped with a notice; an empty file fails.',
@@ -212,7 +227,7 @@ const SIDE_EFFECT_ARGS: Readonly<Record<ActedSideEffectKind, readonly KeyCapabil
     anyArg(
       'artifact',
       { does: ARTIFACT_ARG_DOES, when: 'Set it for an action that publishes a file.' },
-      { kind: 'conditional', condition: 'the `action` is `update-issue-body` or `publish-pr-body`: without it, or when it names no binding, the side effect fails.' },
+      { kind: 'conditional', condition: 'the `action` is `update-issue-body`, `publish-pr-body` or `publish-pr-review`: without it, or when it names no binding, the side effect fails.' },
     ),
   ],
   commit: [
@@ -323,7 +338,7 @@ const LOOP_TOP: PositionCapability = {
       key: 'outputs',
       does: 'The files the loop writes, each bound to an `id` the work turn, the gate and later steps refer to.',
       when: 'Set it for every file the loop produces.',
-      required: { kind: 'conditional', condition: '`work.completion` is `red` or `green`: one output’s `id` must be `work.artifact`.' },
+      required: { kind: 'conditional', condition: '`work.completion` is `red` or `green`: one output’s `id` must be `work.artifact`. A declared `decision.output` also requires a matching binding.' },
       rules: [
         {
           id: 'result-completion-needs-artifact-output',
@@ -341,9 +356,17 @@ const LOOP_TOP: PositionCapability = {
       values: any,
     },
     {
+      key: 'decision',
+      does: 'Identifies the file from which approval reads the step’s decision. An absent or invalid result blocks approval.',
+      when: 'Set this mapping for a step with `decides`. Include its decision file in `outputs`.',
+      required: never,
+      rules: [],
+      values: any,
+    },
+    {
       key: 'pickup',
-      does: 'What a flow step’s `bootstrap: pickup` does for the ticket: the branch it opens, the status it sets and the labels it changes.',
-      when: 'Set it on the loop of a flow step that starts work on a ticket.',
+      does: 'Starts a ticket run using the ticket fields under `pickup`, or adopts a PR using only the field under `pickup (adoption)`.',
+      when: 'Set it on the loop of a step with `bootstrap: pickup`. In an adopting flow, no other step can pick up a ticket or PR, and no gate may use `promote`, `mark-ready`, `update-issue-body` or `publish-pr-body`.',
       required: never,
       rules: [],
       values: any,
@@ -402,6 +425,19 @@ export const LOOP_POSITIONS: readonly PositionCapability[] = [
         values: closed(FROZEN_CHECK_VALUES, FROZEN_CHECK_DOCS),
       },
       {
+        key: 'self_check',
+        does: 'Adds a validation instruction to the work prompt. The engine does not gate completion on this check.',
+        when: 'Choose the check that matches the file the work turn creates.',
+        required: never,
+        rules: [],
+        values: closed(SELF_CHECKS, byName({
+          'loop-capabilities': {
+            does: 'Asks the agent to run the app reader and fix a loop-capabilities.yaml created by this run before signaling completion.',
+            when: 'Use for repository setup. Leave any pre-existing file untouched.',
+          },
+        })),
+      },
+      {
         key: 'goal',
         does: `Runs the work as one agent goal session that ends when this condition holds, with the agent running its reviewers itself. One line, at most ${GOAL_CONDITION_MAX_CHARS} characters.`,
         when: 'Set it for a loop the agent should drive to completion on its own.',
@@ -441,7 +477,7 @@ export const LOOP_POSITIONS: readonly PositionCapability[] = [
     keys: [
       {
         key: 'persona',
-        does: 'The reviewer’s name, a single path segment. The agent each review round calls is named after the loop and this persona.',
+        does: 'The reviewer’s name, a single path segment. Claude Code uses a run-local reviewer name derived from the loop, persona, resolved charter path and tools.',
         when: 'Always set it.',
         required: always,
         rules: [],
@@ -581,6 +617,37 @@ export const LOOP_POSITIONS: readonly PositionCapability[] = [
         },
       },
     ],
+  },
+  {
+    definition: 'loop',
+    yamlPath: 'decision',
+    unreadKeys: 'ignored',
+    keys: [{
+      key: 'output',
+      does: `Names an existing output id. Write JSON of at most ${DECISION_FILE_MAX_BYTES} bytes with only a decision string from the step’s declared values and an optional note of at most ${DECISION_NOTE_MAX} characters.`,
+      when: 'Choose a dedicated output for the decision, for example `{"decision":"fix"}`. Keep the work marker out of the JSON.',
+      required: always,
+      rules: [{ id: 'decision-needs-output', text: 'The id must occur in `outputs`.' }],
+      values: any,
+    }],
+  },
+  {
+    definition: 'loop',
+    yamlPath: 'pickup (adoption)',
+    unreadKeys: 'rejected',
+    keys: [{
+      key: 'adopt',
+      does: 'Selects an existing pull request. This must be the only key under `pickup`.',
+      when: 'Use instead of ticket pickup to review a PR on a separate fix branch.',
+      required: always,
+      rules: [],
+      values: closed(ADOPTION_TARGETS, byName({
+        pr: {
+          does: 'Adopts the PR named by this step’s required `pr` input. The flow must have exactly one such input and the step needs a human gate.',
+          when: 'Choose for PR review. Only this step can declare `publish-pr-review` and its artifact must name one of this step’s outputs.',
+        },
+      })),
+    }],
   },
   {
     definition: 'loop',

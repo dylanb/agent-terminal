@@ -3,11 +3,16 @@
 // tests, and a future viewer so the format and its meaning cannot drift (CLAUDE.md src/shared rule).
 
 import yaml from 'js-yaml';
+import type { TurnOrigin } from './turnOrigin';
 import { GATE_DECISION_OPTIONS, type FlowStatus, type GateDecisionOption, type TodoStatus } from './ipc';
 import { AUTO_HALT_REASONS, autoHaltLetter, autoHaltReasonLabel, type AutoHaltReason } from './gateAuthority';
 import { stripStatusControlChars } from './loopStatus';
 import { ACTED_INPUT_TYPES, type ActedInputType } from './engineCapabilities/flow';
 import { isOneOf } from './oneOf';
+import { isRepositoryName } from './appBootstrap';
+import { isStepTokens, runTokens, type RunTokens, type StepTokens } from './tokenCounts';
+import { isAgentKind, type AgentKind } from './agentKind';
+import { isIssueNumber } from './issueNumber';
 
 export interface AuditHeader {
   flow: string;
@@ -22,7 +27,21 @@ export interface AuditHeader {
  *  view (which is a benign malformed-request view, not a recorded run state). */
 export type AuditFlowStatus = Exclude<FlowStatus, 'error'>;
 
-export type AuditEvent =
+export interface McpAuditCall {
+  callId: string;
+  tool: string;
+  outcome: string;
+  origin: TurnOrigin;
+  promptId?: string;
+  reason?: string;
+}
+
+export type AuditEvent = AuditEventBody & { mcp?: McpAuditCall };
+
+type AuditEventBody =
+  | { ts: string; type: 'mcp.prompt'; id: string; text: string }
+  | { ts: string; type: 'mcp.call'; mcp: McpAuditCall }
+  | { ts: string; type: 'mcp.delivery'; sendId: string; outcome: 'submitted' | 'dropped'; reason?: string }
   | { ts: string; type: 'flow.started'; step: string }
   | { ts: string; type: 'flow.status'; from: AuditFlowStatus; to: AuditFlowStatus }
   | { ts: string; type: 'step.entered'; step: string }
@@ -34,7 +53,7 @@ export type AuditEvent =
   | { ts: string; type: 'todo.deleted'; id: string }
   // Phase 2 — loop integration (§25.5).
   | { ts: string; type: 'input.resolved'; name: string; value: string }
-  | { ts: string; type: 'ticket.assoc'; ticket: number }
+  | { ts: string; type: 'ticket.assoc'; ticket: number; repo?: string }
   | { ts: string; type: 'pr.assoc'; pr: number }
   | { ts: string; type: 'loop.status'; from: string; to: string }
   | { ts: string; type: 'loop.iteration'; n: number }
@@ -47,7 +66,10 @@ export type AuditEvent =
   | { ts: string; type: 'loop.ci'; iteration: number; total: number; passed: number; failed: number; pending: number }
   // §24.2.3 T4 — the OS refused to deliver a raised attention notification. Not folded into the
   // RunTimeline's state: a rejected raise is an event about the delivery surface, not about the run.
-  | { ts: string; type: 'notify.failed'; reason: string };
+  | { ts: string; type: 'notify.failed'; reason: string }
+  | { ts: string; type: 'decision'; step: string; value: string }
+  | { ts: string; type: 'step.tokens'; step: string; counts: StepTokens }
+  | { ts: string; type: 'agent.hosted'; agent: AgentKind };
 
 /** One file captured in an `outputs.snapshot` (§25.5): a `.agent-loop/`-relative path and its size. */
 export interface AuditOutputFile {
@@ -77,10 +99,17 @@ export interface LoopLike {
   pr: number | null;
 }
 
-export type TransitionKind = 'start' | 'advance' | 'restart' | 'undo';
+export type TransitionKind = 'start' | 'advance' | 'restart' | 'undo' | 'rollback';
 
+/** The header's `started`: a run is matched by comparing it as a string, so it keeps its second-precision form. */
 export function auditTimestamp(date: Date): string {
   return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/** An event's `ts` keeps milliseconds: agent logs do, and a call in the same second as a step change must land in
+ *  the right step's window. */
+export function auditEventTimestamp(date: Date): string {
+  return date.toISOString();
 }
 
 /** §25.2 — the file stamp keeps milliseconds, so two Starts of one flow in the same second get separate files. */
@@ -102,8 +131,11 @@ const flowStatus: FieldCheck = (value) => value === 'not_started' || value === '
 
 // Each event's required fields are checked here before replay, including syntactically valid partial appends.
 const eventFields: {
-  [K in AuditEvent['type']]: Record<Exclude<keyof Extract<AuditEvent, { type: K }>, 'ts' | 'type'>, FieldCheck>
+  [K in AuditEvent['type']]: Record<Exclude<keyof Extract<AuditEvent, { type: K }>, 'ts' | 'type' | 'mcp'>, FieldCheck>
 } = {
+  'mcp.prompt': { id: textField, text: textField },
+  'mcp.call': {},
+  'mcp.delivery': { sendId: textField, outcome: value => value === 'submitted' || value === 'dropped', reason: value => value === undefined || textField(value) },
   'flow.started': { step: textField },
   'flow.status': { from: flowStatus, to: flowStatus },
   'step.entered': { step: textField },
@@ -114,7 +146,7 @@ const eventFields: {
   'todo.text': { id: textField, text: textField },
   'todo.deleted': { id: textField },
   'input.resolved': { name: textField, value: textField },
-  'ticket.assoc': { ticket: numberField },
+  'ticket.assoc': { ticket: numberField, repo: (value) => value === undefined || isRepositoryName(value) },
   'pr.assoc': { pr: numberField },
   'loop.status': { from: textField, to: textField },
   'loop.iteration': { n: numberField },
@@ -124,12 +156,24 @@ const eventFields: {
   'loop.cost': { iteration: numberField, usd: numberField, unpriced: (value) => Array.isArray(value) && value.every(textField) },
   'loop.ci': { iteration: numberField, total: numberField, passed: numberField, failed: numberField, pending: numberField },
   'notify.failed': { reason: textField },
+  'decision': { step: textField, value: textField },
+  'step.tokens': { step: textField, counts: isStepTokens },
+  'agent.hosted': { agent: isAgentKind },
 };
 
 function isAuditEvent(value: unknown): value is AuditEvent {
   if (!value || typeof value !== 'object') return false;
   const doc = value as Record<string, unknown>;
   if (!textField(doc.ts) || typeof doc.type !== 'string' || !Object.hasOwn(eventFields, doc.type)) return false;
+  if (doc.type === 'mcp.call' || doc.mcp !== undefined) {
+    if (!doc.mcp || typeof doc.mcp !== 'object') return false;
+    const call = doc.mcp as Record<string, unknown>;
+    if (![call.callId, call.tool, call.outcome].every(textField)
+      || typeof call.origin !== 'string' || !['human', 'not-human', 'undetermined'].includes(call.origin)
+      || (call.promptId !== undefined && !textField(call.promptId))
+      || (call.reason !== undefined && !textField(call.reason))) return false;
+  }
+  if (doc.type === 'mcp.delivery' && doc.outcome === 'dropped' && !textField(doc.reason)) return false;
   return Object.entries(eventFields[doc.type as AuditEvent['type']]).every(([field, check]) => check(doc[field]));
 }
 
@@ -295,6 +339,23 @@ export interface RunTimeline {
   costs: { iteration: number; usd: number; unpriced: string[] }[];
   /** The per-iteration CI snapshot events, in order — the check counts read at review time. */
   ci: { iteration: number; total: number; passed: number; failed: number; pending: number }[];
+  /** The agents that ran in the run, each once, in the order first recorded. */
+  agents: AgentKind[];
+  /** `null` for a record with no `step.tokens` entry. */
+  tokens: { steps: { step: string; counts: StepTokens }[]; run: RunTokens | null } | null;
+}
+
+function closedStepTokens(visits: AuditVisit[], events: AuditEvent[]): RunTimeline['tokens'] {
+  const entries = events.flatMap((e) => (e.type === 'step.tokens' ? [e] : []));
+  if (entries.length === 0) return null;
+  const steps = [...new Set(visits.map((v) => v.step))].flatMap((step) => {
+    const lastClose = visits.filter((v) => v.step === step && v.exited !== null).at(-1)?.exited;
+    if (lastClose === undefined) return [];
+    const entry = entries.filter((e) => e.step === step && e.ts === lastClose).at(-1);
+    const counts: StepTokens = entry === undefined ? { state: 'unavailable' } : entry.counts;
+    return [{ step, counts }];
+  });
+  return { steps, run: runTokens(steps.map((s) => s.counts)) };
 }
 
 /** Replay a run's stream into its ordered timeline and folded final state (§25.6), tolerating a
@@ -322,6 +383,8 @@ export function reconstructTimeline(text: string, run?: Pick<AuditHeader, 'repoP
     snapshots: [],
     costs: [],
     ci: [],
+    agents: [],
+    tokens: null,
   };
   const entered = enteredSteps(events);
   let visit: AuditVisit | undefined;
@@ -407,9 +470,13 @@ export function reconstructTimeline(text: string, run?: Pick<AuditHeader, 'repoP
       case 'loop.ci':
         tl.ci.push({ iteration: e.iteration, total: e.total, passed: e.passed, failed: e.failed, pending: e.pending });
         break;
+      case 'agent.hosted':
+        if (!tl.agents.includes(e.agent)) tl.agents.push(e.agent);
+        break;
     }
   });
   finishVisit();
+  tl.tokens = closedStepTokens(tl.visits, events);
   tl.todos = [...knownTodos.values()]
     .filter((todo) => !todo.deleted)
     .map(({ id, text, status }) => ({ id, text, status }));
@@ -681,8 +748,7 @@ export function inputEvents(
     events.push({ ts, type: 'input.resolved', name, value });
     const type = typeByName[name];
     if (isOneOf(ACTED_INPUT_TYPES, type) && INPUT_TYPE_AUDIT_EVENT[type] === 'ticket.assoc') {
-      const ticket = Number(value);
-      if (Number.isInteger(ticket) && ticket > 0) events.push({ ts, type: 'ticket.assoc', ticket });
+      if (isIssueNumber(value)) events.push({ ts, type: 'ticket.assoc', ticket: Number(value) });
     }
   }
   return events;

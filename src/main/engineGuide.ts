@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { Definition, EngineCapabilities, KeyCapability, KeyValues, PositionCapability } from '../shared/engineCapabilities';
-import { FLOW_DEF_FILE, FLOW_HOME_SUBDIR, FLOWS_CATALOG_SUBDIR, TODO_TEMPLATES_SUBDIR } from './flowHome';
+import { STEP_DEF_EXT, STEPS_SUBDIR, FLOW_DEF_FILE, FLOW_HOME_SUBDIR, FLOWS_CATALOG_SUBDIR, TODO_TEMPLATES_SUBDIR } from './flowHome';
 import { APP_HOME_DIR_ENV } from './launchRoot';
 import { APP_DONE_REL_PATH, LOOP_OVERRIDE_FILE, LOOP_OVERRIDE_MAP_KEY, loopDefRelPath } from './appLoopPaths';
 import { completionMarker, composeTurnKey, TURN_DONE_FILENAME, TURN_KEY_PREFIXES, type TurnKind } from '../shared/loopTurn';
@@ -100,6 +100,7 @@ function whereThingsLive(caps: EngineCapabilities): Section {
     `- Global flow: ${code(join(appHome, FLOW_DEF_FILE))}, the fallback for a repository with no flow of its own.`,
     `- Flow catalog: ${code(join(appHome, FLOWS_CATALOG_SUBDIR, flowEntry))} and ${code(join('<repo>', FLOW_HOME_SUBDIR, FLOWS_CATALOG_SUBDIR, flowEntry))}, the flows the picker offers; a repository entry wins over a global one of the same name.`,
     `- App-bundled flows: ${code(join('<app>', EXAMPLE_SUBDIR, FLOWS_CATALOG_SUBDIR, flowEntry))}, which Install examples copies into the flow catalog.`,
+    `- Step library: a repository flow looks in ${code(join('<repo>', FLOW_HOME_SUBDIR, STEPS_SUBDIR, '<step>' + STEP_DEF_EXT))} first, then ${code(join(appHome, STEPS_SUBDIR, '<step>' + STEP_DEF_EXT))} only if absent. A global flow uses only the global library. Install examples copies definitions from ${code(join('<app>', EXAMPLE_SUBDIR, STEPS_SUBDIR))}.`,
     `- To-do templates: ${code(`${TODO_TEMPLATES_SUBDIR}/`)} beside a flow's ${code(FLOW_DEF_FILE)}, whose Markdown files the template picker lists; a step's ${code('todo_template')} names one by its file name, with or without the extension.`,
     `- Operator loop tier: ${code(join(config, LOOPS_V2_SUBDIR, loopDef))}, and a flow's own loops at ${code(join(config, LOOPS_V2_SUBDIR, flowLoopDef))}.`,
     `- App-bundled loop tier: ${code(join('<app>', EXAMPLE_SUBDIR, LOOPS_V2_SUBDIR, loopDef))}, and a flow's own loops at ${code(join('<app>', EXAMPLE_SUBDIR, LOOPS_V2_SUBDIR, flowLoopDef))}.`,
@@ -110,7 +111,7 @@ function whereThingsLive(caps: EngineCapabilities): Section {
 
 function lookupOrder(caps: EngineCapabilities): Section {
   return chapter(caps.sectionTitles['lookup-order'], [
-    `A ${code('loop')} step's definition is looked up in this order; the first one found wins.`,
+    `A ${code('loop')} step's definition is looked up in this order; the first one found wins. An invalid or unreadable definition stops lookup.`,
     '',
     ...caps.lookupOrder.map((t, i) => `${i + 1}. ${t.text}`),
   ]);

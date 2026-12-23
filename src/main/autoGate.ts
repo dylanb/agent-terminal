@@ -3,13 +3,15 @@
 import type { ConsolidatorVerdict } from '../shared/consolidatorOutput';
 import type { FlowAutoGateView } from '../shared/ipc';
 import type { FlowLike } from '../shared/audit';
+import { decisionProblemText, stepRuns, type FlowDecision } from '../shared/flowBranch';
 import { autoHaltAuditCmd } from '../shared/audit';
 import { failedEffectNotice, type AutoHaltReason, type FailedEffectState } from '../shared/gateAuthority';
-import { composeGateQuestion, type GateStop } from '../shared/gateQuestion';
+import { composeGateQuestion, type GateStop, type StalledTurn } from '../shared/gateQuestion';
 import { displaySafeEcho, MAX_ECHOED_REASON_LENGTH } from '../shared/controlChars';
 import { reportNeedsAHuman } from '../shared/roundReport';
-import type { FlowDefinition } from './flow';
+import type { FlowDefinition, FlowStepDef } from './flow';
 import type { ApproveClaim, ApproveDecider, GateApproveOutcome } from './appGateDecision';
+import type { StepDecisionRead } from './stepDecision';
 import type { AutoGateViewFor } from './loopViewV2';
 import type { DispositionRead } from './resolveRunDefinition';
 import type { LoopDefV2Result } from './loopDefV2';
@@ -30,7 +32,8 @@ export interface StartRun {
 }
 
 export type GateCause = 'verdict' | 'interrupt' | 'arm-unreadable';
-export type LoopRunEvent = 'error' | 'retried' | 'accepted' | { roundReport: string | null };
+export type LoopRunEvent = 'error' | { resumableStall: { doneRelPath: string } } | 'retried' | 'accepted' | { roundReport: string | null };
+export type FlowTransitionAfter = FlowLike & { decisions: Readonly<Record<string, FlowDecision>> };
 export type EngineApprove = (repoDir: string, step: string, turnKey: string, decider: ApproveDecider) => Promise<GateApproveOutcome>;
 export interface AutoGateTimer {
   readonly id: number;
@@ -53,6 +56,8 @@ export interface AutoGateDeps {
   /** §27.9.1 N9b.10 */
   withdrawAgentQuestion: () => void;
   currentSlice: (repoDir: string) => number;
+  /** The decision `step` of `steps` wrote through `loop`'s decision output (§18.2). */
+  readStepDecision: (repoDir: string, steps: readonly FlowStepDef[], step: string, loop: string) => StepDecisionRead;
 }
 
 export interface AutoGate {
@@ -69,7 +74,7 @@ export interface AutoGate {
   consumeInterrupt(repoDir: string): void;
   /** §27.9.1 N9b.5(d)/(e) — a human decision attempt or manual Advance at `step`; call the result with whether it landed. */
   humanDecision(repoKey: string, step: string, turnKey: string | null): (landed: boolean) => void;
-  flowTransitioned(repoKey: string, after: FlowLike): void;
+  flowTransitioned(repoKey: string, after: FlowTransitionAfter): void;
   attachApprove(approve: EngineApprove): void;
   isAutoRun(repoKey: string): boolean;
   autoGateViewFor: AutoGateViewFor;
@@ -208,7 +213,7 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
   const withdrawQuestion = (): void => bestEffort(() => deps.withdrawAgentQuestion());
 
   /** One engine-decided entry naming every reason (§27.9.1 N9b.9), then the gate is the human's. */
-  const halt = (repoDir: string, run: AutoRun, key: GateKey, held: Reason[], opts: { write: boolean; ask?: boolean } = { write: true }): void => {
+  const halt = (repoDir: string, run: AutoRun, key: GateKey, held: Reason[], opts: { write: boolean; ask?: boolean; resume?: StalledTurn } = { write: true }): void => {
     const failed = held.some((r) => r.reason === 'interrupt-armed') ? consume(repoDir) : null;
     const reasons = failed === null ? held : held.map((r) => (r.reason === 'interrupt-armed' ? { ...r, detail: failed } : r));
     const lr = run.loopRun;
@@ -217,7 +222,7 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
     run.haltShown = { step: key.step, turnKey: key.turnKey, gateSeq: key.gateSeq, reasons };
     if (sameGate(run.deciding, key.step, key.turnKey, key.gateSeq)) clearDeciding(run);
     push(repoDir);
-    if (opts.ask !== false) askWhy(run, key, { kind: 'halted', step: key.step, reasons });
+    if (opts.ask !== false) askWhy(run, key, { kind: 'halted', step: key.step, reasons, ...(opts.resume === undefined ? {} : { resume: opts.resume }) });
   };
 
   const setFailedEffect = (repoDir: string, run: AutoRun, detail: string): void => {
@@ -236,15 +241,36 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
     bestEffort(() => deps.audit(repoDir, autoHaltAuditCmd([{ reason: marker.state === 'set' ? 'failed-effect' : 'engine-input-missing', detail: marker.detail }]), 0));
   };
 
-  /** §27.9.1 N9b.5(d) — `done`, or a step after which the run has no loop step left. */
-  const reachedRunEnd = (run: AutoRun, after: FlowLike): boolean => {
+  /** §27.9.1 N9b.5(d) — `done`, or a step after which the run has no loop step left to run. */
+  const reachedRunEnd = (run: AutoRun, after: FlowTransitionAfter): boolean => {
     if (after.status === 'done') return true;
     if (after.status !== 'in_progress') return false;
     const at = run.steps.findIndex((s) => s.id === after.stepName);
-    return at >= 0 && run.steps.slice(at).every((s) => s.kind !== 'loop');
+    const runs = stepRuns(run.steps, after.decisions);
+    return at >= 0 && run.steps.every((s, i) => i < at || s.kind !== 'loop' || runs[i] === 'skipped');
   };
 
-  /** §27.9.1 N9b.6(a)–(c), (h)–(i) */
+  /** §27.9.1 N9b.6(m)–(n) */
+  const decisionReasons = (repoDir: string, run: AutoRun, step: string): Reason[] => {
+    const loop = run.bound.get(step)?.loop;
+    if (loop === undefined) return [];
+    let read: StepDecisionRead;
+    try {
+      read = deps.readStepDecision(repoDir, run.steps, step, loop);
+    } catch {
+      return [{ reason: 'decision-invalid', detail: decisionProblemText('unreadable') }];
+    }
+    switch (read.kind) {
+      case 'none':
+        return [];
+      case 'ok':
+        return read.haltsAuto ? [{ reason: 'decision-held', detail: read.decision.value }] : [];
+      case 'invalid':
+        return [{ reason: 'decision-invalid', detail: decisionProblemText(read.problem) }];
+    }
+  };
+
+  /** §27.9.1 N9b.6(a)–(c), (h)–(i), (m)–(n) */
   const evaluate = (repoDir: string, run: AutoRun, step: string, cause: GateCause): Reason[] => {
     const reasons: Reason[] = [];
     const lr = run.loopRun !== null && run.loopRun.step === step ? run.loopRun : null;
@@ -258,6 +284,7 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
     else if (arm === 'unreadable' || cause === 'arm-unreadable') reasons.push({ reason: 'engine-input-missing', detail: ARM_UNREADABLE });
     else if (lr === null) reasons.push({ reason: 'engine-input-missing' });
     if (marker?.state === 'set') reasons.push({ reason: 'failed-effect' });
+    reasons.push(...decisionReasons(repoDir, run, step));
     return reasons;
   };
 
@@ -324,6 +351,7 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
       case 'blocked':
         halt(repoDir, run, d, [{ reason: 'epic-promotion' }]);
         return;
+      case 'input-invalid':
       case 'refused':
         halt(repoDir, run, d, [{ reason: 'approve-not-persisted', detail: detail(outcome.reason) }]);
         return;
@@ -335,6 +363,12 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
         return;
       case 'refused-late':
         halt(repoDir, run, d, [...outcome.reasons.map((reason) => ({ reason })), { reason: 'approve-not-persisted', detail: 'the gate changed while the engine decided' }]);
+        return;
+      case 'decision-held':
+        halt(repoDir, run, d, [{ reason: 'decision-held', detail: outcome.value }]);
+        return;
+      case 'decision-invalid':
+        halt(repoDir, run, d, [{ reason: 'decision-invalid', detail: decisionProblemText(outcome.problem) }]);
         return;
       case 'run-ended':
       case 'stood-down':
@@ -671,16 +705,21 @@ export function createAutoGate(deps: AutoGateDeps): AutoGate {
       const run = runFor(repoDir);
       const lr = run?.loopRun ?? null;
       if (run === undefined || lr === null || lr.step !== step) return;
-      const haltOnFailedLoopRun = (): void => {
+      const haltOnFailedLoopRun = (resume?: StalledTurn): void => {
         persist(repoDir, run);
         if (!honouredAuto(run, step)) return;
-        halt(repoDir, run, { step, turnKey, gateSeq: run.gateSeq }, [{ reason: 'loop-error' }]);
+        halt(repoDir, run, { step, turnKey, gateSeq: run.gateSeq }, [{ reason: 'loop-error' }], { write: true, ...(resume === undefined ? {} : { resume }) });
         lr.recorded.add('loop-error');
         persist(repoDir, run);
       };
       if (event === 'error') {
         lr.endedInError = true;
         haltOnFailedLoopRun();
+        return;
+      }
+      if (typeof event === 'object' && 'resumableStall' in event) {
+        lr.endedInError = true;
+        haltOnFailedLoopRun({ turnKey, doneRelPath: event.resumableStall.doneRelPath });
         return;
       }
       if (event === 'retried') {

@@ -40,8 +40,15 @@ export const FLOW_SAMPLES: { [P in FlowPositionId]: Record<FlowKeyOf<P>, unknown
     skill: 'groom-ticket',
     todo_template: 'ticket-grooming',
     bootstrap: 'pickup',
+    decides: ['go', 'stop'],
+    halt_on_decision: ['stop'],
+    when: { start: 'go' },
     inputs: [{ name: 'ticket', type: 'github-ticket', required: true }],
     repeat: { back_to: EARLIER_STEP.id, count_input: 'slices' },
+  },
+  'flow.steps[] (reference)': {
+    step: 'decider', id: 'next', gate_authority: 'auto', repeat: { back_to: 'first', count_input: 'slices' },
+    halt_on_decision: ['stop'], when: { start: 'go' },
   },
   'flow.steps[].inputs[]': { name: 'ticket', type: 'github-ticket', required: true },
   'flow.steps[].repeat': { back_to: EARLIER_STEP.id, count_input: 'slices' },
@@ -68,15 +75,19 @@ export const LOOP_SAMPLES: { [P in LoopPositionId]: Record<LoopKeyOf<P>, unknown
     gate: [{ option: 'approve' }],
     exec: { program: 'echo' },
     outputs: [PLAN_OUTPUT],
+    decision: { output: PLAN_OUTPUT.id },
     boundaries: [{ boundary: 'pre-work', mode: 'clear' }],
     pickup: { initial_status: 'planning', branch_template: 'work/issue-{issue}' },
     inputs: [{ id: 'ticket', path: 'groomed-ticket.md' }],
   },
+  'loop.decision': { output: PLAN_OUTPUT.id },
+  'loop.pickup (adoption)': { adopt: 'pr' },
   'loop.work': {
     recipe: RECIPE,
     artifact: PLAN_OUTPUT.id,
     completion: 'red',
     frozen_check: true,
+    self_check: 'loop-capabilities',
     goal: 'the plan is reviewed clean',
     checkpoint: { passes: 3 },
   },
@@ -126,8 +137,13 @@ export function flowWith(p: FlowPositionId, fields: Doc): Doc {
   switch (p) {
     case 'flow':
       return fields;
+    case 'flow.steps[] (reference)':
     case 'flow.steps[]':
-      return { name: SAMPLE_FLOW, steps: [EARLIER_STEP, fields] };
+      return { name: SAMPLE_FLOW, steps: [
+        { id: 'start', kind: 'loop', loop: SAMPLE_LOOP, decides: ['go'] },
+        fields.when === undefined ? EARLIER_STEP : { ...EARLIER_STEP, when: { start: 'go' } },
+        fields,
+      ] };
     case 'flow.steps[].inputs[]':
       return step({ inputs: [fields] });
     case 'flow.steps[].repeat':
@@ -168,6 +184,9 @@ export function loopWith(p: LoopPositionId, fields: Doc): Doc {
       return { ...LOOP_BASE, gate: [fields] };
     case 'loop.gate[].side_effects[]':
       return { ...LOOP_BASE, gate: [{ option: 'approve', side_effects: [fields] }] };
+    case 'loop.decision':
+      return { ...LOOP_BASE, decision: fields };
+    case 'loop.pickup (adoption)':
     case 'loop.pickup':
       return { ...LOOP_BASE, pickup: fields };
     case 'loop.pickup.initial_labels[]':
@@ -190,7 +209,9 @@ export function loadFlowDoc(doc: Doc): FlowLoad {
   try {
     const file = path.join(dir, 'flow.yaml');
     writeFileSync(file, yaml.dump(doc));
-    return loadFlowDefinitionFromFile(file);
+    return loadFlowDefinitionFromFile(file, (name) => name === 'decider'
+      ? { ok: true, raw: 'kind: loop\nloop: plan-loop\ndecides: [go, stop]\n', file: path.join(dir, 'decider.yaml'), tier: 'global' }
+      : { ok: false, error: 'unknown step' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -218,7 +239,7 @@ export function loadLoopDoc(doc: Doc): LoopDefV2Result {
 
 /** Sample keys a closed-set value makes illegal at its position: a manual step cannot carry `gate_authority`. */
 const DROPPED_BY_VALUE: readonly { set: Pick<ClosedSet, 'position' | 'key'>; value: ClosedValue; drop: readonly string[] }[] = [
-  { set: { position: 'flow.steps[]', key: 'kind' }, value: 'manual', drop: ['gate_authority'] },
+  { set: { position: 'flow.steps[]', key: 'kind' }, value: 'manual', drop: ['gate_authority', 'decides', 'halt_on_decision'] },
 ];
 
 /** The sample value of every key the oracle lists at position `p`. */

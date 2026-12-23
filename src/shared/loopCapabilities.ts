@@ -82,7 +82,7 @@ function parse(text: string): LoopCapabilities {
   }
   if (!isRecord(doc)) fail('loop-capabilities.yaml must be a mapping');
   // Closed key set BEFORE reading fields: a `__proto__`/`constructor` key (js-yaml stores it as an own key,
-  // no prototype pollution) is rejected here as unknown, exactly like loopDefV2's ALLOWED_TOP_KEYS.
+  // no prototype pollution) is rejected here as unknown, exactly like loopDefV2's LOOP_TOP_KEYS.
   for (const key of Object.keys(doc)) {
     if (!Object.hasOwn(LOOP_CAPABILITIES_KEYS, key)) fail(`unknown key: ${key}`);
   }
@@ -114,4 +114,15 @@ export function parseLoopCapabilities(text: string): LoopCapabilitiesParse {
     if (e instanceof CapError) return { ok: false, reason: e.message };
     throw e;
   }
+}
+
+/** The canonical `loop-capabilities.yaml` a setup agent is shown beside the check that grades its file. */
+export function exampleLoopCapabilities(): string {
+  return [
+    'test_globs:',
+    "  - 'tests/**/*.test.ts'",
+    'test_command: npm test',
+    'build_command: npm run build',
+    '',
+  ].join('\n');
 }

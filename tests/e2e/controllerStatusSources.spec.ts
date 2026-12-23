@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { createControllerDesktopHarness } from './controllerDesktop';
 import { observeStatus, STATUS_BUDGET_MS } from './controllerStatusObservation';
 import { autoGateFlowYaml, seedTrustedFlow } from './autoGateHarness';
-import { cardLocator, dismissLocator } from '../helpers/controllerCards';
+import { cardHeaderLocator, cardLocator, dismissLocator } from '../helpers/controllerCards';
 
 const terminalTarget = { kind: 'development' as const, entry: resolve('out/main/index.js') };
 const controllerTarget = { kind: 'development' as const, entry: resolve('out/main/controller.js') };
@@ -42,7 +42,7 @@ fi
       rmSync(h.fixture.env.TITLE_STARTED, { force: true });
       await expect(dismissLocator(cardLocator(controller.page, repo))).toBeVisible();
       await dismissLocator(cardLocator(controller.page, repo)).click();
-      const initialPatterns: Record<string, RegExp> = { issue: /#219/, flow: /ticket-flow/, step: /implement/, ...(title === 'slow' ? {} : { title: title === 'available' ? /Issue title for live status/ : /title.*unavailable|unavailable.*title/i }) };
+      const initialPatterns: Record<string, RegExp> = { issue: /#219/, flow: /ticket-flow/, step: /Implement/, ...(title === 'slow' ? {} : { title: title === 'available' ? /Issue title for live status/ : /title.*unavailable|unavailable.*title/i }) };
       const initialStatus = await observeStatus(controller.page, repo, initialPatterns, { start: 'registration' });
       const terminal = await h.launch(terminalTarget, repo);
       await expect(terminal.page.locator('#flow-strip .flow-control')).toHaveText('Advance');
@@ -60,7 +60,8 @@ fi
       const titleStatus = await observeStatus(controller.page, repo, { title: title !== 'unavailable' ? /Issue title for live status/ : /title.*unavailable|unavailable.*title/i });
       writeFileSync(h.fixture.env.TITLE_ALLOW, 'release title');
       expect.soft({ ['title after releasing the external result']: (await titleStatus()).shown.title }).toEqual({ ['title after releasing the external result']: true });
-      await expect.soft(pane).not.toContainText(/PRIVATE ISSUE BODY|PRIVATE PR BODY|Different pull request title/);
+      if (title !== 'unavailable') await expect.soft(cardHeaderLocator(pane, repo)).toContainText('Different pull request title', { timeout: STATUS_BUDGET_MS });
+      await expect.soft(pane).not.toContainText(/PRIVATE ISSUE BODY|PRIVATE PR BODY/);
     } finally {
       if (h.fixture.env.TITLE_ALLOW) writeFileSync(h.fixture.env.TITLE_ALLOW, 'release during cleanup');
       await h.dispose();

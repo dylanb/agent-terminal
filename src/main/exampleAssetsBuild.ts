@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ENGINE_CAPABILITIES } from '../shared/engineCapabilities';
 import { renderEngineGuide } from './engineGuide';
-import { FLOWS_CATALOG_SUBDIR } from './flowHome';
+import { FLOWS_CATALOG_SUBDIR, STEPS_SUBDIR } from './flowHome';
 import { LOOPS_V2_SUBDIR } from './userConfig';
 import {
   EXAMPLE_SUBDIR,
@@ -14,6 +14,7 @@ import {
   resolveExampleCommandsDir,
   resolveExampleFlowsDir,
   resolveExampleLoopsV2Dir,
+  resolveExampleStepsDir,
 } from './exampleAssets';
 
 /** CWE-59: `copyFileSync` FOLLOWS a symlink and materializes the target's bytes as a regular file, so a
@@ -48,6 +49,12 @@ export function copyExampleCommands(rootDir: string, mainOutDir: string): string
   return dest;
 }
 
+export function copyExampleSteps(rootDir: string, mainOutDir: string): string {
+  const dest = resolveExampleStepsDir({ packaged: false, appPath: mainOutDir });
+  copyTree(path.join(rootDir, EXAMPLE_SUBDIR, STEPS_SUBDIR), dest);
+  return dest;
+}
+
 export function copyExampleCodexSkills(rootDir: string, mainOutDir: string): string {
   const dest = resolveExampleCodexSkillsDir({ packaged: false, appPath: mainOutDir });
   copyTree(path.join(rootDir, EXAMPLE_SUBDIR, 'codex-skills'), dest);
@@ -67,6 +74,7 @@ export function placeBuildOutputs(rootDir: string, mainOutDir: string): void {
   copyExampleLoopsV2(rootDir, mainOutDir);
   copyExampleCommands(rootDir, mainOutDir);
   copyExampleCodexSkills(rootDir, mainOutDir);
+  copyExampleSteps(rootDir, mainOutDir);
   writeEngineGuide(mainOutDir);
   writeEngineGuide(rootDir);
 }

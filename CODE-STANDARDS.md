@@ -75,8 +75,21 @@ be found by hand, and a test can keep passing against a message the app no longe
 needs a registered terminal uses `connectScriptedTerminal` (`tests/helpers/scriptedControllerTerminal.ts`).
 The exception is a test whose subject *is* the wire format — version negotiation, malformed or fragmented
 frames, the parser's accept/reject rules — where the typed-in bytes are the contract; those files are
-listed in `WIRE_FORMAT_TESTS` in `eslint.config.mjs`. A `no-restricted-syntax` rule there flags a literal
+listed in `WIRE_FORMAT_TESTS` in `eslint.config.mjs`. The `local/protocol-constants` lint rule there flags a literal
 `version` or `minor` on a message a controller test builds.
+
+## A lint check is its own rule; a restriction rule has one owner per file
+
+A lint check that `eslint.config.mjs` adds for a set of files is its own named rule, built with
+`selectorRule` there and enabled as `local/<name>`, never one more selector list in a
+`no-restricted-syntax` block. In ESLint's flat config a rule that takes options is set, not merged: the last
+block that names a file replaces every earlier block's options for that rule, so a second
+`no-restricted-syntax` (or `no-restricted-properties`, `-imports`, `-globals`) block over files an earlier
+block already covers silently switches the earlier checks off there. The controller tests lost the
+sort-control check that way, unseen, because each block had to repeat every earlier list and one repeat was
+missed. Named rules add up instead. A core `no-restricted-*` rule stays fine for files no other block sets
+it for; `tests/unit/lintRestrictionOwnership.test.ts` fails when two blocks set the same one for any file in
+the repository.
 
 ## An injection seam names a domain concept, not the shape of what backs it
 
@@ -91,6 +104,29 @@ unreachable branch, cover the real predicate with real fixtures, and gate a genu
 discriminated union, never a flat record with fields dead in some modes — a flat shape lets a caller pass a
 dummy the mode ignores. `BundleLocation` (`packaged: true` carries `resourcesPath`; `packaged: false`
 carries `appPath`) is the shape to copy.
+
+**The same boundary rule applies to every module interface, not only injected dependencies.** A module
+owns its domain rules and the coordination needed to carry out its operations. Callers request operations
+and consume domain results; they do not inspect internal state to reconstruct validation, reproduce a
+required sequence of calls, or depend on persistence and audit serialization shapes. Expose only the
+information the caller's task requires. Litmus: can the implementation or storage change while callers
+and their behavior tests remain unchanged, provided the public behavior stays the same?
+
+`flow.ts` owns entry validation through `validateEntryInputs`; `mcpGateOperations.ts` owns gate
+coordination; MCP todo results use a public projection instead of exposing stored records. These are
+examples of ownership, not a requirement to add an adapter to every module.
+
+## Code that acts on a kind handles every kind
+
+When a value names its kind (a discriminated union's tag, a string-literal union, a `kind` field), every place
+that turns that kind into behaviour handles every member explicitly: an exhaustive lookup table
+(`const X: Record<Kind, …> = { … }`) or a `switch` whose `default` ends in `value satisfies never`. Adding a
+member then fails the build at each such site until it is handled. Never write the behaviour of the only member
+that exists today and leave the kind unread: that code compiles and passes every test, and the day a second member
+lands it silently gets the first one's behaviour. A kind field that nothing reads is the tell.
+`SELF_CHECK_ARTIFACT_CHECK` (`src/main/appLoopEngine.ts`) and `SELF_CHECK_LINES` (`src/main/appWorkTurn.ts`) are
+the table shape to copy; `writePointer`'s `write satisfies never` (`src/main/activeFlowGate.ts`) is the
+`switch` shape.
 
 ## Platform branches take the platform as a parameter
 
@@ -119,6 +155,13 @@ redness gets pre-explained as "the environment" and stops being a signal, which 
 behind a red bar. A failing, unrunnable or broken suite is never normalized or deferred to CI; only when
 the Podman harness itself cannot run is it grounds to stop and escalate.
 
+In an agent-loop flow, *done* is the ticket's end (spec §28.8 item 4). A build step (infra, RED, GREEN and
+refactor, and `simple-dev-v1`'s dev step) shows a run of the unit, integration and `browser` suites plus the
+e2e specs for its slice or increment, if it has one, and those that cover the files it changed (a spec that
+uses a changed harness, fixture or fake covers it), all passing except the new or edited tests a RED expects
+to fail by assertion. The full Podman e2e runs at the integration-slice gate and at finalization, and the test
+proof runs everything before a PR is ready or merges.
+
 ## Untrusted data crosses a boundary as data, never as syntax
 
 Anything crossing a process, shell, or OS boundary into a place the far side interprets is carried as a
@@ -126,6 +169,23 @@ structured value — env var, `argv` element, quoted literal — **never concate
 side parses** (CWE-78). Instances: paste-breakout sanitization at the injection seam (§7.5/§9.3), and the
 §23.5 launch target crossing the OS boundary as a distinct env value rather than spliced into a command
 line. When the boundary is a POSIX shell, the enforcement is the shell-quoting rule below.
+
+A `gh` PR, issue or comment body is free text of any length, so it travels on stdin (`--body-file -`, or
+`--input -` for `gh api`), never as an `argv` element: Linux caps one argument at 131,072 bytes. The
+`local/no-gh-body-argv` ESLint rule enforces this over `src/` and `scripts/`.
+
+## Git in a checked-out repository — `src/main/gitHardening.ts`, never a second copy
+
+A repository's own config can make git run code during an ordinary local command: a planted `core.fsmonitor`
+runs when git refreshes the index, and `core.hooksPath` points git at the repository's hooks. A command-line `-c`
+outranks any repository value. So a new `git` call that runs in a checked-out repository leads its argv with
+`coreExecHardeningArgs(freshDisabledHooksDir())`, the one source of those overrides, and never writes its own
+copy. This is a floor, not complete hardening. Each caller still neutralizes its own command's execution
+surfaces (textconv and external diff, filter and merge drivers, and so on), and a call that reaches the network
+adds protocol and credential hardening on top. Existing callers stay as they are; this rule governs new work.
+The `local/git-hardening` ESLint rule enforces it over `src/`: a call whose first argument is `'git'` must lead
+its argv with a spread of `coreExecHardeningArgs(…)` or `bootstrapProtectedArgs(…)`, directly or through a
+`const` holding one. Each older caller carries a line-level exemption that states its reason.
 
 ## Shell quoting — `src/shared/shellQuote.ts`, never hand-rolled
 
@@ -158,6 +218,28 @@ lexical escape (CWE-22), a symlink the caller would follow out (CWE-59), and a l
 the read (CWE-367). It lives in `src/main/`, not `src/shared/`, because it needs `node:fs` and `src/shared/`
 must stay renderer-importable.
 
+An `unresolvable` refusal carries the `error` that stopped resolution (`realpathBoundedResult` does the same
+for a bare path). A caller that reports it to a human names the path, `errMsg(error)`, and the
+[repair advice](#recovery-advice-for-a-filesystem-failure--srcmainfilerepairadvicets-never-hand-written)
+for that path scoped `within` the same jail: an unreadable folder has a fix the operator can run, and
+"unresolvable" alone does not say which folder or why.
+
+## Who can write a path — `src/main/ownerOnlyPath.ts`, never inline
+
+Code that trusts a location not to be swapped by another local user (a folder it reuses, a file the app will
+launch, a private directory it keeps a socket in) decides it through this module, never an inline mode or owner
+test. Three inline copies of this check had drifted apart: one checked the owner and no ancestors, two checked
+ancestors and no owner, and each walked symlinks differently. A path is safe only when the user or root owns it
+and no group or other user can write it, because a path's owner can always replace it.
+
+- `ownerOnlyChain(start, uid, stopAt?)` judges the real folder and every real ancestor, so a symlink cannot hide
+  an open folder (CWE-59).
+- `ownerOnlyPath(p, uid)` judges one file.
+- `isPrivateDirectory(stats, uid)` is the stricter check for a directory only the user may even read.
+
+Each result names its outcome (`ownerOnly`, `othersCanWrite`, `ownedByAnother`, `unreadable`), and a caller
+handles every one: the fix a user is told differs by outcome, and an unreadable path fails closed.
+
 ## Errno narrowing and error messages — `src/main/errno.ts`, never inline
 
 A caught value raises two questions — "which errno?" and "what do I tell the user?" — both answered by one
@@ -166,6 +248,25 @@ module. `isErrno(e, code)` narrows `unknown` (a thrown non-`Error` fails closed)
 misspelled code compiles, never matches, and silently turns a handled failure into an escaping one.
 `errMsg(e)` is the same rule for the message. Inline casts grow back at every new filesystem callsite. An
 unused `ErrnoCode` member is a claim about the code that is not true — widen it only when a caller needs it.
+
+## Recovery advice for a filesystem failure — `src/main/fileRepairAdvice.ts`, never hand-written
+
+A filesystem failure shown to the operator gets its recovery steps from `repairAdvice(error, target, access,
+scope)`, never from inline chmod or "…, then Retry" text. The advice is a command the operator may paste,
+so its safety rules live in one place:
+
+- A full disk (`ENOSPC`) gets no command: free space, then Retry.
+- A permission failure names the first ancestor folder that blocks entry, else the target (or its nearest
+  existing parent), and offers `chmod` with the narrowest mode for the `access` needed, its path quoted
+  through `shellQuote` — only to the operator who owns that path, never with `sudo`. A path owned by someone
+  else, or an app running as root, gets instructions to ask the owner or an administrator, not a command.
+- A path derived from repo content passes `within(jail)` with the jail it was confined to, so the advice
+  never points outside it; an unconfinable path gets manual instructions instead of a command.
+- Any other error says to correct or restore the named file, then Retry.
+
+A message that hand-writes its own recovery is the one that will suggest an elevated or unquoted command, or
+a path outside the jail. A failure that is not about filesystem access — a malformed declaration, a git
+rule that un-ignores a file — states its own correction, because no errno decides it.
 
 ## Tree-walks that must distinguish absent from unreadable — `src/main/dirEntries.ts`
 
@@ -215,6 +316,16 @@ to `iteration - baseline >= cap` flips the safe direction, so a planted baseline
 untrusted YAML. Each layer gets its own RED test: the reader over the hostile numeric family (`-1`, `NaN`,
 `±Inf`, non-integer), the decision over the relational violation.
 
+## A GitHub read checks that the answer is the one it asked for
+
+`gh` answers whatever its arguments resolve to: a redirected repository, a renamed one, or a default `--repo`
+the caller did not intend. So a read of one GitHub object (a pull request, an issue, a comment) checks the
+answer's identity before using any field of it: the number it asked for, and a URL in the repository it asked.
+An answer that fails either check is refused with a reason naming what was asked, never read as a near miss.
+The parser takes what was asked as a parameter, so the check cannot be skipped by a caller. The pattern to copy
+is `parseGitHubPullRequest` in `src/main/githubPullRequest.ts`, which also refuses a state, a branch or a
+closing ticket it cannot read. Existing reads stay as they are; this rule governs new work.
+
 ## An agent-produced artifact contract — one vocabulary, a minimal predicate, a self-check
 
 A **composed prompt that instructs an LLM to produce a serialized artifact a predicate then gates on** is a
@@ -256,11 +367,23 @@ them — a per-file entry is redundant where the directory is already ignored, a
 and leaves a pre-existing one **byte-for-byte unchanged**.
 
 This generalizes: production never **silently** rewrites a user's tooling config — `.git/`, editor
-configs, shell rc files — to tidy its own state. The exemption is an **explicit, user-invoked install
-action** (§23.5; the §18.1 install-examples action and its destinations), and it is an exemption from
-*silence*, not from care: it writes only where the user asked, asks before replacing a file it did not
-create, leaves a declined file byte-for-byte unchanged, and never deletes. Writing into a directory another
-tool owns — `~/.claude/skills`, `~/.claude/commands` — is permitted on exactly those terms and no others.
+configs, shell rc files — to tidy its own state. There are two exemptions, each on its own terms.
+
+**Installing into the user's global directories.** An **explicit, user-invoked install action** (§23.5;
+the §18.1 install-examples action and its destinations) writes files into the user's global directories for
+use — `~/.claude/skills`, `~/.claude/commands`, `~/.claude/agents`, the flow home, the Codex home. It is an
+exemption from *silence*, not from care: it writes only where the user asked, asks before replacing a file
+it did not create, leaves a declined file byte-for-byte unchanged, and never deletes. Writing into a
+directory another tool owns is permitted on exactly those terms and no others.
+
+**Installing a run's reviewers into the repository at flow start.** The terms above do **not** apply to a
+run's own reviewer install (§27.4), which pressing Start or Restart authorizes with no further approval. It
+writes only the run folder's `.claude/agents/agent-terminal--*.md` reviewer files and one app-owned line,
+`/.claude/agents/agent-terminal--*.md`, in the repository's `info/exclude`, at Start, at Restart, or when a
+reviewed turn is checked. It replaces any writable file at a required reviewer destination regardless of
+who wrote it, removes the generated reviewers it wrote that the flow no longer needs, and leaves every
+other file untouched. It never writes `.gitignore` or the user's global agents directory. When an install
+fails, the flow stays stopped until the operator fixes the cause and retries.
 
 ## IPC payloads carry resource identity; the receiver never re-derives it from ambient state
 
@@ -323,6 +446,18 @@ surface on the last value the owner reported. Always-on-top is the live instance
 owns it in main, and the window switch (`alwaysOnTopControl.ts`) and the tray item both request it. A value
 with a single surface that cannot be refused (the controller theme) needs none of this.
 
+## Resources follow their owner's lifetime, including asynchronous startup
+
+A window, session or operation that owns a resource also owns its release. Establish that lifetime
+relationship as part of acquisition, before later startup work can leave cleanup unwired. If the owner
+ends while acquisition is pending, release the acquired resource instead of publishing it as live.
+Repeated close paths must be safe; callers must not each reproduce the startup/teardown sequence.
+
+Tests cover owner closure before, during and after asynchronous acquisition, including connected clients
+where applicable. A cleanup test keeps the containing process alive so process exit cannot supply the
+cleanup the application omitted, and must fail when that cleanup is disabled. The MCP window bridge's
+lifetime owner and its real-socket and Electron tests are the live example.
+
 ## A best-effort or cosmetic side effect must never abort the critical path it sits on
 
 Anything observe-only or decorative — the Dock icon, the §25 audit record, fire-and-forget telemetry — is
@@ -347,6 +482,57 @@ subprocess call's failure modes, you have not finished writing it.
 throws that is not an `Error` — so the one place whose job is to explain the failure explains nothing.
 Always coerce: `` const reason = e instanceof Error ? e.message : String(e) ``. An error surfaced with an
 empty reason has been swallowed as thoroughly as one never caught.
+
+## Every async failure is caught where it arises, at every boundary, and its reason travels on
+
+A `try` covers only the code that runs before it returns. A throw inside a `.then`, a timer, an emitter or
+socket handler, or a native module's callback runs after every enclosing `try` has gone, so it reaches
+nothing but the process's unhandled-rejection or uncaught-exception path: in the main process, a crash or
+an error dialog with no product cause. So:
+
+1. **At the earliest point.** Each async boundary that can fail has its own handler, where the failure
+   arises: every promise the code starts or receives ends in a handler, and every callback handed to a
+   timer, emitter, socket or native module catches its own failures. None relies on a caller's `try`. A
+   promise-returning function the code does not own (an injected seam, a callback) is called inside the
+   handler's `try`, or inside an `async` wrapper, because it can throw before it returns a promise. A
+   function declared `async` cannot.
+2. **At every point.** A handler's own work is a boundary too: a `.then` after a `.catch`, a listener a
+   publisher calls, or a fallback that is computed. Make that work total, by isolating each listener and
+   catching inside the fallback, rather than stacking catches no test can reach. Code that cannot throw
+   needs no handler, and you name why it cannot, as "Name the calls that throw" above requires.
+3. **The reason travels on, in the form its context needs.** A handler never discards what failed (use
+   `errMsg(error)`):
+   - **The user's next action depends on it.** Surface it with a retry or back-out path (the rule below).
+   - **It is an outcome a caller or the §25 log must tell apart.** Return a value that names each outcome
+     and carries the detail (`{ ok: false, detail }`).
+   - **It is a best-effort or cosmetic value.** Fall back to its unavailable state and record the reason
+     with `console.error`. For a polled read, record it once per distinct failure, so a read that keeps
+     failing the same way logs once and logs again after it recovers.
+   - **A failure that is the expected answer is not an error.** Examples: git's non-zero exit on a
+     detached HEAD or outside a repository, or `ENOENT` where absence is normal. Narrow to exactly that
+     case (`isErrno`, an exit code) and return the answer; let every other failure through with its
+     reason.
+
+The RED test provokes the failure at each boundary: a rejection, a throw before the promise exists, and a
+throw inside the handler's own work, such as a subscriber. It asserts the fallback and the recorded reason.
+Vitest fails a run on an unhandled rejection, so an escape fails the test even where no assertion is reached.
+
+## Background polling has a bounded lifecycle
+
+A background poller MUST bound each lookup and request cancellation when its bound expires, when polling
+is no longer needed, or when the poller is disposed. Cancellation is a request, not proof that the
+dependency stopped: a lookup that never settles must not prevent recovery, and a late result must not
+publish obsolete state or restart stopped polling. Clear pending timers when stopping and make results
+from abandoned attempts inert, including after polling starts again.
+
+Schedule the next lookup only after the previous attempt settles or is abandoned, with the polling gap
+measured from that point. A repeating timer that starts more lookups while earlier ones remain pending
+can accumulate work when the dependency slows down. `src/main/waitingDetector.ts` is the live example;
+the mechanism used to identify an attempt is not part of the contract.
+
+RED tests supply a dependency that never settles and one that answers after cancellation. Assert the
+observable fallback and recovery after timeout, and that late answers cannot replace current state or
+restart polling after shutdown. Cover stopping and restarting while an older attempt is still pending.
 
 ## Never silently swallow an error whose consequence is a state the user cannot recover from
 
@@ -378,6 +564,16 @@ deleted and its PR closed regardless of `on_conflict`, because the policy was co
 that *asked*). The confirm-first rule for hard-to-reverse and outward-facing actions stands on top of this,
 not instead of it.
 
+## An outward side effect that writes more than once runs every refusal before its first write
+
+A gate effect that makes several outward writes (a push, then a PR, then a comment) decides every refusal it
+can before it makes the first one: the state of the branch on GitHub, whether its PR exists, whether the
+comment fits. A refusal discovered between two writes leaves a half-published result on GitHub that the next
+attempt must reconcile, and the operator sees a partial outcome nothing in the app named. Read what the
+refusals need once, in the check phase, and have the write phase use that answer instead of reading it again.
+A write can still fail on its own; that failure is reported, and a retry finds the earlier writes and continues
+from them. `publish-pr-review` (`src/main/publishPrReview.ts`) is the reference.
+
 ## Every entry in the run log must be true
 
 The §25 audit log is read afterwards as a statement of fact — "we showed a confirmation", "we skipped this
@@ -395,6 +591,17 @@ return a value that names each outcome and choose the entry from it — the epic
 `EpicGateOutcome` and records "confirmation shown" only on `preview-raised`, with a block recorded as a
 distinct kind. RED-test both directions: the entry appears when the outcome happened, and is absent when a
 different one did — a bug that writes the entry every time passes a one-direction test.
+
+**Authorization and its audit record consume the same observation.** When a record explains why an
+action was allowed or refused, carry the evidence used by that decision into the record; never perform a
+second lookup of mutable state and present its answer as the original reason. If freshness checks require
+a new observation before acting, the decision and its record both use that new observation. This extends
+the occurrence-identity rule: shared classification logic alone cannot prevent two reads at different
+times from disagreeing. Record the actual operation outcome separately from its authorization evidence.
+
+`mcpCallHandler.ts` passes one paired origin/prompt observation to authorization and audit. Tests change
+the surrounding state or overlap calls and verify each record retains the evidence used for its own
+decision, without borrowing a later prompt or another call's attribution.
 
 ## Comments state ONLY what the code cannot
 
@@ -453,6 +660,16 @@ ceiling, and a **worker that cannot tear down**. A worker-teardown timeout belon
 cannot absorb it: Playwright reports `1 error was not a part of any test` and exits non-zero with every test
 green. Generally: when a shared fixture is expensive and only *some* tests can use it, make it opt-out and
 pin the opt-out.
+
+## An e2e test that checks what the screen shows gets there by pressing the control
+
+When an e2e test asserts what the UI shows after an action, it takes that action through the UI: it presses
+the control, types into the field, picks the option. Calling the preload API directly (`window.flow.*`,
+`window.term.*`) skips the renderer's own path from the press to the repaint, so the test can pass while the
+control is broken, or fail because the screen was never told to repaint. The Restart test in `app.spec.ts`
+flaked for exactly that reason until it pressed the strip's Advance control. Calling the API remains fine for
+setup the assertion does not depend on, such as bringing a run to the step under test. Existing tests stay
+as they are; this rule governs new work.
 
 ## Test runs own their GUI windows through cleanup
 

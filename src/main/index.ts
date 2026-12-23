@@ -1,8 +1,15 @@
+import { createMcpCallHandler } from './mcpCallHandler';
+import type { McpOperationResult } from './mcpActionResult';
+import { createMcpGateOperations } from './mcpGateOperations';
+import { decisionProblemText, type FlowDecision } from '../shared/flowBranch';
+import { stepInputTypes, submitTicketInputs } from './ticketInput';
+import { originGitHubRepository } from './githubRepository';
 import { app, BrowserWindow, clipboard, ipcMain, Menu, shell } from 'electron';
 import { applyApplicationMenu, buildMenuTemplate } from './appMenu';
 import path from 'node:path';
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import {
   CH,
@@ -12,19 +19,21 @@ import {
   type FlowCatalogListResult,
   type RebindResult,
   type ConfirmRunPickupResult,
+  type ResolveAdoptTicketResult,
   type FlowStateView,
   type GateDecisionOption,
   type GithubRef,
   type SendChannel,
   type TodoStatus,
 } from '../shared/ipc';
-import { createInjector, DEFER_DEADLINE_MS } from './inject';
+import { createInjector, wrapForPaste, DEFER_DEADLINE_MS, type Injector } from './inject';
 import { catalogListResult, listCatalog } from './flowCatalogList';
 import { createMonitorEventStore } from './eventStore';
 import { createMonitorEventsFile } from './monitorEventsFile';
 import { createShadowModel } from './shadow';
 import { spawnAgentShell, resolveShellPath } from './pty';
 import { createPtyIo } from './ptyIo';
+import { holdQuitForShell, killShell } from './shellQuit';
 import { shouldTerminateOnShellExit } from './shellExit';
 import { disposeAll } from './windowTeardown';
 import { resolveLaunchSurfaces } from './launchRoot';
@@ -42,10 +51,14 @@ import {
   isValidFlowSetTitle,
   isValidFlowSetActiveFlow,
   isValidFlowClearActiveFlow,
+  isValidSetupDismiss,
+  isValidSetupAgentState,
+  isValidSetupStatus,
   isValidFlowListCatalog,
   isValidFlowRebindHeldRun,
   isValidFlowConfirmRunPickup,
   isValidFlowResolveAppBootstrapConflict,
+  isValidFlowResolveAdoptTicket,
   isValidFlowResolveEpicPromotion,
   isValidFlowAppRouteOut,
   isValidFlowAppGateDecision,
@@ -76,9 +89,19 @@ import { createTodoStore } from './todoStore';
 import { createUiSettingsStore } from './uiSettings';
 import { registerIpcListeners } from './sessionIpc';
 import { resolveRuntimeConfig } from './runtimeConfig';
+import { createWaitingDetector } from './waitingDetector';
+import { readProcessTable } from './waitingLookup';
+import { waitingInTable, waitingPlatform } from './waitingRule';
+import { createHelperPrograms } from './waitingHelperFile';
+import { createWindowStatus } from './windowStatus';
 import { createCommandTracker } from './commandTracker';
 import { createCwdTracker } from './cwdTracker';
-import { currentRepoInfo, resolveRepoKey } from './repoKey';
+import { currentRepoInfo, findRepoRoot, resolveRepoKey } from './repoKey';
+import { agentTerminalIgnored } from './gitIgnoreCheck';
+import { createSetupCheck, setupCheckEnabled } from './setupCheck';
+import { repoSetupFlowInstalled } from './setupFlowInstalled';
+import { createSetupDismissals } from './setupDismissals';
+import { loadLoopCapabilities } from './loopCapabilities';
 import { createScanner } from './scanner';
 import { captureLastReport } from './captureLast';
 import { createFlowManager, deriveFlowView, type FlowLoad, type FlowStepDef } from './flow';
@@ -86,10 +109,11 @@ import { createRunResolver } from './runResolver';
 import { createActiveFlowGate, selectIfUnlocked } from './activeFlowGate';
 import { createWorktreeLock, worktreeLockRoot } from './worktreeLock';
 import { createHeldRunRecovery, realHeldRunRecoveryDeps } from './heldRunRecovery';
-import { createFlowLifecycle, type FlowLifecycle } from './flowLifecycle';
+import { createFlowLifecycle, terminateWithReviewers, type FlowLifecycle } from './flowLifecycle';
 import { createPendingNotices } from './pendingNotices';
 import { createGithubRefs } from './githubRefs';
-import { createAuditRecorder } from './auditRecorder';
+import { createAuditRecorder, type AuditRecorder } from './auditRecorder';
+import { createMcpSessionAudit } from './mcpSessionAudit';
 import { appBootstrapAuditCmd, appBootstrapAuditExit, type TransitionKind } from '../shared/audit';
 import { auditRootDir } from './auditPaths';
 import { createFlowEntryActions, injectableSkill } from './flowEntryActions';
@@ -100,11 +124,12 @@ import { classifyHostedAgent, hostedAgentPresent } from './loopOrchestrator';
 import { createAgentQuestion } from './agentQuestion';
 import { deriveLoopActivity, type LoopActivity } from '../shared/loopActivity';
 import { sliceCountToSource } from '../shared/slicePlan';
+import { undecidedAdvanceNotice } from '../shared/flowBranch';
 import { readTurnDone, watchTurnDone } from './turnDoneFile';
 import { listTodoTemplates, loadTodoTemplateFile, parseTodoTemplate, todoTemplatesDir } from './todoTemplate';
 import { discover, readArtifact, emptyTree, warmBaseRef, createBaseWarmer, createViewerActivityHandler, gitRootOf } from './artifactTree';
-import { currentGitBranch } from './gitBranch';
-import { watchViewerTree, viewerRoot } from './viewerWatch';
+import { currentGitBranch, readBranchLabel } from './gitBranch';
+import { watchViewerTree, viewerRoot, viewerWatchFactory, viewerWatchMode } from './viewerWatch';
 import { createChromeProfileStore } from './chromeProfile';
 import { learnMarkers } from './chrome';
 import { createInjectionSuppressor } from './injectionSuppression';
@@ -113,37 +138,65 @@ import { createGenericAdapter } from './adapters/generic';
 import { SHELL_INTEGRATION_SCRIPT } from './shellIntegration';
 import { resolveWindowIconPath, applyDockIcon } from './appIcon';
 import { handleCliInstall } from './cliInstall';
-import { resolveLaunchInvocation } from './cliShim';
+import { cliRuntime } from './cliRuntime';
 import type { BundleLocation } from './bundleLocation';
 import {
   createInstallExamplesCoordinator,
   exampleInstallDirs,
+  inspectExamplesCurrency,
   type InstallDestination,
 } from './installExamples';
 import { createControllerStatus } from './controllerStatus';
 import { createLoopMessages } from './loopMessages';
+import { changeClaudeCodeIntegration } from './mcpIntegration';
+import type { ClaudeCodeIntegrationResult } from '../shared/ipc';
+import { refreshMcpLauncher, resolveMcpScript } from './mcpLauncher';
+import { mcpBuildId } from './mcpBuildId';
+import { openWindowBridgeForLifetime, type WindowBridge } from './mcpWindowBridge';
+import { windowSessionEnv } from './mcpSessionEnv';
+import { catalogView, readLatestRoundReport, readWindowState } from './mcpWindowState';
+import type { McpWindowState } from '../shared/mcpWindowState';
+import type { McpCaller, WindowRequest } from '../shared/mcpBridge';
+import { MCP_HOOK_REPORT } from '../shared/mcp';
+import { createMcpActions } from './mcpActions';
+import { startedAnswer, terminatedAnswer } from './mcpFlowOutcome';
+import { createSessionTurns, readSessionLaunch } from './mcpSessionTurns';
+import { sessionRecipient } from './mcpSessionProcess';
+import { createPaneTransport } from './mcpPaneInjector';
+import { createMcpTodoDelivery } from './mcpTodoDelivery';
+import { isValidClaudeCodeIntegration } from './ipcValidation';
+import { errMsg } from './errno';
 import { provideAppLoopView, observeAppLoopView } from './loopViewV2';
 import { artifactCheckCommand, resolveArtifactCheckScript } from './artifactCheck';
 import { createAppLoopEngine, type AppLoopEntry } from './appLoopEngine';
-import { installedCodexReviewerProblem, installedReviewerProblem } from './reviewerAgents';
-import { hostedAgentKind } from './agentKind';
-import { foregroundCommand } from './foregroundCommand';
-import { userConfigAgentsDir } from './userConfig';
+import { unrunnableReviewers, reconcileRunReviewers, removeRunReviewers, flowReviewers, reviewerInstallNotice } from './runReviewers';
+import { createReviewerInstallationRecovery } from './reviewerInstallationRecovery';
+import { hostedAgentKind, identifiedAgent, sessionAgent } from './agentKind';
+import { createAgentHosting } from './agentHosting';
+import { readCurrentAuditRun } from './auditRun';
+import { foregroundCommand, foregroundStartedAt } from './foregroundCommand';
+import { userConfigRoot } from './userConfig';
+import { createTokenMeter, TOKEN_REFRESH_MS } from './tokenMeter';
 import { codexAgentsDir, codexHome } from './codexConfig';
 import { createLoopCompletionPredicates } from './loopCompletionPredicates';
 import { appLoopEntryFor } from './appLoopEntry';
 import { reopenSliceTransition } from './sliceReopen';
-import { armInterrupt, clearAppLoopBootstrap, clearBaselineCommit, clearPolish, clearSliceBrief, readSliceBrief, writeSliceBrief, consolidatorOutputFile, consolidatorOutputRel, enterPolish, isPolishActiveForStep, readAppLoopState, readPickupRecord, readBaselineCommit, readEpicPromotion, recordBaselineCommit, recordChangedTests, refactorResultFile, refactorResultRel, roundReportFile, roundReportRel, writeAppLoopBootstrap, writeAppLoopBootstrapIntent, writeAppLoopState, writeEpicPromotion } from './appLoopState';
+import { armInterrupt, clearAppLoopBootstrap, createRoundReportReader, clearBaselineCommit, clearPolish, clearSliceBrief, readSliceBrief, writeSliceBrief, consolidatorOutputFile, consolidatorOutputRel, enterPolish, isGateAccepted, isPolishActiveForStep, readAppLoopState, readPickupRecord, readBaselineCommit, readEpicPromotion, recordBaselineCommit, recordChangedTests, refactorResultFile, refactorResultRel, roundReportFile, roundReportRel, writeAdoptedPickup, writeAdoptedPickupIntent, writeAppLoopBootstrap, writeAppLoopBootstrapIntent, writeAppLoopState, writeEpicPromotion } from './appLoopState';
 import { createTrustedPickups, runPickupRel } from './trustedPickups';
 import { inProgressRunIdentity } from './gateRunState';
-import { awaitingPickupConfirm, createRunPickupConfirmations, reachedPickupStep, PICKUP_CONFIRM_FIRST, RESTART_KEEPS_PICKUP, type HeldPickupRun } from './runPickupConfirm';
+import { awaitingPickupConfirm, createRunPickupConfirmations, reachedPickupStep, PICKUP_CONFIRM_FIRST, RESTART_KEEPS_PICKUP, type HeldPickupRun, type ReachedPickupStep } from './runPickupConfirm';
 import { createRealPullRequestLookup } from './pullRequestLookup';
 import { APP_LOOP_DIR_SEGMENTS } from './appLoopPaths';
-import type { LoopDefV2Context, PickupContractV2 } from './loopDefV2';
+import { isAdoptPickup, type LoopDefV2Context, type PickupV2 } from './loopDefV2';
+import { compensateAdoption, runAdoptionStart, type AdoptionStartDeps } from './adoptionStart';
+import { adoptedRunRefs } from '../shared/currentTicket';
+import { createRealAdoptionGit, createRealAdoptionGitHub } from './adoptionPorts';
+import { isAdoptedPickup } from '../shared/appBootstrap';
 import { createRealAppGateGitHub } from './appGateGithub';
 import { createRealAppGateCommit } from './appGateCommit';
 import { createRealAppGatePush } from './appGatePush';
-import { runAppGateDecision as runAppGateDecisionImpl, stepScopedAdvance, type AppGateDecisionDeps } from './appGateDecision';
+import { HUMAN_DECIDER, runAppApprove, runAppGateDecisionOutcome, runAppGateDecision as runAppGateDecisionImpl, recordOnFlow, stepScopedAdvance, type AppGateDecisionDeps } from './appGateDecision';
+import { clearDecisionFile, readFlowStepDecision } from './stepDecision';
 import { createEpicPromotionCoordinator, promotionRecordStale, readEpicSubTicketsAtGate, runEpicPromotion } from './epicPromotion';
 import { createRealAppEpicPromotionGitHub } from './appEpicPromotionGithub';
 import { probeChainedInput } from './chainedInputProbe';
@@ -155,6 +208,7 @@ import type { LoopBinding } from '../shared/loopNamespace';
 import {
   composeCurrentRun,
   composeEngineApprove,
+  composeHumanApprove,
   composeHumanDecisionRunners,
   composeLifecycleEndRun,
   composeLoopBindingResolve,
@@ -162,11 +216,15 @@ import {
   composeRecordFlowTransition,
   composeRunInProgressAt,
   composeStartTransition,
+  composeStepDecisionRead,
 } from './autoGateComposition';
-import type { CliInstallResult, StartupIncompatibleMsg } from '../shared/ipc';
+import type { CliInstallResult, HostedAgentState, SetupDismissReply, SetupStatusReply, StartupIncompatibleMsg } from '../shared/ipc';
 import {
   createAppLoopBootstrapCoordinator,
   createAppLoopBootstrapSession,
+  jobBootstrapFor,
+  jobMatchesFlowRefs,
+  trustedPickupServesJob,
   resolveAppGateRefs,
   resolvePickupBranch,
   type AppLoopBootstrapCoordinator,
@@ -210,17 +268,24 @@ async function createWindow(): Promise<void> {
     return startupReady;
   });
   ipcMain.handle(CH.cliInstall, (_e, m): CliInstallResult =>
-    handleCliInstall(m, () => ({
-      home: os.homedir(),
-      shell: resolveShellPath(process.env, os.userInfo().shell ?? undefined),
-      currentPath: process.env.PATH ?? '',
-      invocation: resolveLaunchInvocation(
-        process.execPath,
-        process.defaultApp === true,
-        process.argv[1],
-        process.cwd(),
-      ),
-    })));
+    handleCliInstall(m, () =>
+      cliRuntime({
+        env: process.env,
+        home: os.homedir(),
+        user: os.userInfo(),
+        execPath: process.execPath,
+        isDevBuild: process.defaultApp === true,
+        mainScript: process.argv[1],
+        cwd: process.cwd(),
+        mainDir: __dirname,
+      })));
+  const mcpScript = resolveMcpScript(__dirname);
+  const mcpInvocation = { execPath: process.execPath, appArgs: [mcpScript] };
+  const claudeCodeContext = { appHome: flowGlobalDir, invocation: mcpInvocation, env: process.env, platform: process.platform };
+  ipcMain.handle(CH.claudeCodeInstall, (_e, m): Promise<ClaudeCodeIntegrationResult> =>
+    isValidClaudeCodeIntegration(m) ? changeClaudeCodeIntegration('install', claudeCodeContext) : Promise.resolve({ ok: false, error: 'invalid install request' }));
+  ipcMain.handle(CH.claudeCodeRemove, (_e, m): Promise<ClaudeCodeIntegrationResult> =>
+    isValidClaudeCodeIntegration(m) ? changeClaudeCodeIntegration('remove', claudeCodeContext) : Promise.resolve({ ok: false, error: 'invalid remove request' }));
   let refreshControllerStatus = (): void => {};
   const loopMessages = createLoopMessages(() => refreshControllerStatus());
   let finishRegistration!: (accepted: boolean) => void;
@@ -251,6 +316,8 @@ async function createWindow(): Promise<void> {
     finishRegistration(false);
     ipcMain.removeHandler(CH.startupReady);
     ipcMain.removeHandler(CH.cliInstall);
+    ipcMain.removeHandler(CH.claudeCodeInstall);
+    ipcMain.removeHandler(CH.claudeCodeRemove);
   });
   const target = resolveRendererTarget({
     isPackaged: app.isPackaged,
@@ -259,9 +326,24 @@ async function createWindow(): Promise<void> {
   if (target.kind === 'url') await win.loadURL(target.url);
   else await win.loadFile(path.join(__dirname, '../renderer/index.html'));
   if (!await registration || win.isDestroyed()) return;
+  await refreshMcpLauncher(flowGlobalDir, mcpInvocation).catch((error: unknown) =>
+    console.error(`The Claude Code tools' launcher could not be refreshed: ${errMsg(error)}`));
+  let answerMcp: (request: WindowRequest, caller: McpCaller) => Promise<unknown> = async () => {
+    throw new Error('the window is still starting');
+  };
+  const mcpBridge: WindowBridge | null = await (async () => openWindowBridgeForLifetime({
+    appHome: flowGlobalDir,
+    build: mcpBuildId(mcpScript),
+    handle: (request, caller) => answerMcp(request, caller),
+    lifetime: { isClosed: () => win.isDestroyed(), onClosed: close => { win.once('closed', close); } },
+  }))().catch((error: unknown) => {
+    console.error(`The Claude Code tools are off in this window: ${errMsg(error)}`);
+    return null;
+  });
   const ptyProcess = await spawnAgentShell({
     integrationScriptPath: config.shellIntegration ? SHELL_INTEGRATION_SCRIPT : undefined,
     cwd: launchRoot,
+    env: windowSessionEnv(process.env, mcpBridge?.endpoint ?? null, { execPath: process.execPath, script: mcpScript }),
   });
   if (win.isDestroyed()) {
     ptyProcess.kill();
@@ -280,6 +362,8 @@ async function createWindow(): Promise<void> {
   const flowRequestError = (): FlowStateView => ({
     stepName: '',
     steps: [],
+    stepRuns: [],
+    decisions: {},
     position: 0,
     total: 0,
     status: 'error',
@@ -305,19 +389,44 @@ async function createWindow(): Promise<void> {
   let agentActivity: AgentState = 'quiet';
   // §27.2/§27.3 — fired on each active→quiet flip so the app-loop engine can inject a deferred/retry
   // turn the moment the instance is injectable. Assigned once the engine exists (below); a no-op until.
+  let deliverMcpTodos: () => void = () => {};
   let notifyInjectable: () => void = () => {};
+  let pushAgentState: () => void = () => {};
   const pushFlowChanged = (): void => send(CH.flowOnStateChanged, { sessionId: SESSION_ID });
 
   // Hold early PTY output until the renderer registers its pty:data listener (§8.1).
   const outputGate = createOutputGate((data) => send(CH.ptyData, { sessionId: SESSION_ID, data }));
 
+  const windowStatus = createWindowStatus({
+    deliver: (update) => {
+      send(CH.monitorUpdate, { sessionId: SESSION_ID, ...update });
+      pushFlowChanged();
+    },
+  });
+
+  const platformForWaiting = waitingPlatform(process.platform);
+  const helperPrograms = createHelperPrograms({ appHome: flowGlobalDir, now: () => Date.now() });
+  const waitingDetector = createWaitingDetector({
+    commands: async (signal) => platformForWaiting === null ? null
+      : waitingInTable(await readProcessTable({ signal }), { shellPid: ptyProcess.pid, platform: platformForWaiting, helpers: helperPrograms.names() }),
+    timers: { setTimer: (cb, ms) => setTimeout(cb, ms), clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+    lookupTimeoutMs: config.waitingLookupTimeoutMs,
+    onChange: (activity) => {
+      refreshControllerStatus();
+      windowStatus.activity(activity);
+    },
+  });
+  waitingDetector.screen(agentActivity);
+  win.once('closed', () => waitingDetector.dispose());
+
   const shadow = createShadowModel({
     quietMs: config.quietMs,
     onStatus: (status) => {
       agentActivity = status.agentState;
-      send(CH.monitorUpdate, { sessionId: SESSION_ID, ...status });
-      pushFlowChanged(); // the active↔quiet flip moves the strip's derived activity (§24.2.2 S5)
-      if (status.agentState === 'quiet') notifyInjectable(); // §27.2: the instance is now injectable
+      windowStatus.screen(status);
+      waitingDetector.screen(status.agentState);
+      pushAgentState();
+      if (status.agentState === 'quiet') { notifyInjectable(); deliverMcpTodos(); }
     },
   });
 
@@ -328,6 +437,25 @@ async function createWindow(): Promise<void> {
     onOsc: (id, cb) => shadow.onOsc(id, cb),
     config,
   });
+  const foregroundProgram = (): string => {
+    const foreground = foregroundCommand(ptyProcess.pid);
+    if (foreground !== null) return foreground;
+    try {
+      return ptyProcess.process;
+    } catch {
+      return resolveShellPath(process.env);
+    }
+  };
+  const agentAtPrompt = (): boolean => hostedAgentPresent(tracker.summaries(), tracker.shellPrompted(), config.agentCommands);
+  const hostedAgentState = (): HostedAgentState => classifyHostedAgent(agentAtPrompt(), agentActivity);
+  let lastAgentState = hostedAgentState();
+  pushAgentState = () => {
+    const state = hostedAgentState();
+    if (state === lastAgentState) return;
+    lastAgentState = state;
+    send(CH.setupAgentStateChanged, { sessionId: SESSION_ID, state });
+  };
+  tracker.onChange(pushAgentState);
   // §27.2 presence (hostedAgentPresent) is derived from the live OSC-133 spans; the classification lives
   // in loopOrchestrator so the leak-prevention gate is unit-tested away from this composition root.
   // §16.3: broadcast only on repo-key change, so the pane swaps its todo list once per `cd` across a
@@ -336,6 +464,26 @@ async function createWindow(): Promise<void> {
   // — §12 gap tracked in #153.
   const cwdTracker = createCwdTracker({ onOsc: (id, cb) => shadow.onOsc(id, cb) });
   const knownRepoKeys = new Set([resolveRepoKey(launchRoot)]);
+  const isGitRepository = (dir: string): boolean => findRepoRoot(dir) === dir;
+  const setupCheck = createSetupCheck({
+    examplesCurrent: () => inspectExamplesCurrency(resolveExampleInstallDestinations()),
+    isGitRepository,
+    agentTerminalIgnored,
+    loadCapabilities: loadLoopCapabilities,
+    setupFlowInstalled: (repoKey) => repoSetupFlowInstalled({ worktreeDir: repoKey, globalRoot: flowGlobalDir }),
+    appVersion: app.getVersion(),
+    dismissals: createSetupDismissals(flowGlobalDir),
+  });
+  const setupStatus: (repoKey: string) => Promise<SetupStatusReply> = setupCheckEnabled(process.env)
+    ? (repoKey) => setupCheck.status(repoKey)
+    : async (repoKey) => ({
+        ok: true,
+        repoKey,
+        isRepository: isGitRepository(repoKey),
+        appVersion: app.getVersion(),
+        setupFlowInstalled: false,
+        entries: [],
+      });
   // Before the first OSC 7, fall back to bash's spawn dir — never the Electron process dir — so the
   // viewer starts in sync with the shell (§20.1).
   const viewerCwd = (): string => cwdTracker.cwd() ?? launchRoot;
@@ -354,13 +502,14 @@ async function createWindow(): Promise<void> {
     onChanged: pushViewerChanged,
   });
   const onViewerActivity = createViewerActivityHandler({ pushChanged: pushViewerChanged, warm: warmBase });
-  let stopViewerWatch = watchViewerTree(viewerRoot(viewerCwd()), onViewerActivity);
+  const viewerWatchOpts = { watch: viewerWatchFactory(viewerWatchMode(process.platform)) };
+  let stopViewerWatch = watchViewerTree(viewerRoot(viewerCwd()), onViewerActivity, viewerWatchOpts);
   void warmBase();
   cwdTracker.onChange(({ cwd, repoKey }) => {
     knownRepoKeys.add(repoKey);
     send(CH.cwdChanged, { sessionId: SESSION_ID, cwd, repoKey });
     stopViewerWatch();
-    stopViewerWatch = watchViewerTree(viewerRoot(cwd), onViewerActivity);
+    stopViewerWatch = watchViewerTree(viewerRoot(cwd), onViewerActivity, viewerWatchOpts);
     void warmBase();
   });
   // Drops echoed self-injected input from re-capture (§16.5).
@@ -405,11 +554,16 @@ async function createWindow(): Promise<void> {
     },
   });
 
-  const inject = createInjector({
+  const writeInjection = createInjector({
     write: (data) => ptyIo.io.write(data),
     isBracketedPaste: () => shadow.isBracketedPaste(),
     onInject: () => suppressor.noteInjection(),
   });
+  const sessionTurns = createSessionTurns({ launchOf: readSessionLaunch, recipientOf: (pid, tmux) => sessionRecipient(pid, ptyProcess.pid, tmux)?.identity ?? null });
+  const inject: Injector = (text, opts) => {
+    sessionTurns.injected(text, { submitted: opts?.submit ?? false });
+    writeInjection(text, opts);
+  };
 
   // §27 activity readout — an in-flight bootstrap (before the app-loop run state exists) feeds the status
   // bar's activity via deriveLoopActivity; not authority, only display. Written by the §27 bootstrap
@@ -426,6 +580,7 @@ async function createWindow(): Promise<void> {
   // loop area (AC10).
   const appTurnDoneSubdir = path.join(...APP_LOOP_DIR_SEGMENTS);
   let appTurnTimer: ReturnType<typeof setTimeout> | null = null;
+  let agentWaitTimer: ReturnType<typeof setTimeout> | null = null;
   let unwatchAppTurnDone: (() => void) | null = null;
   // §27.15 — one def-resolution context shared by the engine's resolveDef and the §27 gate executor, so both
   // resolve the same def from the same tiers.
@@ -445,16 +600,17 @@ async function createWindow(): Promise<void> {
   };
   let lifecycle: FlowLifecycle;
   const agentQuestion = createAgentQuestion({
-    readiness: () => classifyHostedAgent(hostedAgentPresent(tracker.summaries()), agentActivity),
+    readiness: hostedAgentState,
     inject: (text) => inject(text, { submit: true }),
   });
   // §27.9.1 — the engine-held gate controller; it owns per-step gate authority from Start to run end.
   const autoGateTimers = new Map<number, ReturnType<typeof setTimeout>>();
   let nextAutoGateTimer = 0;
+  const observedResolveDef = composeObservedResolveDef(appDefContext);
   const autoGate = createAutoGate({
     audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'gate', cmd, exit),
     resolveDef: (repoDir, loop) => defResolutionOf(observedResolveDef(repoDir, loop)),
-    currentRun: composeCurrentRun(flowGlobalDir),
+    currentRun: composeCurrentRun(flowGlobalDir, resolveAppLoopDefTiers(iconLoc)),
     runInProgressAt: composeRunInProgressAt(),
     onViewChanged: () => pushFlowChanged(),
     emitError: (_repoDir, reason) => loopMessages.post('error', reason),
@@ -478,8 +634,8 @@ async function createWindow(): Promise<void> {
     currentSlice: (repoDir) => flow.currentSlice(repoDir),
     askAgentWhy: (question) => agentQuestion.ask(question),
     withdrawAgentQuestion: () => agentQuestion.withdraw(),
+    readStepDecision: composeStepDecisionRead(observedResolveDef),
   });
-  const observedResolveDef = composeObservedResolveDef(appDefContext);
   const appEngine = createAppLoopEngine({
     inject: (text) => inject(text, { submit: true }),
     // §27.12 — the agent runs the bundled checker with this same app binary in plain-Node mode.
@@ -493,27 +649,24 @@ async function createWindow(): Promise<void> {
     readBaseline: readBaselineCommit,
     clearBaseline: clearBaselineCommit,
     currentBranch: currentGitBranch,
-    reviewerAgentProblem: (reviewer, kind) => {
-      if (kind !== 'codex') return installedReviewerProblem(userConfigAgentsDir(), reviewer);
+    ensureReviewerInstallation: (repoDir) => reviewerRecovery.prepare(repoDir, identifiedAgent(tracker.summaries(), foregroundProgram())).problems,
+    unrunnableReviewers: (repoDir, reviewers, kind) => {
       const home = codexHome();
-      return installedCodexReviewerProblem(home === null ? null : codexAgentsDir(home), reviewer);
+      return unrunnableReviewers(kind, repoDir, reviewers, {
+        codexAgentsDir: home === null ? null : codexAgentsDir(home),
+        sessionStartedAt: () => foregroundStartedAt(ptyProcess.pid),
+      });
     },
-    hostedAgentKind: () => {
-      let foreground = foregroundCommand(ptyProcess.pid);
-      if (foreground === null) {
-        try {
-          foreground = ptyProcess.process;
-        } catch {
-          foreground = resolveShellPath(process.env);
-        }
-      }
-      return hostedAgentKind(tracker.summaries(), foreground);
-    },
+    hostedAgentKind: () => hostedAgentKind(tracker.summaries(), foregroundProgram()),
     pickupBranch: (repoDir) =>
       resolvePickupBranch(
         pickupRecordPredatesRun.has(repoDir) ? { kind: 'none' } : readPickupRecord(repoDir),
         trustedAppBootstraps.get(repoDir) ?? null,
-        flow.state(repoDir).refs?.ticket ?? null,
+        {
+          ticket: flow.state(repoDir).refs?.ticket ?? null,
+          pr: flow.state(repoDir).refs?.pr ?? null,
+          startedAt: inProgressRunIdentity(repoDir)?.startedAt ?? null,
+        },
       ),
     // The ticket/PR this repo's work turn is operating on — the SAME identity the gate side-effects act on
     // (resolveAppGateRefs, below), so the composed work prompt binds the agent to the engine-resolved issue and
@@ -525,9 +678,15 @@ async function createWindow(): Promise<void> {
     },
     currentSlice: (repoDir) => flow.currentSlice(repoDir),
     reopenStep: (repoDir) => flow.sliceStartStep(repoDir),
+    clearDecision: clearDecisionFile,
+    stepDecides: (repoDir, stepId) => {
+      const load = resolveActiveDefinition(repoDir);
+      return load.ok ? (load.definition.steps.find((st) => st.id === stepId)?.decides ?? null) : null;
+    },
     workRefs: (repoDir) => {
-      const r = resolveAppGateRefs(flow.state(repoDir).refs, trustedAppBootstraps.get(repoDir) ?? null);
-      return { ticket: r.ticket, pr: r.pr };
+      const trusted = trustedAppBootstraps.get(repoDir) ?? null;
+      const r = resolveAppGateRefs(flow.state(repoDir).refs, trusted);
+      return { ticket: r.ticket, pr: r.pr, ...(trusted !== null && isAdoptedPickup(trusted) ? { adoption: adoptedRunRefs(trusted) } : {}) };
     },
     // §27.9/AC6 — the polish stand-down is app-owned loop state in its own file; the engine consults it before
     // running any lever that would re-enter a turn, so the orchestrator stands down until approve ends it. The
@@ -537,7 +696,7 @@ async function createWindow(): Promise<void> {
     // §27.9/AC6 — a fresh work-turn entry clears any stale stand-down (see the engine's `enter`), so an abandoned
     // polish cannot resurrect on a later same-step re-drive.
     clearPolish,
-    hostedAgent: () => classifyHostedAgent(hostedAgentPresent(tracker.summaries()), agentActivity),
+    hostedAgent: hostedAgentState,
     armTimer: () => {
       if (appTurnTimer) clearTimeout(appTurnTimer); // self-clearing: each activity edge replaces, never leaks
       appTurnTimer = setTimeout(() => appEngine.onStall(), config.stallTimeoutMs);
@@ -545,6 +704,14 @@ async function createWindow(): Promise<void> {
     cancelTimer: () => {
       if (appTurnTimer) clearTimeout(appTurnTimer);
       appTurnTimer = null;
+    },
+    armAgentWait: () => {
+      if (agentWaitTimer) clearTimeout(agentWaitTimer);
+      agentWaitTimer = setTimeout(() => appEngine.onAgentWaitElapsed(), config.agentWaitMs);
+    },
+    cancelAgentWait: () => {
+      if (agentWaitTimer) clearTimeout(agentWaitTimer);
+      agentWaitTimer = null;
     },
     noteSettle: () => shadow.noteSettle(),
     resolveDef: (repoDir, name) => observedResolveDef(repoDir, name),
@@ -709,7 +876,7 @@ async function createWindow(): Promise<void> {
         entry: t.entry,
         issue,
         slice,
-        bootstrap: resolved.def.pickup,
+        bootstrap: jobBootstrapFor(resolved.def.pickup, flow.state(t.repoKey).refs),
         ...(step.skill ? { skill: injectableSkill(step.skill) } : {}),
       });
     },
@@ -718,15 +885,15 @@ async function createWindow(): Promise<void> {
   // resolveActiveDefinition), so none can resolve a different flow from another (the shared-semantics /
   // "parallel copies that agree today" rule). Its seams and the AC9 begun-run binding live in runResolver.ts,
   // the one factory the integration tests drive too.
-  const resolveRun = createRunResolver(flowGlobalDir);
+  const resolveRun = createRunResolver(flowGlobalDir, resolveAppLoopDefTiers(iconLoc));
   const resolveActiveDefinition = (repoKey: string): FlowLoad => resolveRun(repoKey).load;
   // §18.7.4 AC11 — the one cross-process worktree lock that both flow:start and the active-flow write take.
   const worktreeLock = createWorktreeLock({ lockRoot: worktreeLockRoot(flowGlobalDir) });
   const activeFlowGate = createActiveFlowGate(worktreeLock);
   const heldRunRecovery = createHeldRunRecovery({
     lock: worktreeLock,
-    ...realHeldRunRecoveryDeps(flowGlobalDir),
-    terminate: (repoKey) => flow.terminate(repoKey),
+    ...realHeldRunRecoveryDeps(flowGlobalDir, resolveAppLoopDefTiers(iconLoc)),
+    terminate: (repoKey) => terminateWithReviewers(flow, repoKey, (key) => removeRunReviewers(key)),
     selectIfUnlocked,
   });
 
@@ -740,8 +907,23 @@ async function createWindow(): Promise<void> {
     // the resolver before any tier root is joined.
     readAppLoopView: (repoKey, name) =>
       provideAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor, (n) => observedResolveDef(repoKey, n)),
+    gateAccepted: isGateAccepted,
   });
 
+  const tokenMeter = createTokenMeter({
+    auditRoot: auditRootDir(flowGlobalDir),
+    logRoots: { claudeConfigRoot: userConfigRoot(), codexHome: codexHome() },
+    schedule: {
+      start(refresh) {
+        const timer = setInterval(() => void refresh(), TOKEN_REFRESH_MS);
+        return () => clearInterval(timer);
+      },
+    },
+    showing: uiSettings.get().showTokenCounts,
+    now: () => Date.now(),
+    changed: pushFlowChanged,
+  });
+  win.once('closed', () => tokenMeter.dispose());
   // Flow audit record (§25): observe-only, best-effort — records each run's lifecycle to
   // <app-state home>/.agent-terminal/audit/<repo>/<flow>_<ts>.yaml. The audit tree hangs off the SAME
   // app-state home as the global flow.yaml (flowGlobalDir, APP_HOME_DIR-overridable), never a second
@@ -753,8 +935,24 @@ async function createWindow(): Promise<void> {
       const load = resolveActiveDefinition(repoKey);
       return load.ok ? load.definition.name : null;
     },
+    countsAtClose: (run, step, closedAt) => tokenMeter.countsAtClose(run, step, closedAt),
   });
-  const recordFlowTransition = composeRecordFlowTransition(audit, autoGate);
+  const sessionAudit = createMcpSessionAudit({ sessions: sessionTurns, audit, repo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot) });
+  const agentHosting = createAgentHosting({
+    terminalRepo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot),
+    currentRun: (repoKey) => readCurrentAuditRun(auditRootDir(flowGlobalDir), repoKey),
+    hostedAgent: () => sessionAgent(tracker.summaries(), foregroundProgram()),
+    record: (repoKey, agent) => audit.recordHostedAgent(repoKey, agent),
+  });
+  // Deferred past the OSC parse and the transition; the sample still blocks the main process while `ps` runs, until the
+  // run has recorded every agent.
+  const sampleHostedAgent = (): void => void setImmediate(() => agentHosting.sample());
+  tracker.onChange(sampleHostedAgent);
+  const recordTransitionAndSample: AuditRecorder['recordTransition'] = (...args) => {
+    audit.recordTransition(...args);
+    sampleHostedAgent();
+  };
+  const recordFlowTransition = composeRecordFlowTransition({ recordTransition: recordTransitionAndSample }, autoGate);
 
   const trustedAppBootstraps = createTrustedPickups({
     currentRun: inProgressRunIdentity,
@@ -772,17 +970,26 @@ async function createWindow(): Promise<void> {
   const pickupRecordPredatesRun = new Set<string>();
   // §27.13
   const runsBegunHere = new Set<string>();
-  const pickupHeldRun = (repoKey: string): HeldPickupRun | null => {
-    const run = inProgressRunIdentity(repoKey);
-    if (run === null || trustedAppBootstraps.get(repoKey) !== undefined) return null;
+  /** The first pickup step the flow has reached, or null when its flow does not load or has reached none. */
+  const reachedPickup = (repoKey: string): ReachedPickupStep<PickupV2> => {
     const load = resolveActiveDefinition(repoKey);
     if (!load.ok) return null;
-    const view = flow.state(repoKey);
-    const reached = reachedPickupStep(load.definition.steps, view.position, (step: FlowStepDef): PickupContractV2 | null => {
+    return reachedPickupStep(load.definition.steps, flow.state(repoKey).position, (step: FlowStepDef): PickupV2 | null => {
       if (step.kind !== 'loop' || step.loop === undefined) return null;
       const resolved = observedResolveDef(repoKey, step.loop);
       return resolved.ok ? resolved.def.pickup : null;
-    });
+    }, flow.state(repoKey).stepRuns);
+  };
+  const adoptingPickupStep = (repoKey: string): boolean => {
+    const reached = reachedPickup(repoKey);
+    return reached !== null && isAdoptPickup(reached.contract);
+  };
+  const pickupHeldRun = (repoKey: string): HeldPickupRun | null => {
+    const run = inProgressRunIdentity(repoKey);
+    if (run === null || trustedAppBootstraps.get(repoKey) !== undefined) return null;
+    const view = flow.state(repoKey);
+    const reached = reachedPickup(repoKey);
+    const adopting = reached !== null && isAdoptPickup(reached.contract);
     const held = awaitingPickupConfirm({
       run,
       pickupInFlight: pickupInFlight?.repoKey === repoKey,
@@ -790,16 +997,24 @@ async function createWindow(): Promise<void> {
       runBegunHere: runsBegunHere.has(repoKey),
       flowRefs: { ticket: view.refs?.ticket ?? null, pr: view.refs?.pr ?? null },
       bootstrapRecord: readPickupRecord(repoKey),
+      ...(adopting ? { adopting: true as const } : {}),
     });
-    return held === null || reached === null ? null : { run: held, initialStatus: reached.contract.initialStatus };
+    if (held === null || reached === null) return null;
+    return { run: held, initialStatus: isAdoptPickup(reached.contract) ? null : reached.contract.initialStatus };
   };
   const pickupConfirmations = createRunPickupConfirmations({
     heldRun: pickupHeldRun,
     evidence: (repoKey) => {
       const branch = currentGitBranch(repoKey);
-      return { branch: branch.ok ? branch.branch : null, flowTicket: flow.state(repoKey).refs?.ticket ?? null, bootstrapRecord: readPickupRecord(repoKey) };
+      const refs = flow.state(repoKey).refs;
+      return {
+        branch: branch.ok ? branch.branch : null,
+        flowTicket: refs?.ticket ?? null,
+        bootstrapRecord: readPickupRecord(repoKey),
+        ...(adoptingPickupStep(repoKey) ? { adopting: { pr: refs?.pr ?? null, startedAt: inProgressRunIdentity(repoKey)?.startedAt ?? null } } : {}),
+      };
     },
-    lookup: createRealPullRequestLookup,
+    lookup: (repoKey) => createRealPullRequestLookup(repoKey, adoptingPickupStep(repoKey) ? 'ignore' : 'refuse'),
     trust: (repoKey, pickup) => {
       trustedAppBootstraps.set(repoKey, pickup);
       pickupRecordPredatesRun.delete(repoKey);
@@ -820,6 +1035,20 @@ async function createWindow(): Promise<void> {
     appBootstrapSessions.set(repoDir, session);
     return session;
   };
+  const adoptionDepsByRepo = new Map<string, AdoptionStartDeps>();
+  const adoptionDeps = (repoDir: string): AdoptionStartDeps => {
+    const existing = adoptionDepsByRepo.get(repoDir);
+    if (existing !== undefined) return existing;
+    const deps: AdoptionStartDeps = {
+      git: createRealAdoptionGit(repoDir),
+      github: createRealAdoptionGitHub(repoDir),
+      prepareRecord: (intent) => writeAdoptedPickupIntent(repoDir, intent),
+      writeRecord: (pickup) => writeAdoptedPickup(repoDir, pickup),
+      clearRecord: () => clearAppLoopBootstrap(repoDir),
+    };
+    adoptionDepsByRepo.set(repoDir, deps);
+    return deps;
+  };
   appBootstrapCoordinator = createAppLoopBootstrapCoordinator({
     run: async (repoDir, request) => {
       pickupInFlight = {
@@ -835,32 +1064,50 @@ async function createWindow(): Promise<void> {
         pushFlowChanged();
       }
     },
-    compensateBootstrap: (job, ownership) =>
-      appBootstrapSession(job.repoDir).compensate(ownership),
+    adopt: async (repoDir, pr, pick) => {
+      pickupInFlight = { repoKey: repoDir, issue: pr, wipe: false };
+      pushFlowChanged();
+      try {
+        const run = inProgressRunIdentity(repoDir);
+        if (run === null) return { ok: false, kind: 'error', error: 'adopting a pull request needs a run in progress' };
+        return await runAdoptionStart(adoptionDeps(repoDir), { pr, startedAt: run.startedAt, ...(pick === undefined ? {} : { pick }) });
+      } finally {
+        if (pickupInFlight?.repoKey === repoDir) pickupInFlight = null;
+        pushFlowChanged();
+      }
+    },
+    compensateBootstrap: (job, ownership) => {
+      switch (ownership.kind) {
+        case 'adopted':
+          return compensateAdoption(adoptionDeps(job.repoDir), ownership);
+        case 'opened':
+          return appBootstrapSession(job.repoDir).compensate(ownership);
+        default:
+          return ownership satisfies never;
+      }
+    },
     finalizeBootstrap: (job, identity) => {
-      if (job.issue === null || job.bootstrap === null) return Promise.resolve();
+      if (job.issue === null || job.bootstrap === null || isAdoptPickup(job.bootstrap)) return Promise.resolve();
       return appBootstrapSession(job.repoDir).finalize(
         { issue: job.issue, spec: job.bootstrap },
         identity,
       );
     },
-    hasBootstrapForJob: (job) => {
-      const trusted = trustedAppBootstraps.get(job.repoDir);
-      return trusted?.issue === job.issue;
-    },
+    hasBootstrapForJob: (job) => trustedPickupServesJob(job, trustedAppBootstraps.get(job.repoDir)),
     isCurrentJob: (job) => {
       const current = flow.state(job.repoDir);
       return (
         currentFlowEntryTokens.get(job.repoDir) === job.entryToken &&
         current.status === 'in_progress' &&
         current.stepName === job.stepId &&
-        (current.refs?.ticket ?? null) === job.issue
+        jobMatchesFlowRefs(job, current.refs)
       );
     },
     canEnterWork: () => appEngine.canEnter(),
     acceptBootstrap: (job, identity) => {
       trustedAppBootstraps.set(job.repoDir, identity);
       pickupRecordPredatesRun.delete(job.repoDir);
+      if (isAdoptedPickup(identity)) audit.recordTicket(job.repoDir, identity.primary);
     },
     rollbackStep: (job) => {
       const current = flow.state(job.repoDir);
@@ -868,7 +1115,7 @@ async function createWindow(): Promise<void> {
         currentFlowEntryTokens.get(job.repoDir) !== job.entryToken ||
         current.status !== 'in_progress' ||
         current.stepName !== job.stepId ||
-        (current.refs?.ticket ?? null) !== job.issue
+        !jobMatchesFlowRefs(job, current.refs)
       ) {
         return false;
       }
@@ -921,6 +1168,15 @@ async function createWindow(): Promise<void> {
         step: stepId,
         ...conflict,
       }),
+    emitTicketChoice: ({ repoDir, stepId, pr, choiceId, tickets }) =>
+      send(CH.flowOnAdoptTicketChoice, {
+        sessionId: SESSION_ID,
+        repoKey: repoDir,
+        step: stepId,
+        pr,
+        choiceId,
+        tickets: tickets.map((t) => ({ repo: t.repo, number: t.number })),
+      }),
     audit: (repoDir, kind, stepId, detail) =>
       audit.recordCommand(
         repoDir,
@@ -936,15 +1192,17 @@ async function createWindow(): Promise<void> {
     globalDir: flowGlobalDir,
     loadDefinition: repoKey => resolveRun(repoKey),
     readAppLoopView: (repoKey, name) => observeAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor),
+    gateAccepted: isGateAccepted,
   });
   const controllerStatus = createControllerStatus({
     current: () => {
       const repoKey = cwdTracker.repoKey() ?? resolveRepoKey(launchRoot);
       const load = resolveActiveDefinition(repoKey);
-      return { repoKey, flowName: load.ok ? load.definition.name : null, view: statusFlow.state(repoKey), activity: agentActivity, loopMessage: loopMessages.current() };
+      return { repoKey, flowName: load.ok ? load.definition.name : null, view: statusFlow.state(repoKey), activity: waitingDetector.current(), loopMessage: loopMessages.current() };
     },
-    issueTitle: async (repoKey, number) => (await createGithubRefs()(repoKey, 'issue', number))?.title ?? null,
-  });
+    refTitle: async (repoKey, kind, number) => (await createGithubRefs()(repoKey, kind, number))?.title ?? null,
+    branch: repoKey => readBranchLabel(repoKey),
+  }, { branchRefreshMs: config.branchRefreshMs });
   controllerStatus.subscribe(work => {
     currentWork = work;
     for (const listener of statusListeners) listener(work);
@@ -966,7 +1224,7 @@ async function createWindow(): Promise<void> {
     // §25.5: every view computation observes the loop mirror, so a §27 loop advance is recorded whether it
     // was fired from the strip or reconstructed on a state re-pull.
     audit.recordLoop(repoKey, view.loop ?? null);
-    return view;
+    return tokenMeter.withTokens(repoKey, view);
   };
   // todoTemplate:instantiate (§6/§4.1): add a named template's items to the repo's todo list; a
   // missing flow/template is a no-op returning the unchanged list.
@@ -996,11 +1254,12 @@ async function createWindow(): Promise<void> {
     });
 
   const withDerived = (repoKey: string, view: FlowStateView): FlowStateView => {
-    const base = deriveFlowView(view, todoStore.list(repoKey), agentActivity);
+    const base = deriveFlowView(view, todoStore.list(repoKey), windowStatus.shown());
     const activity = loopActivityFor(repoKey);
     const pickupConfirm = pickupConfirmations.view(repoKey);
     return {
       ...base,
+      ...reviewerRecovery.retryView(repoKey),
       ...(activity ? { loopActivity: activity } : {}),
       ...(pickupConfirm !== undefined ? { pickupConfirm } : {}),
     };
@@ -1018,7 +1277,9 @@ async function createWindow(): Promise<void> {
       pickupRecordPredatesRun.add(repoKey);
     },
     endRun: composeLifecycleEndRun(autoGate),
-    recordTerminate: (repoKey) => audit.recordTerminate(repoKey),
+    removeReviewers: (repoKey) => removeRunReviewers(repoKey),
+    recordTerminate: (repoKey) => { void recordHumanPrompts(); audit.recordTerminate(repoKey); },
+    recordRollback: (repoKey, before, after) => recordTransitionAndSample(repoKey, 'rollback', before, after),
     releaseLoopTurn: (repoKey) => appEngine.releaseStalledTurn(repoKey),
     clearTodos: (repoKey) => todoStore.clear(repoKey),
     clearSliceBrief: (repoKey) => clearSliceBrief(repoKey),
@@ -1048,7 +1309,7 @@ async function createWindow(): Promise<void> {
   // mutation inside the bootstrap-attribution window (inTransition), record, then re-derive. Shared by
   // the start/restart/undo handlers, which differ only by kind and mutation; advance/provideInput keep
   // their own bodies because their readiness/notice handling diverges.
-  const recordedTransition = (repoKey: string, kind: TransitionKind, mutate: () => FlowStateView): FlowStateView => {
+  const recordedTransition = (repoKey: string, kind: Exclude<TransitionKind, 'rollback'>, mutate: () => FlowStateView): FlowStateView => {
     const before = flow.state(repoKey);
     const after = inTransition(repoKey, appLoopEntryFor(kind), mutate);
     recordFlowTransition(repoKey, kind, before, after);
@@ -1061,27 +1322,16 @@ async function createWindow(): Promise<void> {
   const todoSnapshot = (repoKey: string): { id: string; text: string; status: TodoStatus }[] =>
     todoStore.list(repoKey).map((t) => ({ id: t.id, text: t.text, status: t.status }));
 
-  // The current step's declared input types (§18.4), keyed by name — the audit classifier reads this
-  // to tag a `github-ticket` value as a ticket association (§25.5). Empty when the definition or step
-  // can't be resolved, so audit degrades to recording bare `input.resolved` events.
-  const inputTypeMap = (repoKey: string): Record<string, string> => {
-    const load = resolveActiveDefinition(repoKey);
-    if (!load.ok) return {};
-    const step = load.definition.steps[flow.state(repoKey).position - 1];
-    const map: Record<string, string> = {};
-    for (const input of step?.inputs ?? []) map[input.name] = input.type;
-    return map;
-  };
-
   // §27.9/§27.13 — advance the flow one step when a loop step's loop reaches a success terminal. Guarded on
   // in_progress (advance throws otherwise, e.g. a flow the operator terminated while the gate resolved) and
   // run inside inTransition so the next step's entry actions fire in transition context, matching the manual
   // advance handler. A no-op guard, never a throw: a raced non-in_progress flow is left untouched.
-  const autoAdvanceFlow = (repoKey: string): void => {
+  const autoAdvanceFlow = (repoKey: string, inputs?: Record<string, string>): void => {
     const pre = flow.state(repoKey);
-    if (pre.status !== 'in_progress') return;
-    const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey));
+    if (pre.status !== 'in_progress' || reviewerRecovery.hold(repoKey) !== null) return;
+    const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey, inputs));
     recordFlowTransition(repoKey, 'advance', pre, view);
+    if (inputs) audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
   };
 
   // §28.4.2 — the human back-to-red gate control's flow half. A BACKWARD re-entry, so it borrows `undo`'s
@@ -1128,7 +1378,8 @@ async function createWindow(): Promise<void> {
 
   // One deps factory for both deciders' approve (§27.9.1 N9b.5(c)): the gh and commit ports bind their worktree at
   // construction, so each decision gets its own.
-  const approveDepsFor = (repoKey: string): AppGateDecisionDeps => ({
+  const approveDepsFor = (repoKey: string, inputs?: Record<string, string>): AppGateDecisionDeps => ({
+    ...(inputs !== undefined ? { validateEntryInputs: (repoDir: string, decision?: FlowDecision) => flow.validateEntryInputs(repoDir, 'approve', inputs, decision) } : {}),
     readRunState: (repoDir) => readAppLoopState(repoDir),
     resolveDef: (repoDir, name) => observedResolveDef(repoDir, name),
     refs: (repoDir) => {
@@ -1147,7 +1398,10 @@ async function createWindow(): Promise<void> {
     },
     persistAccept: (repoDir, state) => writeAppLoopState(repoDir, state),
     assembleReport: assembleFlowReport,
-    advanceFlow: stepScopedAdvance((repoDir) => flow.state(repoDir).stepName, (repoDir) => autoAdvanceFlow(repoDir)),
+    advanceFlow: stepScopedAdvance((repoDir) => flow.state(repoDir).stepName, (repoDir) => autoAdvanceFlow(repoDir, inputs)),
+    readStepDecision: (repoDir, step, def) => readFlowStepDecision(resolveActiveDefinition(repoDir), step, def),
+    recordDecision: recordOnFlow(flow),
+    auditDecision: (repoDir, step, value) => audit.recordDecision(repoDir, step, value),
     // §28.4.1/§28.8.1/§28.5.3 — every approve whose def declares the `plan` output re-sources `slices`, the last
     // one winning: the polished plan, then any RED that split its own slice. resolveInputs sets the input WITHOUT
     // re-entering the step (re-entering a planning step here would restart its loop).
@@ -1219,22 +1473,50 @@ async function createWindow(): Promise<void> {
     run: runAppGateDecisionRaw,
   });
   const runAppGateDecision: typeof guardedGateDecision = (repoKey, ...rest) => {
-    const held = pickupHoldRefusal(repoKey);
+    const held = pickupHoldRefusal(repoKey) ?? reviewerRecovery.hold(repoKey);
     if (held === null) return guardedGateDecision(repoKey, ...rest);
     refuseGateDecision(held);
     return Promise.resolve(false);
   };
   autoGate.attachApprove(composeEngineApprove(approveDepsFor, gateBindingOf));
+  const approveGate = (repoKey: string, step: string, turnKey: string, inputs?: Record<string, string>) => runAppApprove(repoKey, step, turnKey, approveDepsFor(repoKey, inputs), HUMAN_DECIDER);
+  const humanApproveDeps = { pickupHold: pickupHoldRefusal, bindingOf: gateBindingOf, approve: approveGate };
+  const approveFromUi = composeHumanApprove(autoGate, { ...humanApproveDeps, onRefused: refuseGateDecision });
   const humanRunners = composeHumanDecisionRunners(autoGate, {
     decide: runAppGateDecision,
-    advance: (repoKey) => {
+    advance: (repoKey, inputs) => {
       const pre = withDerived(repoKey, flow.state(repoKey));
-      const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey));
+      const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey, inputs));
       recordFlowTransition(repoKey, 'advance', pre, view);
+      if (inputs) audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
       return view;
     },
     currentStep: (repoKey) => flow.state(repoKey).stepName,
   });
+  const reviewerRecovery = createReviewerInstallationRecovery({
+    install: (repoKey) => {
+      const load = resolveActiveDefinition(repoKey);
+      if (!load.ok) throw new Error(load.error);
+      return reconcileRunReviewers(repoKey, flowReviewers(load.definition.steps, (loop) => observedResolveDef(repoKey, loop)));
+    },
+    remove: (repoKey) => removeRunReviewers(repoKey),
+    lock: worktreeLock,
+    currentView: (repoKey, notice) => trackLoop(repoKey, withNotice(withDerived(repoKey, flow.state(repoKey)), notice ?? null)),
+    terminate: (repoKey) => lifecycle.terminate(repoKey),
+  });
+  const installRunReviewers = (repoKey: string, retry?: 'start' | 'restart'): string | null => {
+    const running = identifiedAgent(tracker.summaries(), foregroundProgram());
+    return reviewerInstallNotice(reviewerRecovery.prepare(repoKey, running, retry), running);
+  };
+  const withNotice = (view: FlowStateView, notice: string | null): FlowStateView =>
+    notice === null ? view : { ...view, notice: view.notice === undefined ? notice : `${view.notice} ${notice}` };
+  const preparedRunStart = (repoKey: string, retry: 'start' | 'restart', transition: () => FlowStateView): FlowStateView => {
+    const notice = installRunReviewers(repoKey, retry);
+    if (reviewerRecovery.hold(repoKey) !== null) {
+      return trackLoop(repoKey, withDerived(repoKey, flow.state(repoKey)));
+    }
+    return beginRunHere(repoKey, () => trackLoop(repoKey, withNotice(withDerived(repoKey, transition()), notice)));
+  };
   const flowStartTransition = composeStartTransition({
     autoGate,
     resolveForStart: (repoKey) => {
@@ -1249,17 +1531,203 @@ async function createWindow(): Promise<void> {
   // Flow A (§4): every output byte goes to the renderer AND the shadow tee. §27 turn completion is detected
   // via the §27 loop area's turn-done FILE only (§27.12); there is no echo-hazardous line scanner.
   ptyProcess.onData((data) => {
+    void recordHumanPrompts();
+    todoDelivery.recipientChanged();
     outputGate.send(data);
     shadow.write(data);
   });
   // The hosted shell IS the session (§5); a sub-grace exit is excepted (shellExit.ts).
+  let shellExited = false;
   ptyProcess.onExit(({ exitCode }) => {
+    shellExited = true;
     ptyIo.markExited(); // a kept-open window (§5) must not drive the dead shell — see ptyIo.ts
+    waitingDetector.dispose();
+    refreshControllerStatus();
     send(CH.ptyExit, { sessionId: SESSION_ID, code: exitCode });
     if (shouldTerminateOnShellExit(performance.now() - shellSpawnedAt, config.startupExitGraceMs) && !win.isDestroyed()) {
       win.close();
     }
   });
+  app.on('will-quit', holdQuitForShell(
+    {
+      exited: () => shellExited,
+      onExit: (run) => { ptyProcess.onExit(run); },
+      forceKill: () => killShell(() => ptyProcess.kill('SIGKILL')),
+    },
+    config.shellQuitGraceMs,
+    (ms, run) => { setTimeout(run, ms); },
+    () => app.quit(),
+  ));
+
+  const listFlowCatalog = (repoKey: string): FlowCatalogListResult =>
+    catalogListResult(() => listCatalog({ worktreeDir: repoKey, globalRoot: flowGlobalDir }, (choices) => heldRunRecovery.outcomes(repoKey, choices)));
+  const windowId = randomUUID();
+  const readRoundReport = createRoundReportReader((line) => console.error(line));
+  const latestRoundReport = (repoKey: string, view: FlowStateView): Promise<unknown> => readLatestRoundReport(repoKey, view, readRoundReport);
+  const mcpWindowSource = () => {
+    const repoKey = cwdTracker.repoKey() ?? resolveRepoKey(launchRoot);
+    const view = withDerived(repoKey, flow.state(repoKey));
+    const catalog = listFlowCatalog(repoKey);
+    refreshControllerStatus();
+    return {
+      windowId,
+      repoKey,
+      view,
+      loopMessage: currentWork?.loopMessage ?? null,
+      todos: todoStore.list(repoKey),
+      ...catalogView(catalog),
+    };
+  };
+  const readMcpWindowState = async (): Promise<McpWindowState> => {
+    const source = mcpWindowSource();
+    return readWindowState({ ...source, latestRoundReport: await latestRoundReport(source.repoKey, source.view) });
+  };
+  const inputTypeMap = (repoKey: string): Record<string, string> => {
+    const load = resolveActiveDefinition(repoKey);
+    return stepInputTypes(load.ok ? load.definition.steps.find(step => step.id === flow.state(repoKey).stepName) : undefined);
+  };
+  const startFlow = (repoKey: string, inputs?: Record<string, string>): FlowStateView => {
+        // §18.7.4 AC11 — serialized with the active-flow write; refused (with a visible reason) while a peer holds it.
+        const started = worktreeLock.withWorktreeLock(repoKey, () => preparedRunStart(repoKey, 'start', () => {
+          const started = flowStartTransition(repoKey, inputs);
+          if (inputs && started.status === 'in_progress') audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
+          trustedAppBootstraps.delete(repoKey);
+          return started;
+        }));
+        if (started.ok) return started.value;
+        return trackLoop(repoKey, { ...withDerived(repoKey, flow.state(repoKey)), notice: started.reason });
+  };
+  const advanceFlow = (repoKey: string, step: string | undefined, inputs?: Record<string, string>): FlowStateView => {
+        if (flow.state(repoKey).status === 'in_progress') installRunReviewers(repoKey);
+        const pre = withDerived(repoKey, flow.state(repoKey));
+        const held = pickupHoldRefusal(repoKey) ?? reviewerRecovery.hold(repoKey);
+        if (held !== null) return trackLoop(repoKey, { ...pre, notice: held });
+        const awaits = flow.pendingDecision(repoKey);
+        if (awaits !== null) return trackLoop(repoKey, { ...pre, notice: undecidedAdvanceNotice(awaits) });
+        const ready = pre.loop ? pre.loop.ready : (pre.derived?.ready ?? true);
+        const view = humanRunners.advance(repoKey, step, inputs);
+        if (view === null) {
+          return trackLoop(repoKey, { ...pre, notice: 'Not advanced: the flow has moved past the step you advanced.' });
+        }
+        if (ready) return trackLoop(repoKey, view);
+        const notice = pre.loop
+          ? 'Advanced while the loop still needs you.'
+          : 'Advanced with todos still outstanding.';
+        return trackLoop(repoKey, { ...view, notice });
+  };
+  const chooseFlow = (repoKey: string, id: string) => {
+    const result = activeFlowGate.set(repoKey, id);
+    if (result.ok) pushFlowChanged();
+    return result;
+  };
+  const prepareAppTurnRoute = (repoKey: string): string | null => {
+    const held = pickupHoldRefusal(repoKey);
+    if (held !== null) { loopMessages.post('error', held); return held; }
+    if (appEngine.activeRepoDir() !== repoKey) appEngine.resume(repoKey);
+    armAppTurnDoneWatch(repoKey);
+    return null;
+  };
+  const routeAppTurn = (repoKey: string, step: string, turnKey: string, action: 'retry' | 'accept' | 'terminate'): void => {
+    if (prepareAppTurnRoute(repoKey) === null) appEngine.routeOut(repoKey, step, turnKey, action);
+  };
+  const entryStatus = (repoKey: string): McpOperationResult | null => {
+    if (pickupConfirmations.view(repoKey)) return { kind: 'waiting-on-dialog', message: 'Waiting on pickup confirmation at the machine.' };
+    if (pickupInFlight?.repoKey === repoKey) return { kind: 'taken', message: 'Pickup started.' };
+    return null;
+  };
+  const entryOutcome = (repoKey: string, view: FlowStateView, verb: string): McpOperationResult => {
+    pushFlowChanged();
+    if (view.pickupConfirm) return { kind: 'waiting-on-dialog', message: `${verb}; waiting on pickup confirmation at the machine.` };
+    if (pickupInFlight?.repoKey === repoKey) return { kind: 'taken', message: `${verb}; pickup started.` };
+    return { kind: 'taken', message: `${verb}.${view.notice ? ` ${view.notice}` : ''}` };
+  };
+  const todoOperations: typeof todoStore = {
+    list: (repo) => todoStore.list(repo),
+    add: (repo, text, source) => changeTodos(repo, () => todoStore.add(repo, text, source)),
+    update: (repo, id, text) => changeTodos(repo, () => todoStore.update(repo, id, text)),
+    reorder: (repo, ids) => changeTodos(repo, () => todoStore.reorder(repo, ids)),
+    setStatus: (repo, id, status) => changeTodos(repo, () => todoStore.setStatus(repo, id, status)),
+    delete: (repo, id) => changeTodos(repo, () => todoStore.delete(repo, id)),
+    clear: (repo) => changeTodos(repo, () => todoStore.clear(repo)),
+  };
+  function changeTodos(repo: string, change: () => ReturnType<typeof todoStore.list>) {
+    const before = todoSnapshot(repo);
+    const list = change();
+    audit.recordTodoChange(repo, before, list);
+    send(CH.todoChanged, { sessionId: SESSION_ID, repoKey: repo });
+    pushFlowChanged();
+    return list;
+  }
+  const captureReport = () => captureLastReport(SESSION_ID, store, scanner);
+  const todoDelivery = createMcpTodoDelivery({
+    sessions: sessionTurns,
+    destination: (pid, tmux) => {
+      const recipient = sessionRecipient(pid, ptyProcess.pid, tmux);
+      if (!recipient) return null;
+      if (tmux !== undefined) return recipient.pane === undefined ? null : { identity: recipient.identity, ...createPaneTransport(tmux, recipient.pane) };
+      return { identity: recipient.identity,
+        paste: data => ptyIo.io.write(wrapForPaste(data, shadow.isBracketedPaste())),
+        write: data => ptyIo.io.write(data),
+      };
+    },
+    markSent: (repo, todo) => { todoOperations.setStatus(repo, todo, 'in_progress'); },
+    deliveryObserver: () => audit.deliveryObserver(), noteInjection: () => suppressor.noteInjection(),
+    reportDrop: reason => console.error('MCP todo delivery dropped:', reason),
+  });
+  deliverMcpTodos = () => todoDelivery.flush(agentActivity === 'quiet');
+  const mcpActions = createMcpActions({
+    todos: todoOperations,
+    captureReport: () => {
+      const events = captureReport();
+      if (events.length) send(CH.captureChanged, { sessionId: SESSION_ID, events });
+      return events;
+    },
+    sendTodo: todoDelivery.send,
+    windowId,
+    readState: readMcpWindowState,
+    readActionState: () => readWindowState({ ...mcpWindowSource(), latestRoundReport: null }),
+    entryStatus,
+    gate: createMcpGateOperations({
+      ...humanApproveDeps, autoGate,
+      decide: (repoKey, step, turnKey, option, note) => runAppGateDecisionOutcome(repoKey, step, turnKey, option, approveDepsFor(repoKey), note),
+    }),
+    validateEntryInputs: (repoKey, action, values) => {
+      if (action === 'start') return flow.validateEntryInputs(repoKey, action, values);
+      const state = flow.state(repoKey);
+      const run = readAppLoopState(repoKey);
+      const def = run && run.step === state.stepName ? observedResolveDef(repoKey, run.loop) : null;
+      const decision = readFlowStepDecision(resolveActiveDefinition(repoKey), state.stepName, def?.ok ? def.def : null);
+      if (decision.kind === 'invalid') return { valid: false, reason: decisionProblemText(decision.problem) };
+      return flow.validateEntryInputs(repoKey, action, values, decision.kind === 'ok' ? decision.decision : undefined);
+    },
+    chooseFlow,
+    retry: (repoKey, step, turnKey) => {
+      const reason = prepareAppTurnRoute(repoKey);
+      return reason === null ? appEngine.retry(repoKey, step, turnKey) : { taken: false, reason };
+    },
+    dismissLoopMessage: (id) => loopMessages.dismiss(id),
+    start: (repoKey, inputs) => {
+      const view = startFlow(repoKey, inputs);
+      pushFlowChanged();
+      return startedAnswer(view, entryStatus(repoKey));
+    },
+    advance: (repoKey, step, inputs) => entryOutcome(repoKey, advanceFlow(repoKey, step, inputs), 'Advanced'),
+    terminate: (repoKey) => {
+      const result = lifecycle.terminate(repoKey);
+      pushFlowChanged();
+      return terminatedAnswer(result);
+    },
+  });
+  function recordHumanPrompts(): Promise<void> {
+    return sessionAudit.observe();
+  }
+  const callMcp = createMcpCallHandler({ repo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot), sessions: sessionTurns, audit, actions: mcpActions });
+  answerMcp = async (request, caller) => {
+    if (request.tool !== MCP_HOOK_REPORT) return callMcp(request, caller);
+    if (caller.session !== null) await sessionAudit.report(caller.session, request.args, caller.tmux);
+    deliverMcpTodos();
+    return null;
+  };
 
   const disposeIpc = registerIpcListeners(
     ipcMain,
@@ -1305,14 +1773,7 @@ async function createWindow(): Promise<void> {
       // without a completion signal — injector and completion signal must be armed together (§27.12).
       [CH.flowAppRouteOut]: (_e, m) => {
         if (!isValidFlowAppRouteOut(m)) return;
-        const held = pickupHoldRefusal(m.repoKey);
-        if (held !== null) {
-          loopMessages.post('error', held);
-          return;
-        }
-        if (appEngine.activeRepoDir() !== m.repoKey) appEngine.resume(m.repoKey);
-        armAppTurnDoneWatch(m.repoKey);
-        appEngine.routeOut(m.repoKey, m.step, m.turnKey, m.action);
+        routeAppTurn(m.repoKey, m.step, m.turnKey, m.action);
       },
       // §27.9/AC9 — arm the §27 queued interrupt for the step the payload names (§6). Persisted independently
       // of the run-state document (armInterrupt), so it survives a relaunch and no turn-status write clobbers
@@ -1352,7 +1813,10 @@ async function createWindow(): Promise<void> {
       },
       // Global UI prefs (§16.6) — no sessionId; persisted to userData.
       [CH.uiSetSettings]: (_e, m) => {
-        if (isValidSetSettings(m)) uiSettings.set(m.settings);
+        if (!isValidSetSettings(m)) return;
+        const wasShowing = uiSettings.get().showTokenCounts;
+        const showing = uiSettings.set(m.settings).showTokenCounts;
+        if (showing !== wasShowing) void tokenMeter.setShowing(showing);
       },
     },
     {
@@ -1368,12 +1832,15 @@ async function createWindow(): Promise<void> {
       // a duplicate rather than replace the single slot. Fail-closed to [], which the renderer reads as
       // "nothing captured, keep the prior report" (§6 live-session check).
       [CH.captureLast]: (_e, m) =>
-        isValidCaptureLast(m) ? captureLastReport(SESSION_ID, store, scanner) : [],
+        isValidCaptureLast(m) ? captureReport() : [],
       // §27.9/§27.13 / N5 / §6 / AC7 — approve, polish and back-to-red without a brief. The reply is whether the
       // decision landed, sent once main has finished acting on it, so the gate's controls hold until then.
       // Fail-closed to false.
-      [CH.flowAppGateDecision]: (_e, m) =>
-        isValidFlowAppGateDecision(m) ? humanRunners.decide(m.repoKey, m.step, m.turnKey, m.option) : false,
+      [CH.flowAppGateDecision]: async (_e, m) => {
+        if (!isValidFlowAppGateDecision(m)) return false;
+        if (m.option !== 'approve') return humanRunners.decide(m.repoKey, m.step, m.turnKey, m.option);
+        return (await approveFromUi(m.repoKey, m.step, m.turnKey)).kind === 'advanced';
+      },
       // §27.9/AC4 — request-changes is TWO-way: it returns whether the round started so the
       // feedback composer holds open on a drop and never loses the human's input. Fail-closed to false.
       [CH.flowAppRequestChanges]: (_e, m) =>
@@ -1391,38 +1858,11 @@ async function createWindow(): Promise<void> {
       // another repo's list. A mutation that moves the n/m count (add/setStatus/delete) pushes
       // flow:onStateChanged so the strip's derived count follows (§24.2.2 S5).
       [CH.todoList]: (_e, m) => (isValidTodoList(m) ? todoStore.list(m.repoKey) : []),
-      [CH.todoAdd]: (_e, m) => {
-        if (!isValidTodoAdd(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.add(m.repoKey, m.text, m.source);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
-      [CH.todoUpdate]: (_e, m) => {
-        if (!isValidTodoUpdate(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.update(m.repoKey, m.id, m.text);
-        audit.recordTodoChange(m.repoKey, before, list);
-        return list;
-      },
-      [CH.todoReorder]: (_e, m) => (isValidTodoReorder(m) ? todoStore.reorder(m.repoKey, m.orderedIds) : []),
-      [CH.todoSetStatus]: (_e, m) => {
-        if (!isValidTodoSetStatus(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.setStatus(m.repoKey, m.id, m.status);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
-      [CH.todoDelete]: (_e, m) => {
-        if (!isValidTodoDelete(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.delete(m.repoKey, m.id);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
+      [CH.todoAdd]: (_e, m) => isValidTodoAdd(m) ? todoOperations.add(m.repoKey, m.text, m.source) : [],
+      [CH.todoUpdate]: (_e, m) => isValidTodoUpdate(m) ? todoOperations.update(m.repoKey, m.id, m.text) : [],
+      [CH.todoReorder]: (_e, m) => isValidTodoReorder(m) ? todoOperations.reorder(m.repoKey, m.orderedIds) : [],
+      [CH.todoSetStatus]: (_e, m) => isValidTodoSetStatus(m) ? todoOperations.setStatus(m.repoKey, m.id, m.status) : [],
+      [CH.todoDelete]: (_e, m) => isValidTodoDelete(m) ? todoOperations.delete(m.repoKey, m.id) : [],
       // Artifact viewer (§20.1/§20.2): discover/read against the live cwd (see viewerCwd). Read is
       // path-escape-guarded.
       [CH.viewerTree]: (_e, m) => (isValidViewerTree(m) ? discover(viewerCwd(), m.scope) : emptyTree(viewerCwd())),
@@ -1440,48 +1880,29 @@ async function createWindow(): Promise<void> {
       },
       [CH.flowStart]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        // §18.7.4 AC11 — serialized with the active-flow write; refused (with a visible reason) while a peer holds it.
-        const started = worktreeLock.withWorktreeLock(m.repoKey, () =>
-          beginRunHere(m.repoKey, () => {
-            const started = flowStartTransition(m.repoKey);
-            trustedAppBootstraps.delete(m.repoKey);
-            return trackLoop(m.repoKey, withDerived(m.repoKey, started));
-          }),
-        );
-        if (started.ok) return started.value;
-        return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: started.reason });
+        return startFlow(m.repoKey);
       },
       // Advancing while NOT ready is a human override (§19.2): warns via a one-shot notice but still
       // completes. Readiness is read from the PRE-advance state — loop readiness for a loop step, else
       // the todo gate (S5).
       [CH.flowAdvance]: (_e, m) => {
         if (!isValidFlowAdvance(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        const pre = withDerived(m.repoKey, flow.state(m.repoKey));
-        const held = pickupHoldRefusal(m.repoKey);
-        if (held !== null) return trackLoop(m.repoKey, { ...pre, notice: held });
-        const ready = pre.loop ? pre.loop.ready : (pre.derived?.ready ?? true);
-        const view = humanRunners.advance(m.repoKey, m.step);
-        if (view === null) {
-          return trackLoop(m.repoKey, { ...pre, notice: 'Not advanced: the flow has moved past the step you advanced.' });
-        }
-        if (ready) return trackLoop(m.repoKey, view);
-        const notice = pre.loop
-          ? 'Advanced while the loop still needs you.'
-          : 'Advanced with todos still outstanding.';
-        return trackLoop(m.repoKey, { ...view, notice });
+        return advanceFlow(m.repoKey, m.step);
       },
       [CH.flowRestart]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        // §27.13 — a Restart keeps the run's identity, so a saved pickup it cannot forget would be trusted again. Only a
-        // done run restarts (flow.restart); any other Restart is refused there and must not cost the run its pickup.
-        if (flow.state(m.repoKey).status === 'done' && !trustedAppBootstraps.forgetIfRemovable(m.repoKey)) {
-          return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: RESTART_KEEPS_PICKUP });
-        }
-        return beginRunHere(m.repoKey, () => recordedTransition(m.repoKey, 'restart', () => flow.restart(m.repoKey)));
+        const restarted = worktreeLock.withWorktreeLock(m.repoKey, () => preparedRunStart(m.repoKey, 'restart', () => {
+          if (flow.state(m.repoKey).status === 'done' && !trustedAppBootstraps.forgetIfRemovable(m.repoKey)) {
+            return { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: RESTART_KEEPS_PICKUP };
+          }
+          return recordedTransition(m.repoKey, 'restart', () => flow.restart(m.repoKey));
+        }));
+        if (restarted.ok) return restarted.value;
+        return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: restarted.reason });
       },
       [CH.flowUndo]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        const held = pickupHoldRefusal(m.repoKey);
+        const held = reviewerRecovery.hold(m.repoKey) ?? pickupHoldRefusal(m.repoKey);
         if (held !== null) return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: held });
         return recordedTransition(m.repoKey, 'undo', () => flow.undo(m.repoKey));
       },
@@ -1490,20 +1911,34 @@ async function createWindow(): Promise<void> {
       // AC9/AC10 nothing here signals the terminal process or touches external agent-loop engine state.
       [CH.flowTerminate]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        return lifecycle.terminate(m.repoKey).view;
+        return reviewerRecovery.terminate(m.repoKey);
       },
       // Provide a step's typed input (§18.4 / §24.2.3 T3); the returned view's notice carries any §19.3
       // busy-shell refusal.
-      [CH.flowProvideInput]: (_e, m) => {
+      [CH.flowProvideInput]: async (_e, m) => {
         if (!isValidFlowProvideInput(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
+        const load = resolveActiveDefinition(m.repoKey);
+        const step = load.ok ? load.definition.steps[flow.state(m.repoKey).position - 1] : undefined;
+        const types = stepInputTypes(step);
+        const ticket = await submitTicketInputs(m.values, step, {
+          currentRepository: () => originGitHubRepository(m.repoKey),
+          entryToken: () => currentFlowEntryTokens.get(m.repoKey),
+        });
+        if (ticket.kind === 'stale') return trackLoop(m.repoKey, withDerived(m.repoKey, flow.state(m.repoKey)));
+        if (ticket.kind === 'refused') {
+          const now = flow.state(m.repoKey);
+          const reprompt = now.status === 'in_progress' && now.stepName === m.step ? { prompt: ticket.prompt } : {};
+          return trackLoop(m.repoKey, { ...withDerived(m.repoKey, now), notice: ticket.notice, ...reprompt });
+        }
+        const values = ticket.values;
         const current = flow.state(m.repoKey);
         const held = pickupHoldRefusal(m.repoKey);
         if (held !== null) return trackLoop(m.repoKey, { ...withDerived(m.repoKey, current), notice: held });
         if (current.status !== 'in_progress' || current.stepName !== m.step) {
           return trackLoop(m.repoKey, withDerived(m.repoKey, current));
         }
-        audit.recordInputs(m.repoKey, m.values, inputTypeMap(m.repoKey));
-        const view = inTransition(m.repoKey, 're-entry', () => flow.provideInput(m.repoKey, m.values));
+        audit.recordInputs(m.repoKey, values, types);
+        const view = inTransition(m.repoKey, 're-entry', () => flow.provideInput(m.repoKey, values));
         return trackLoop(m.repoKey, withDerived(m.repoKey, view));
       },
       [CH.flowSetTitle]: (_e, m) => {
@@ -1519,9 +1954,7 @@ async function createWindow(): Promise<void> {
         if (!isValidFlowSetActiveFlow(m) || !knownRepoKeys.has(m.repoKey)) {
           return { ok: false, reason: 'invalid flow:setActiveFlow request' };
         }
-        const result = activeFlowGate.set(m.repoKey, m.id);
-        if (result.ok) pushFlowChanged();
-        return result;
+        return chooseFlow(m.repoKey, m.id);
       },
       [CH.flowClearActiveFlow]: (_e, m) => {
         if (!isValidFlowClearActiveFlow(m) || !knownRepoKeys.has(m.repoKey)) {
@@ -1535,9 +1968,12 @@ async function createWindow(): Promise<void> {
         if (!isValidFlowListCatalog(m) || !knownRepoKeys.has(m.repoKey)) {
           return { ok: false, reason: 'invalid flow:listCatalog request' };
         }
-        return catalogListResult(() =>
-          listCatalog({ worktreeDir: m.repoKey, globalRoot: flowGlobalDir }, (choices) => heldRunRecovery.outcomes(m.repoKey, choices)),
-        );
+        return listFlowCatalog(m.repoKey);
+      },
+      // §27.10 — the answer names its offer, so it can never pick for a start the operator was not shown.
+      [CH.flowResolveAdoptTicket]: (_e, m): ResolveAdoptTicketResult => {
+        if (!isValidFlowResolveAdoptTicket(m)) return { ok: false, reason: 'invalid flow:resolveAdoptTicket request' };
+        return appBootstrapCoordinator?.resolveTicket(m.repoKey, m.step, m.choiceId, m.answer) ?? { ok: false, reason: 'no pickup is waiting for a ticket choice' };
       },
       [CH.flowConfirmRunPickup]: (_e, m): Promise<ConfirmRunPickupResult> =>
         isValidFlowConfirmRunPickup(m) && knownRepoKeys.has(m.repoKey)
@@ -1585,14 +2021,35 @@ async function createWindow(): Promise<void> {
       // Claude config directories that the engine and Claude Code discover from.
       [CH.installExamplesPreview]: (_e, m) => installExamples.preview(m),
       [CH.installExamplesApply]: (_e, m) => installExamples.apply(m),
+      [CH.setupStatus]: (_e, m): Promise<SetupStatusReply> =>
+        isValidSetupStatus(m) && knownRepoKeys.has(m.repoKey)
+          ? setupStatus(m.repoKey)
+          : Promise.resolve({ ok: false, reason: 'invalid setup:status request' }),
+      [CH.setupDismiss]: (_e, m): SetupDismissReply =>
+        isValidSetupDismiss(m) && (m.dismissal.kind !== 'repo' || knownRepoKeys.has(m.dismissal.repoKey))
+          ? setupCheck.dismiss(m.dismissal)
+          : { ok: false, reason: 'invalid setup:dismiss request' },
+      [CH.setupAgentState]: (_e, m): HostedAgentState => (isValidSetupAgentState(m) ? hostedAgentState() : 'absent'),
     },
   );
+
+  let auditClose: Promise<void> | undefined;
+  let auditClosed = false;
+  win.on('close', event => {
+    if (auditClosed) return;
+    event.preventDefault();
+    auditClose ??= sessionAudit.close().finally(() => {
+      auditClosed = true;
+      win.close();
+    });
+  });
 
   win.on('closed', () => {
     // §5 grace-kept-open close: the shell may already have exited, so ptyProcess.kill() can throw
     // ESRCH — each step is isolated so one failure never strands the others (disposeAll).
     disposeAll([
       unregisterController,
+      () => todoDelivery.close(),
       () => disposeIpc(),
       () => ptyProcess.kill(),
       () => scanner.dispose(),
@@ -1603,6 +2060,7 @@ async function createWindow(): Promise<void> {
       () => stopViewerWatch(),
       () => {
         if (appTurnTimer) clearTimeout(appTurnTimer);
+        if (agentWaitTimer) clearTimeout(agentWaitTimer);
       },
       () => unwatchAppTurnDone?.(),
     ]);

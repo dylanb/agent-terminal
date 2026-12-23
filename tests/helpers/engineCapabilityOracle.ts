@@ -42,7 +42,16 @@ export const FLOW_POSITIONS = {
       bootstrap: 'never',
       inputs: 'never',
       repeat: 'never',
+      decides: 'never',
+      halt_on_decision: 'never',
+      when: 'never',
     },
+  }),
+  'flow.steps[] (reference)': position({
+    definition: 'flow',
+    yamlPath: 'steps[] (reference)',
+    unreadKeys: 'rejected',
+    keys: { step: 'always', id: 'never', gate_authority: 'never', repeat: 'never', halt_on_decision: 'never', when: 'never' },
   }),
   'flow.steps[].inputs[]': position({
     definition: 'flow',
@@ -76,14 +85,27 @@ export const LOOP_POSITIONS = {
       outputs: 'conditional',
       boundaries: 'always',
       pickup: 'never',
+      decision: 'never',
       inputs: 'never',
     },
+  }),
+  'loop.decision': position({
+    definition: 'loop',
+    yamlPath: 'decision',
+    unreadKeys: 'ignored',
+    keys: { output: 'always' },
+  }),
+  'loop.pickup (adoption)': position({
+    definition: 'loop',
+    yamlPath: 'pickup (adoption)',
+    unreadKeys: 'rejected',
+    keys: { adopt: 'always' },
   }),
   'loop.work': position({
     definition: 'loop',
     yamlPath: 'work',
     unreadKeys: 'ignored',
-    keys: { recipe: 'always', artifact: 'always', completion: 'never', frozen_check: 'never', goal: 'never', checkpoint: 'never' },
+    keys: { recipe: 'always', artifact: 'always', completion: 'never', frozen_check: 'never', self_check: 'never', goal: 'never', checkpoint: 'never' },
   }),
   'loop.work.checkpoint': position({
     definition: 'loop',
@@ -188,6 +210,9 @@ export const CLOSED_SETS: readonly ClosedSet[] = [
   { position: 'flow.steps[]', key: 'loop_namespace', values: ['app', 'legacy'] },
   { position: 'flow.steps[]', key: 'bootstrap', values: ['pickup'] },
   { position: 'loop', key: 'version', values: ['v2'] },
+  { position: 'flow.steps[] (reference)', key: 'gate_authority', values: ['human', 'auto'] },
+  { position: 'loop.pickup (adoption)', key: 'adopt', values: ['pr'] },
+  { position: 'loop.work', key: 'self_check', values: ['loop-capabilities'] },
   { position: 'loop.work', key: 'completion', values: ['red', 'green', 'refactor'] },
   { position: 'loop.work', key: 'frozen_check', values: [true] },
   { position: 'loop.boundaries[]', key: 'mode', values: ['clear', 'compact'] },
@@ -203,7 +228,7 @@ export const LOOP_NAMESPACE_RUNS_ENGINE: Readonly<Record<'app' | 'legacy', boole
 export const ACTED_INPUT_TYPES = ['github-ticket', 'pr'] as const;
 export const ACTED_GATE_OPTIONS = ['approve', 'request-changes', 'impasse', 'redo', 'polish', 'back-to-red'] as const;
 export const ACTED_SIDE_EFFECT_KINDS = ['gh', 'commit', 'promote'] as const;
-export const ACTED_GH_ACTIONS = ['mark-ready', 'update-issue-body', 'publish-pr-body'] as const;
+export const ACTED_GH_ACTIONS = ['mark-ready', 'update-issue-body', 'publish-pr-body', 'publish-pr-review'] as const;
 
 export type OracleActedInputType = (typeof ACTED_INPUT_TYPES)[number];
 export type OracleActedGateOption = (typeof ACTED_GATE_OPTIONS)[number];
@@ -239,6 +264,14 @@ export type CrossFieldRule = PositionKey & { rule: string };
 
 /** Every rule the loaders enforce across fields, conditional requirements included. Ids, never wording. */
 export const CROSS_FIELD_RULES = [
+  { position: 'flow.steps[] (reference)', key: 'gate_authority', rule: 'gate-authority-only-on-loop-step' },
+  { position: 'flow.steps[] (reference)', key: 'halt_on_decision', rule: 'halt-needs-declared-outcome' },
+  { position: 'flow.steps[] (reference)', key: 'when', rule: 'when-needs-earlier-outcome' },
+  { position: 'loop.decision', key: 'output', rule: 'decision-needs-output' },
+  { position: 'flow.steps[].repeat', key: 'back_to', rule: 'repeat-same-branch' },
+  { position: 'flow.steps[]', key: 'halt_on_decision', rule: 'halt-needs-declared-outcome' },
+  { position: 'flow.steps[]', key: 'when', rule: 'when-needs-earlier-outcome' },
+  { position: 'flow.steps[]', key: 'decides', rule: 'only-loops-decide' },
   { position: 'flow.steps[]', key: 'loop', rule: 'loop-step-needs-loop' },
   { position: 'flow.steps[]', key: 'gate_authority', rule: 'gate-authority-only-on-loop-step' },
   { position: 'flow.steps[]', key: 'loop_namespace', rule: 'app-namespace-needs-safe-loop-name' },
@@ -300,6 +333,9 @@ export const LOOP_LAYOUT = {
 export const TIER_PATH_FRAGMENTS = [
   '.agent-terminal/flow.yaml',
   '.agent-terminal/flows/',
+  '<repo>/.agent-terminal/steps/<step>.yaml',
+  '~/.agent-terminal/steps/<step>.yaml',
+  'example/steps',
   '.claude/loops-v2/',
   'example/loops-v2/',
   LOOP_LAYOUT.overrideFile,
@@ -336,4 +372,3 @@ export const SECTIONS: readonly OracleSection[] = [
   { kind: 'turn-contract' as const },
   { kind: 'turn-composition' as const },
 ];
-

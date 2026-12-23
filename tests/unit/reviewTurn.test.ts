@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { catalogPersonas, composeReviewAndFixPrompt, preReviewBoundaryCommand, REVIEWER_HANDOFF_BEGIN, REVIEWER_HANDOFF_END, reviewRoster } from '../../src/main/reviewTurn';
+import { catalogPersonas, composeReviewAndFixPrompt, preReviewBoundaryCommand, REVIEWER_HANDOFF_BEGIN, REVIEWER_HANDOFF_END, reviewRoster, reviewerAgentFor } from '../../src/main/reviewTurn';
 import { phaseOutputRel } from '../../src/shared/phaseResult';
 import type { LoopDefV2 } from '../../src/main/loopDefV2';
 
@@ -88,7 +88,7 @@ describe('composeReviewAndFixPrompt — what it carries from its inputs (§27.5)
   it('names every roster persona by the sub-agent type that carries its charter, and never hands over a charter path', () => {
     const p = composeReviewAndFixPrompt(req());
     for (const r of reviewRoster(def())) {
-      expect(p).toContain(`${r.loop}--${r.persona}`);
+      expect(p).toContain(reviewerAgentFor('claude-code', r));
       expect(p).not.toContain(r.charter);
     }
   });
@@ -353,4 +353,31 @@ describe('composeReviewAndFixPrompt — the engine writes the reviewer hand-off 
     expect(h).toContain('- plan: .agent-terminal/loop/artifacts/plan.md');
   });
 
+});
+
+describe('composeReviewAndFixPrompt: a deciding step is told where its decision goes', () => {
+  const base = {
+    roster: reviewRoster(def()),
+    sections: def().report.sections,
+    reportRel: '.agent-terminal/loop/reports/2.json',
+    round: 2,
+    turnKey: 'review-triage',
+    doneRelPath: '.agent-terminal/loop/turn-done',
+    agentKind: 'claude-code' as const,
+  };
+  const decision = { rel: '.agent-terminal/loop/artifacts/d.json', values: ['confirmed', 'rejected'], checkCommand: 'DECISION-CHECK-CMD' };
+
+  it("a deciding round's prompt names its decision file, each value and the check command", () => {
+    const prompt = composeReviewAndFixPrompt({ ...base, decision });
+    expect(prompt).toContain(decision.rel);
+    expect(prompt).toContain('confirmed');
+    expect(prompt).toContain('rejected');
+    expect(prompt).toContain('DECISION-CHECK-CMD');
+  });
+
+  it('a round with no decision names no decision file and no decision check', () => {
+    const prompt = composeReviewAndFixPrompt(base);
+    expect(prompt).not.toContain(decision.rel);
+    expect(prompt).not.toContain('DECISION-CHECK-CMD');
+  });
 });
