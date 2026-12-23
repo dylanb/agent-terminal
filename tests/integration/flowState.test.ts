@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFlowStateStore } from '../../src/main/flowState';
+import { DECISION_NOTE_MAX } from '../../src/shared/flowBranch';
 
 // §24.2.2 S3 / §19.1 — flow progression persists to <worktree>/.agent-terminal/flow-state.yaml.
 // A missing/corrupt file degrades to null (never a throw), mirroring the todoStore (§16.3). The
@@ -28,12 +29,21 @@ describe('flow-state store (§24.2.2 S3 / §19.1)', () => {
     expect(createFlowStateStore(dir).read()).toEqual({ step: 'groom-ticket', status: 'done' });
   });
 
-  // §26.10 — the instant the flow began, so the cost meter can scope its token sweep to this run rather
-  // than to every session ever logged against the repo.
+  // Retained only to DECODE pre-sweep documents: no producer writes startedAt now — the cost meter
+  // that once stamped it is gone — but a persisted store may still carry it, so the round-trip must hold.
   it('round-trips the instant the flow started', () => {
     const store = createFlowStateStore(dir);
     store.write({ step: 'plan', status: 'in_progress', startedAt: 1_752_062_400_000 });
     expect(createFlowStateStore(dir).read()).toEqual({ step: 'plan', status: 'in_progress', startedAt: 1_752_062_400_000 });
+  });
+
+  // #137 — the run's identity (its flow name and Start instant) locates its §25 file; a §22.3.1 rename keeps it.
+  it('round-trips the run\'s flow name beside its start instant, and a rename keeps both', () => {
+    const store = createFlowStateStore(dir);
+    store.write({ step: 'plan', status: 'in_progress', flow: 'Auto Gate Flow', startedAt: 1_752_062_400_999 });
+    expect(createFlowStateStore(dir).read()).toEqual({ step: 'plan', status: 'in_progress', flow: 'Auto Gate Flow', startedAt: 1_752_062_400_999 });
+    store.writeTitle('x');
+    expect(createFlowStateStore(dir).read()).toMatchObject({ flow: 'Auto Gate Flow', startedAt: 1_752_062_400_999, title: 'x' });
   });
 
   it('omits the start instant for a flow that never recorded one', () => {
@@ -104,6 +114,99 @@ describe('flow-state store (§24.2.2 S3 / §19.1)', () => {
     }
   });
 
+  // §28.4 — repeat_counts feeds the loop-back slice cap (CWE-20/770), so the read boundary keeps only
+  // positive-integer counts: a negative, non-integer, or non-numeric entry from a hand-edited/corrupt file
+  // is dropped rather than trusted as a slice count.
+  it('drops an ill-typed or non-positive repeat count on read, keeping only the positive-integer ones', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+    writeFileSync(file, 'step: refactor\nstatus: in_progress\nrepeat_counts:\n  refactor: 2\n  neg: -1\n  frac: 2.5\n  word: nope\n');
+    const state = createFlowStateStore(dir).read();
+    expect(state).toMatchObject({ step: 'refactor', status: 'in_progress', repeatCounts: { refactor: 2 } });
+    for (const dropped of ['neg', 'frac', 'word']) expect(state!.repeatCounts).not.toHaveProperty(dropped);
+  });
+
+  it('omits repeat_counts entirely when a corrupt map leaves no valid count', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    writeFileSync(join(dir, '.agent-terminal', 'flow-state.yaml'), 'step: refactor\nstatus: in_progress\nrepeat_counts:\n  refactor: 0\n');
+    expect(createFlowStateStore(dir).read()).toEqual({ step: 'refactor', status: 'in_progress' });
+  });
+
+  it('round-trips recorded decisions, a note included, and survives a fresh store', () => {
+    createFlowStateStore(dir).write({ step: 'y', status: 'in_progress', decisions: { d: { value: 'b', note: 'x' }, e: { value: 'p' } } });
+    expect(createFlowStateStore(dir).read()).toEqual({ step: 'y', status: 'in_progress', decisions: { d: { value: 'b', note: 'x' }, e: { value: 'p' } } });
+  });
+
+  it('reads a malformed decisions value as no decisions, never a throw', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+    for (const decisions of ['nope', '[b]', '{ d: b }', '{ d: { value: 3 } }', '{ d: { note: x } }']) {
+      writeFileSync(file, `step: y\nstatus: in_progress\ndecisions: ${decisions}\n`);
+      expect(createFlowStateStore(dir).read(), decisions).toEqual({ step: 'y', status: 'in_progress' });
+    }
+  });
+
+  it('keeps the valid decisions of a partly malformed map and drops a non-string note', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    writeFileSync(
+      join(dir, '.agent-terminal', 'flow-state.yaml'),
+      'step: y\nstatus: in_progress\ndecisions:\n  d: { value: b, note: 7 }\n  e: oops\n  __proto__: { value: a }\n',
+    );
+    const state = createFlowStateStore(dir).read();
+    expect(state?.decisions?.d).toEqual({ value: 'b' });
+    expect(Object.keys(state?.decisions ?? {}).sort()).toEqual(['__proto__', 'd']);
+    expect(({} as Record<string, unknown>).value).toBeUndefined();
+  });
+
+  it('reads a recorded note by the decision file note rule: stripped, bounded, and dropped when empty', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    const decisions = {
+      s: { value: 'b', note: '\u001b[31mfeature request\u202e\u001b[0m' },
+      l: { value: 'b', note: 'x'.repeat(DECISION_NOTE_MAX + 1) },
+      e: { value: 'b', note: ' \u202e ' },
+    };
+    writeFileSync(join(dir, '.agent-terminal', 'flow-state.yaml'), `step: y\nstatus: in_progress\ndecisions: ${JSON.stringify(decisions)}\n`);
+    expect(createFlowStateStore(dir).read()?.decisions).toEqual({ s: { value: 'b', note: 'feature request' }, l: { value: 'b' }, e: { value: 'b' } });
+  });
+
+  it('refuses to rename over decisions the lenient read would drop, and leaves the file intact', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+    for (const decisions of ['nope', '{ d: { value: 3 } }', '{ d: { value: b, note: 7 } }', '{ d: { value: b, extra: x } }', `{ d: { value: b, note: ${'x'.repeat(DECISION_NOTE_MAX + 1)} } }`, '{ d: { value: b, note: "\\u202e" } }']) {
+      const before = `step: y\nstatus: in_progress\ndecisions: ${decisions}\n`;
+      writeFileSync(file, before);
+      expect(() => createFlowStateStore(dir).writeTitle('Named'), decisions).toThrow(/unrecognized/i);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    }
+  });
+
+  it('round-trips the gate turn a decision was recorded at, and keeps it through a rename', () => {
+    const store = createFlowStateStore(dir);
+    store.write({ step: 'd', status: 'in_progress', decisions: { d: { value: 'b', note: 'x', gateTurn: 'consolidate-d' } } });
+    expect(createFlowStateStore(dir).read()?.decisions).toEqual({ d: { value: 'b', note: 'x', gateTurn: 'consolidate-d' } });
+    store.writeTitle('Named');
+    expect(createFlowStateStore(dir).read()).toEqual({ step: 'd', status: 'in_progress', decisions: { d: { value: 'b', note: 'x', gateTurn: 'consolidate-d' } }, title: 'Named' });
+  });
+
+  it('drops a decision whose gate turn is malformed, so it never counts, and refuses to rename over it', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+    for (const gateTurn of ['3', '""', '[t]', '{ t: 1 }']) {
+      const before = `step: d\nstatus: in_progress\ndecisions: { d: { value: b, gate_turn: ${gateTurn} } }\n`;
+      writeFileSync(file, before);
+      expect(createFlowStateStore(dir).read(), gateTurn).toEqual({ step: 'd', status: 'in_progress' });
+      expect(() => createFlowStateStore(dir).writeTitle('Named'), gateTurn).toThrow(/unrecognized/i);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    }
+  });
+
+  it('names the worktree without dropping its recorded decisions', () => {
+    const store = createFlowStateStore(dir);
+    store.write({ step: 'y', status: 'in_progress', decisions: { d: { value: 'b' } } });
+    store.writeTitle('Named');
+    expect(createFlowStateStore(dir).read()).toEqual({ step: 'y', status: 'in_progress', decisions: { d: { value: 'b' } }, title: 'Named' });
+  });
+
   describe('the worktree name, independent of the flow progression', () => {
     it('names a directory that has no progression at all', () => {
       createFlowStateStore(dir).writeTitle('Spike the parser');
@@ -152,6 +255,27 @@ describe('flow-state store (§24.2.2 S3 / §19.1)', () => {
       expect(store.read()).toMatchObject({ step: 'plan', status: 'in_progress', inputs: { a: 'ok' } });
       expect(() => store.writeTitle('Named')).toThrow(/unrecognized/i);
       expect(readFileSync(file, 'utf8')).toContain('b: 5'); // strict write left the un-round-trippable doc intact
+    });
+
+    it('write-side strict validation rejects an ill-typed repeat_counts that the lenient read tolerates', () => {
+      mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+      const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+      writeFileSync(file, 'step: refactor\nstatus: in_progress\nrepeat_counts:\n  refactor: 0\n');
+      const store = createFlowStateStore(dir);
+      expect(store.read()).not.toHaveProperty('repeatCounts'); // lenient read drops the non-positive count
+      expect(() => store.writeTitle('Named')).toThrow(/unrecognized/i);
+      expect(readFileSync(file, 'utf8')).toContain('refactor: 0'); // strict write left the un-round-trippable doc intact
+    });
+
+    it('write-side strict validation rejects an ill-typed flow name that the lenient read drops', () => {
+      mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+      const file = join(dir, '.agent-terminal', 'flow-state.yaml');
+      const before = 'step: plan\nstatus: in_progress\nflow: 5\n';
+      writeFileSync(file, before);
+      const store = createFlowStateStore(dir);
+      expect(store.read()).not.toHaveProperty('flow');
+      expect(() => store.writeTitle('Named')).toThrow(/unrecognized/i);
+      expect(readFileSync(file, 'utf8')).toBe(before);
     });
 
     it('clears the name without disturbing the progression', () => {
@@ -249,5 +373,21 @@ describe('flow-state store (§24.2.2 S3 / §19.1)', () => {
     expect(state!.inputs!['__proto__']).toBe('PWNED');
     expect(state!.inputs!.ticket).toBe('5');
     expect(({} as Record<string, unknown>).PWNED).toBeUndefined(); // no global pollution
+  });
+
+  it('reads a __proto__ repeat-count key as own data without prototype pollution (§28.4)', () => {
+    mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+    // A hand-edited flow-state.yaml whose repeat-count map is keyed by the reserved name.
+    writeFileSync(
+      join(dir, '.agent-terminal', 'flow-state.yaml'),
+      'step: refactor\nstatus: in_progress\nrepeat_counts:\n  __proto__: 3\n  refactor: 2\n',
+    );
+    const state = createFlowStateStore(dir).read();
+    expect(state).not.toBeNull();
+    // The reserved key round-trips as own data, not into the prototype setter, and pollutes nothing global.
+    expect(Object.prototype.hasOwnProperty.call(state!.repeatCounts, '__proto__')).toBe(true);
+    expect(state!.repeatCounts!['__proto__']).toBe(3);
+    expect(state!.repeatCounts!.refactor).toBe(2);
+    expect(({} as Record<string, unknown>).__proto__).toBe(Object.prototype); // no prototype pollution
   });
 });

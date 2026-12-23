@@ -1,26 +1,39 @@
-import { app, BrowserWindow, clipboard, ipcMain, Menu, Notification, shell } from 'electron';
+import { createMcpCallHandler } from './mcpCallHandler';
+import type { McpOperationResult } from './mcpActionResult';
+import { createMcpGateOperations } from './mcpGateOperations';
+import { decisionProblemText, type FlowDecision } from '../shared/flowBranch';
+import { stepInputTypes, submitTicketInputs } from './ticketInput';
+import { originGitHubRepository } from './githubRepository';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, shell } from 'electron';
 import { applyApplicationMenu, buildMenuTemplate } from './appMenu';
 import path from 'node:path';
 import os from 'node:os';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import {
   CH,
   SESSION_ID,
   type AgentState,
   type ChannelPayloads,
+  type FlowCatalogListResult,
+  type RebindResult,
+  type ConfirmRunPickupResult,
+  type ResolveAdoptTicketResult,
   type FlowStateView,
   type GateDecisionOption,
   type GithubRef,
   type SendChannel,
   type TodoStatus,
 } from '../shared/ipc';
-import { createInjector } from './inject';
+import { createInjector, wrapForPaste, DEFER_DEADLINE_MS, type Injector } from './inject';
+import { catalogListResult, listCatalog } from './flowCatalogList';
 import { createMonitorEventStore } from './eventStore';
 import { createMonitorEventsFile } from './monitorEventsFile';
 import { createShadowModel } from './shadow';
 import { spawnAgentShell, resolveShellPath } from './pty';
 import { createPtyIo } from './ptyIo';
+import { holdQuitForShell, killShell } from './shellQuit';
 import { shouldTerminateOnShellExit } from './shellExit';
 import { disposeAll } from './windowTeardown';
 import { resolveLaunchSurfaces } from './launchRoot';
@@ -33,15 +46,25 @@ import {
   isValidDismiss,
   isValidDismissAll,
   isValidFlowRequest,
+  isValidFlowAdvance,
   isValidFlowProvideInput,
   isValidFlowSetTitle,
-  isValidFlowGateDecision,
-  isValidFlowResolveBootstrapConflict,
+  isValidFlowSetActiveFlow,
+  isValidFlowClearActiveFlow,
+  isValidSetupDismiss,
+  isValidSetupAgentState,
+  isValidSetupStatus,
+  isValidFlowListCatalog,
+  isValidFlowRebindHeldRun,
+  isValidFlowConfirmRunPickup,
   isValidFlowResolveAppBootstrapConflict,
+  isValidFlowResolveAdoptTicket,
+  isValidFlowResolveEpicPromotion,
   isValidFlowAppRouteOut,
   isValidFlowAppGateDecision,
   isValidFlowAppRequestChanges,
   isValidFlowAppRedo,
+  isValidFlowAppBackToRed,
   isValidFlowArmInterrupt,
   isValidFlowGithubRef,
   openExternalTarget,
@@ -66,46 +89,49 @@ import { createTodoStore } from './todoStore';
 import { createUiSettingsStore } from './uiSettings';
 import { registerIpcListeners } from './sessionIpc';
 import { resolveRuntimeConfig } from './runtimeConfig';
+import { createWaitingDetector } from './waitingDetector';
+import { readProcessTable } from './waitingLookup';
+import { waitingInTable, waitingPlatform } from './waitingRule';
+import { createHelperPrograms } from './waitingHelperFile';
+import { createWindowStatus } from './windowStatus';
 import { createCommandTracker } from './commandTracker';
 import { createCwdTracker } from './cwdTracker';
-import { currentRepoInfo, resolveRepoKey } from './repoKey';
+import { currentRepoInfo, findRepoRoot, resolveRepoKey } from './repoKey';
+import { agentTerminalIgnored } from './gitIgnoreCheck';
+import { createSetupCheck, setupCheckEnabled } from './setupCheck';
+import { repoSetupFlowInstalled } from './setupFlowInstalled';
+import { createSetupDismissals } from './setupDismissals';
+import { loadLoopCapabilities } from './loopCapabilities';
 import { createScanner } from './scanner';
 import { captureLastReport } from './captureLast';
-import { createFlowManager, deriveFlowView, legacyLoopNameForStep, loadFlowDefinitionLocalFirst } from './flow';
+import { createFlowManager, deriveFlowView, type FlowLoad, type FlowStepDef } from './flow';
+import { createRunResolver } from './runResolver';
+import { createActiveFlowGate, selectIfUnlocked } from './activeFlowGate';
+import { createWorktreeLock, worktreeLockRoot } from './worktreeLock';
+import { createHeldRunRecovery, realHeldRunRecoveryDeps } from './heldRunRecovery';
+import { createFlowLifecycle, terminateWithReviewers, type FlowLifecycle } from './flowLifecycle';
+import { createPendingNotices } from './pendingNotices';
 import { createGithubRefs } from './githubRefs';
-import { createAuditRecorder } from './auditRecorder';
+import { createAuditRecorder, type AuditRecorder } from './auditRecorder';
+import { createMcpSessionAudit } from './mcpSessionAudit';
 import { appBootstrapAuditCmd, appBootstrapAuditExit, type TransitionKind } from '../shared/audit';
 import { auditRootDir } from './auditPaths';
-import { createFlowEntryActions } from './flowEntryActions';
-import { planStepResume } from './loopRebind';
-import { parseAgentLoopState, watchAgentLoopState } from './agentLoopBridge';
+import { createFlowEntryActions, injectableSkill } from './flowEntryActions';
+import { createLoopBindingPreparer, createRefuseAndRevert } from './loopBinding';
+import { migrateBundledLoopDefOnEntry } from './migrateLoopDef';
 import { createLoopNotifier } from './loopNotifier';
-import { parseLoopDef, gateForStatus, reviewerRosterForPhase, normalizeConsolidatedVerdict, isPersonaClean, artifactPath, loopExecAllowed, type LoopDef, type PickupContract } from './loopDef';
-import { runPickup, createRealPickupDeps, decidePickupAction } from './loopPickup';
-import { classifyHostedAgent, createTurnRunner, decideConsolidateOutcome, hostedAgentPresent, type TurnRunner } from './loopOrchestrator';
+import { classifyHostedAgent, hostedAgentPresent } from './loopOrchestrator';
+import { createAgentQuestion } from './agentQuestion';
 import { deriveLoopActivity, type LoopActivity } from '../shared/loopActivity';
-import { composeWorkPrompt, composeSpawnReviewersPrompt, composeConsolidatePrompt } from './loopRecipe';
-import { allReviewsPresent, anyReviewPresent, consolidatedVerdict, consolidatedFindings, personaVerdict, carryForwardReviews, planDigest } from './reviewArtifacts';
-import { findingSignature, nextImpasse } from './findingSignature';
-import { openSessionSweep, readSessionTokens, sessionLogDir } from './sessionLogSweep';
-import { createFlowStateStore } from './flowState';
-import { createRealCiChecks } from './ciChecks';
-import { priceTokens, formatCost, type CostResult } from '../shared/pricing';
-import { prunablePersonas, recordCleanPersonas } from './personaSkip';
-import { decideGateOutcome, shouldAdvanceFlowOnGate, type GateOption } from './gateActions';
-import { executeGateOutcome } from './gateExecutor';
-import { createRealGateGitHub } from './gateGithub';
-import { createRealGateExec } from './gateExec';
-import { writeHumanNote } from './humanNotes';
-import { readEpicPlan } from './epicPlan';
-import { readTurnDone, clearTurnDone, watchTurnDone } from './turnDoneFile';
-import { writeLoopState } from './loopStateWriter';
-import { readLoopExtension } from './loopStateReader';
-import { canResumeRepo, currentTurnByArtifacts, decideResume, shouldReconstructErrorTurn } from './loopResume';
-import type { FlowStepDef } from './flow';
+import { openSessionSweep, sessionLogDir } from './sessionLogSweep';
+import { formatCost } from '../shared/pricing';
+import { sliceCountToSource } from '../shared/slicePlan';
+import { undecidedAdvanceNotice } from '../shared/flowBranch';
+import { readTurnDone, watchTurnDone } from './turnDoneFile';
 import { listTodoTemplates, loadTodoTemplateFile, parseTodoTemplate, todoTemplatesDir } from './todoTemplate';
 import { discover, readArtifact, emptyTree, warmBaseRef, createBaseWarmer, createViewerActivityHandler, gitRootOf } from './artifactTree';
-import { watchViewerTree, viewerRoot } from './viewerWatch';
+import { currentGitBranch, readBranchLabel } from './gitBranch';
+import { watchViewerTree, viewerRoot, viewerWatchFactory, viewerWatchMode } from './viewerWatch';
 import { createChromeProfileStore } from './chromeProfile';
 import { learnMarkers } from './chrome';
 import { createInjectionSuppressor } from './injectionSuppression';
@@ -114,48 +140,113 @@ import { createGenericAdapter } from './adapters/generic';
 import { SHELL_INTEGRATION_SCRIPT } from './shellIntegration';
 import { resolveWindowIconPath, applyDockIcon } from './appIcon';
 import { handleCliInstall } from './cliInstall';
-import { resolveLaunchInvocation } from './cliShim';
+import { cliRuntime } from './cliRuntime';
 import type { BundleLocation } from './bundleLocation';
 import {
   createInstallExamplesCoordinator,
   exampleInstallDirs,
+  inspectExamplesCurrency,
   type InstallDestination,
 } from './installExamples';
-import { provideAppLoopView } from './loopViewV2';
+import { createControllerStatus } from './controllerStatus';
+import { createLoopMessages } from './loopMessages';
+import { changeClaudeCodeIntegration } from './mcpIntegration';
+import type { ClaudeCodeIntegrationResult } from '../shared/ipc';
+import { refreshMcpLauncher, resolveMcpScript } from './mcpLauncher';
+import { mcpBuildId } from './mcpBuildId';
+import { openWindowBridgeForLifetime, type WindowBridge } from './mcpWindowBridge';
+import { windowSessionEnv } from './mcpSessionEnv';
+import { catalogView, readLatestRoundReport, readWindowState } from './mcpWindowState';
+import type { McpWindowState } from '../shared/mcpWindowState';
+import type { McpCaller, WindowRequest } from '../shared/mcpBridge';
+import { MCP_HOOK_REPORT } from '../shared/mcp';
+import { createMcpActions } from './mcpActions';
+import { startedAnswer, terminatedAnswer } from './mcpFlowOutcome';
+import { createSessionTurns, readSessionLaunch } from './mcpSessionTurns';
+import { sessionRecipient } from './mcpSessionProcess';
+import { createPaneTransport } from './mcpPaneInjector';
+import { createMcpTodoDelivery } from './mcpTodoDelivery';
+import { isValidClaudeCodeIntegration } from './ipcValidation';
+import { errMsg } from './errno';
+import { provideAppLoopView, observeAppLoopView } from './loopViewV2';
+import { artifactCheckCommand, resolveArtifactCheckScript } from './artifactCheck';
 import { createAppLoopEngine, type AppLoopEntry } from './appLoopEngine';
 import { createAppCostMeter } from './appCostMeter';
+import { unrunnableReviewers, reconcileRunReviewers, removeRunReviewers, flowReviewers, reviewerInstallNotice } from './runReviewers';
+import { createReviewerInstallationRecovery } from './reviewerInstallationRecovery';
+import { hostedAgentKind, identifiedAgent, sessionAgent } from './agentKind';
+import { createAgentHosting } from './agentHosting';
+import { readCurrentAuditRun } from './auditRun';
+import { foregroundCommand, foregroundStartedAt } from './foregroundCommand';
+import { userConfigRoot } from './userConfig';
+import { createTokenMeter, TOKEN_REFRESH_MS } from './tokenMeter';
+import { codexAgentsDir, codexHome } from './codexConfig';
+import { createLoopCompletionPredicates } from './loopCompletionPredicates';
 import { appLoopEntryFor } from './appLoopEntry';
-import { armInterrupt, clearAppLoopBootstrap, clearPolish, consolidatorOutputFile, consolidatorOutputRel, enterPolish, isPolishActiveForStep, readAppLoopState, roundReportFile, roundReportRel, writeAppLoopBootstrap, writeAppLoopBootstrapIntent, writeAppLoopState, type AppLoopBootstrap } from './appLoopState';
+import { reopenSliceTransition } from './sliceReopen';
+import { armInterrupt, clearAppLoopBootstrap, createRoundReportReader, clearBaselineCommit, clearPolish, clearSliceBrief, readSliceBrief, writeSliceBrief, consolidatorOutputFile, consolidatorOutputRel, enterPolish, isGateAccepted, isPolishActiveForStep, readAppLoopState, readPickupRecord, readBaselineCommit, readEpicPromotion, recordBaselineCommit, recordChangedTests, refactorResultFile, refactorResultRel, roundReportFile, roundReportRel, writeAdoptedPickup, writeAdoptedPickupIntent, writeAppLoopBootstrap, writeAppLoopBootstrapIntent, writeAppLoopState, writeEpicPromotion } from './appLoopState';
+import { createTrustedPickups, runPickupRel } from './trustedPickups';
+import { inProgressRunIdentity } from './gateRunState';
+import { awaitingPickupConfirm, createRunPickupConfirmations, reachedPickupStep, PICKUP_CONFIRM_FIRST, RESTART_KEEPS_PICKUP, type HeldPickupRun, type ReachedPickupStep } from './runPickupConfirm';
+import { createRealPullRequestLookup } from './pullRequestLookup';
 import { APP_LOOP_DIR_SEGMENTS } from './appLoopPaths';
-import { resolveLoopDefV2, type LoopDefV2Context } from './loopDefV2';
+import { isAdoptPickup, type LoopDefV2Context, type PickupV2 } from './loopDefV2';
+import { compensateAdoption, runAdoptionStart, type AdoptionStartDeps } from './adoptionStart';
+import { adoptedRunRefs } from '../shared/currentTicket';
+import { createRealAdoptionGit, createRealAdoptionGitHub } from './adoptionPorts';
+import { isAdoptedPickup } from '../shared/appBootstrap';
 import { createRealAppGateGitHub } from './appGateGithub';
-import { runAppGateDecision as runAppGateDecisionImpl } from './appGateDecision';
+import { createRealAppGateCommit } from './appGateCommit';
+import { createRealAppGatePush } from './appGatePush';
+import { HUMAN_DECIDER, runAppApprove, runAppGateDecisionOutcome, runAppGateDecision as runAppGateDecisionImpl, recordOnFlow, stepScopedAdvance, type AppGateDecisionDeps } from './appGateDecision';
+import { clearDecisionFile, readFlowStepDecision } from './stepDecision';
+import { createEpicPromotionCoordinator, promotionRecordStale, readEpicSubTicketsAtGate, runEpicPromotion } from './epicPromotion';
+import { createRealAppEpicPromotionGitHub } from './appEpicPromotionGithub';
 import { probeChainedInput } from './chainedInputProbe';
-import { resolveExampleLoopsV2Dir } from './exampleAssets';
-import { userConfigLoopsV2Dir } from './userConfig';
-import type { CliInstallResult } from '../shared/ipc';
+import { assembleReportOnDisk, type SectionedReport } from './reportSections';
+import { resolveAppLoopDefTiers } from './appLoopDefTiers';
+import { createGuardedGateDecision, stepLoopBinding } from './gateDecisionGuard';
+import { createAutoGate, defResolutionOf } from './autoGate';
+import type { LoopBinding } from '../shared/loopNamespace';
+import {
+  composeCurrentRun,
+  composeEngineApprove,
+  composeHumanApprove,
+  composeHumanDecisionRunners,
+  composeLifecycleEndRun,
+  composeLoopBindingResolve,
+  composeObservedResolveDef,
+  composeRecordFlowTransition,
+  composeRunInProgressAt,
+  composeStartTransition,
+  composeStepDecisionRead,
+} from './autoGateComposition';
+import type { CliInstallResult, HostedAgentState, SetupDismissReply, SetupStatusReply, StartupIncompatibleMsg } from '../shared/ipc';
 import {
   createAppLoopBootstrapCoordinator,
   createAppLoopBootstrapSession,
+  jobBootstrapFor,
+  jobMatchesFlowRefs,
+  trustedPickupServesJob,
   resolveAppGateRefs,
-  toAppLoopBootstrapSpec,
+  resolvePickupBranch,
   type AppLoopBootstrapCoordinator,
   type AppLoopBootstrapSession,
 } from './appLoopBootstrap';
 import { createRealAppBootstrapPorts } from './appBootstrapPorts';
+import { registerControllerTerminal } from './controllerClient';
+import { captureControllerIdentity } from './controllerIdentity';
 
 async function createWindow(): Promise<void> {
   const iconLoc: BundleLocation = app.isPackaged
     ? { packaged: true, resourcesPath: process.resourcesPath }
     : { packaged: false, appPath: app.getAppPath() };
-  // TODO(dylan): Electron exposes no getIcon() and app.dock is macOS-only, so neither the
-  // BrowserWindow.icon assignment below nor applyDockIcon has a Linux e2e — resolveWindowIconPath and
-  // applyDockIcon are unit-covered. Recorded gap.
-  applyDockIcon(app.dock, process.platform, iconLoc);
+  // untestable off macOS (no Linux e2e for the BrowserWindow.icon / dock assignment) — §12 gap tracked in #153.
+  applyDockIcon(app.dock, process.platform, iconLoc, 'terminal');
   const win = new BrowserWindow({
     width: 1280,
     height: 800,
-    icon: resolveWindowIconPath(iconLoc),
+    icon: resolveWindowIconPath(iconLoc, 'terminal'),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -171,12 +262,96 @@ async function createWindow(): Promise<void> {
   // §23.4: L anchors the cwd surfaces; the flow global dir is the per-user home (§18.1), not L.
   const { launchRoot, flowGlobalDir } = resolveLaunchSurfaces(process.env, os.homedir());
   const resolveExampleInstallDestinations = (): InstallDestination[] =>
-    exampleInstallDirs(iconLoc, flowGlobalDir);
+    exampleInstallDirs(iconLoc, { flowGlobalDir, codexHome: codexHome() });
   const installExamples = createInstallExamplesCoordinator(resolveExampleInstallDestinations);
+  let releaseStartup!: () => void;
+  const startupReady = new Promise<void>(resolve => { releaseStartup = resolve; });
+  ipcMain.handle(CH.startupReady, (event, message) => {
+    if (event.sender !== win.webContents || message?.sessionId !== SESSION_ID) throw new Error('Invalid startup request');
+    return startupReady;
+  });
+  ipcMain.handle(CH.cliInstall, (_e, m): CliInstallResult =>
+    handleCliInstall(m, () =>
+      cliRuntime({
+        env: process.env,
+        home: os.homedir(),
+        user: os.userInfo(),
+        execPath: process.execPath,
+        isDevBuild: process.defaultApp === true,
+        mainScript: process.argv[1],
+        cwd: process.cwd(),
+        mainDir: __dirname,
+      })));
+  const mcpScript = resolveMcpScript(__dirname);
+  const mcpInvocation = { execPath: process.execPath, appArgs: [mcpScript] };
+  const claudeCodeContext = { appHome: flowGlobalDir, invocation: mcpInvocation, env: process.env, platform: process.platform };
+  ipcMain.handle(CH.claudeCodeInstall, (_e, m): Promise<ClaudeCodeIntegrationResult> =>
+    isValidClaudeCodeIntegration(m) ? changeClaudeCodeIntegration('install', claudeCodeContext) : Promise.resolve({ ok: false, error: 'invalid install request' }));
+  ipcMain.handle(CH.claudeCodeRemove, (_e, m): Promise<ClaudeCodeIntegrationResult> =>
+    isValidClaudeCodeIntegration(m) ? changeClaudeCodeIntegration('remove', claudeCodeContext) : Promise.resolve({ ok: false, error: 'invalid remove request' }));
+  let refreshControllerStatus = (): void => {};
+  const loopMessages = createLoopMessages(() => refreshControllerStatus());
+  let finishRegistration!: (accepted: boolean) => void;
+  const registration = new Promise<boolean>(resolve => { finishRegistration = resolve; });
+  const loopNotifier = createLoopNotifier();
+  const statusListeners = new Set<(work: import('../shared/ipc').ControllerWorkStatus) => void>();
+  let currentWork: import('../shared/ipc').ControllerWorkStatus | undefined;
+  let incompatibility: StartupIncompatibleMsg | undefined;
+  const unregisterController = registerControllerTerminal(flowGlobalDir, captureControllerIdentity(launchRoot), () => {
+    if (win.isDestroyed()) return 'unavailable';
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return 'activated';
+  }, () => finishRegistration(true), listener => {
+    statusListeners.add(listener);
+    if (currentWork) listener(currentWork);
+    return () => { statusListeners.delete(listener); };
+  }, report => {
+    incompatibility = { sessionId: SESSION_ID, ...report };
+    if (!win.isDestroyed()) win.webContents.send(CH.startupIncompatible, incompatibility);
+  }, loopNotifier, id => loopMessages.dismiss(id));
+  win.webContents.on('did-finish-load', () => {
+    if (incompatibility) win.webContents.send(CH.startupIncompatible, incompatibility);
+  });
+  win.once('closed', () => {
+    unregisterController();
+    finishRegistration(false);
+    ipcMain.removeHandler(CH.startupReady);
+    ipcMain.removeHandler(CH.cliInstall);
+    ipcMain.removeHandler(CH.claudeCodeInstall);
+    ipcMain.removeHandler(CH.claudeCodeRemove);
+  });
+  const target = resolveRendererTarget({
+    isPackaged: app.isPackaged,
+    rendererUrl: process.env.ELECTRON_RENDERER_URL,
+  });
+  if (target.kind === 'url') await win.loadURL(target.url);
+  else await win.loadFile(path.join(__dirname, '../renderer/index.html'));
+  if (!await registration || win.isDestroyed()) return;
+  await refreshMcpLauncher(flowGlobalDir, mcpInvocation).catch((error: unknown) =>
+    console.error(`The Claude Code tools' launcher could not be refreshed: ${errMsg(error)}`));
+  let answerMcp: (request: WindowRequest, caller: McpCaller) => Promise<unknown> = async () => {
+    throw new Error('the window is still starting');
+  };
+  const mcpBridge: WindowBridge | null = await (async () => openWindowBridgeForLifetime({
+    appHome: flowGlobalDir,
+    build: mcpBuildId(mcpScript),
+    handle: (request, caller) => answerMcp(request, caller),
+    lifetime: { isClosed: () => win.isDestroyed(), onClosed: close => { win.once('closed', close); } },
+  }))().catch((error: unknown) => {
+    console.error(`The Claude Code tools are off in this window: ${errMsg(error)}`);
+    return null;
+  });
   const ptyProcess = await spawnAgentShell({
     integrationScriptPath: config.shellIntegration ? SHELL_INTEGRATION_SCRIPT : undefined,
     cwd: launchRoot,
+    env: windowSessionEnv(process.env, mcpBridge?.endpoint ?? null, { execPath: process.execPath, script: mcpScript }),
   });
+  if (win.isDestroyed()) {
+    ptyProcess.kill();
+    return;
+  }
   const shellSpawnedAt = performance.now(); // monotonic: a wall-clock jump must not flip the grace
   // PTY I/O after the shell exits is dropped, not driven into a dead master fd (§5; ptyIo.ts).
   const ptyIo = createPtyIo(ptyProcess);
@@ -190,10 +365,14 @@ async function createWindow(): Promise<void> {
   const flowRequestError = (): FlowStateView => ({
     stepName: '',
     steps: [],
+    stepRuns: [],
+    decisions: {},
     position: 0,
     total: 0,
     status: 'error',
     error: 'invalid flow request',
+    runStarted: 'indeterminate',
+    runHold: { hold: 'not-held' },
   });
 
   const send = <C extends SendChannel>(channel: C, payload: ChannelPayloads[C]): void => {
@@ -203,8 +382,7 @@ async function createWindow(): Promise<void> {
   // macOS Edit menu (§7.7): route ⌘C/⌘V/⌘A to our renderer actions so they don't operate on xterm's
   // hidden native selection. Off darwin a minimal menu (keyboard zoom + fullscreen) is installed
   // instead — replacing Electron's default menu so its ⌘0 "Reset Zoom" can't preempt openSettings (§7.7).
-  // TODO(keymap): the menu-accelerator→IPC dispatch is macOS-only, so it has no Linux e2e; the pure
-  // template + install logic (appMenu.test) and the renderer router (menuActions.test) are unit/DOM covered.
+  // untestable off macOS (the menu-accelerator→IPC dispatch has no Linux e2e) — §12 gap tracked in #153.
   applyApplicationMenu(buildMenuTemplate(process.platform, (action) => send(CH.menuEdit, { action })), Menu);
 
   // S5 (§24.2.2): the flow's derived in-progress status (n/m done + agent activity) is PUSHED to
@@ -212,21 +390,46 @@ async function createWindow(): Promise<void> {
   // agent flipped active/quiet) and the strip re-pulls flow:state. `agentActivity` holds the latest
   // §8.3 activity so flow:state can fold it into the derived view without re-deriving it.
   let agentActivity: AgentState = 'quiet';
-  // §26.2/§26.3 — fired on each active→quiet flip so the loop orchestrator can inject a deferred/retry
-  // turn the moment the instance is injectable. Assigned once the runner exists (below); a no-op until.
+  // §27.2/§27.3 — fired on each active→quiet flip so the app-loop engine can inject a deferred/retry
+  // turn the moment the instance is injectable. Assigned once the engine exists (below); a no-op until.
+  let deliverMcpTodos: () => void = () => {};
   let notifyInjectable: () => void = () => {};
+  let pushAgentState: () => void = () => {};
   const pushFlowChanged = (): void => send(CH.flowOnStateChanged, { sessionId: SESSION_ID });
 
   // Hold early PTY output until the renderer registers its pty:data listener (§8.1).
   const outputGate = createOutputGate((data) => send(CH.ptyData, { sessionId: SESSION_ID, data }));
 
+  const windowStatus = createWindowStatus({
+    deliver: (update) => {
+      send(CH.monitorUpdate, { sessionId: SESSION_ID, ...update });
+      pushFlowChanged();
+    },
+  });
+
+  const platformForWaiting = waitingPlatform(process.platform);
+  const helperPrograms = createHelperPrograms({ appHome: flowGlobalDir, now: () => Date.now() });
+  const waitingDetector = createWaitingDetector({
+    commands: async (signal) => platformForWaiting === null ? null
+      : waitingInTable(await readProcessTable({ signal }), { shellPid: ptyProcess.pid, platform: platformForWaiting, helpers: helperPrograms.names() }),
+    timers: { setTimer: (cb, ms) => setTimeout(cb, ms), clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+    lookupTimeoutMs: config.waitingLookupTimeoutMs,
+    onChange: (activity) => {
+      refreshControllerStatus();
+      windowStatus.activity(activity);
+    },
+  });
+  waitingDetector.screen(agentActivity);
+  win.once('closed', () => waitingDetector.dispose());
+
   const shadow = createShadowModel({
     quietMs: config.quietMs,
     onStatus: (status) => {
       agentActivity = status.agentState;
-      send(CH.monitorUpdate, { sessionId: SESSION_ID, ...status });
-      pushFlowChanged(); // the active↔quiet flip moves the strip's derived activity (§24.2.2 S5)
-      if (status.agentState === 'quiet') notifyInjectable(); // §26.2: the instance is now injectable
+      windowStatus.screen(status);
+      waitingDetector.screen(status.agentState);
+      pushAgentState();
+      if (status.agentState === 'quiet') { notifyInjectable(); deliverMcpTodos(); }
     },
   });
 
@@ -237,14 +440,53 @@ async function createWindow(): Promise<void> {
     onOsc: (id, cb) => shadow.onOsc(id, cb),
     config,
   });
-  // §26.2 presence (hostedAgentPresent) is derived from the live OSC-133 spans; the classification lives
+  const foregroundProgram = (): string => {
+    const foreground = foregroundCommand(ptyProcess.pid);
+    if (foreground !== null) return foreground;
+    try {
+      return ptyProcess.process;
+    } catch {
+      return resolveShellPath(process.env);
+    }
+  };
+  const agentAtPrompt = (): boolean => hostedAgentPresent(tracker.summaries(), tracker.shellPrompted(), config.agentCommands);
+  const hostedAgentState = (): HostedAgentState => classifyHostedAgent(agentAtPrompt(), agentActivity);
+  let lastAgentState = hostedAgentState();
+  pushAgentState = () => {
+    const state = hostedAgentState();
+    if (state === lastAgentState) return;
+    lastAgentState = state;
+    send(CH.setupAgentStateChanged, { sessionId: SESSION_ID, state });
+  };
+  tracker.onChange(pushAgentState);
+  // §27.2 presence (hostedAgentPresent) is derived from the live OSC-133 spans; the classification lives
   // in loopOrchestrator so the leak-prevention gate is unit-tested away from this composition root.
   // §16.3: broadcast only on repo-key change, so the pane swaps its todo list once per `cd` across a
   // repo boundary rather than on every cwd move.
-  // TODO(dylan): the full OSC-7 → cwd:changed → repo-list-swap loop through real
-  // node-pty + bash is verified in the §F e2e (plan PR5 5c) — recorded gap.
+  // untestable outside the e2e (the OSC-7 → cwd:changed → repo-list-swap loop needs real node-pty + bash)
+  // — §12 gap tracked in #153.
   const cwdTracker = createCwdTracker({ onOsc: (id, cb) => shadow.onOsc(id, cb) });
   const knownRepoKeys = new Set([resolveRepoKey(launchRoot)]);
+  const isGitRepository = (dir: string): boolean => findRepoRoot(dir) === dir;
+  const setupCheck = createSetupCheck({
+    examplesCurrent: () => inspectExamplesCurrency(resolveExampleInstallDestinations()),
+    isGitRepository,
+    agentTerminalIgnored,
+    loadCapabilities: loadLoopCapabilities,
+    setupFlowInstalled: (repoKey) => repoSetupFlowInstalled({ worktreeDir: repoKey, globalRoot: flowGlobalDir }),
+    appVersion: app.getVersion(),
+    dismissals: createSetupDismissals(flowGlobalDir),
+  });
+  const setupStatus: (repoKey: string) => Promise<SetupStatusReply> = setupCheckEnabled(process.env)
+    ? (repoKey) => setupCheck.status(repoKey)
+    : async (repoKey) => ({
+        ok: true,
+        repoKey,
+        isRepository: isGitRepository(repoKey),
+        appVersion: app.getVersion(),
+        setupFlowInstalled: false,
+        entries: [],
+      });
   // Before the first OSC 7, fall back to bash's spawn dir — never the Electron process dir — so the
   // viewer starts in sync with the shell (§20.1).
   const viewerCwd = (): string => cwdTracker.cwd() ?? launchRoot;
@@ -255,35 +497,27 @@ async function createWindow(): Promise<void> {
   // §20.1: discovery resolves the base from local refs synchronously; the real gh PR base is refined
   // off-thread here and re-pulls the viewer when it differs. Warm on each watch burst too — a `git
   // checkout` produces no cwd change, so its working-tree writes are the only signal a branch switched;
-  // warmBaseRef is deduped per (root, branch) so repeat bursts never re-spawn gh. TODO(dylan): the
-  // gh-driven refresh is unprovokable in e2e (no live PR in CI) — warmBaseRef + createBaseWarmer are
-  // unit-covered; recorded gap.
+  // warmBaseRef is deduped per (root, branch) so repeat bursts never re-spawn gh.
+  // untestable in CI (the gh-driven base refresh is unprovokable with no live PR) — §12 gap tracked in #153.
   const warmBase = createBaseWarmer({
     root: () => gitRootOf(viewerCwd()),
     warm: (root) => warmBaseRef(root),
     onChanged: pushViewerChanged,
   });
   const onViewerActivity = createViewerActivityHandler({ pushChanged: pushViewerChanged, warm: warmBase });
-  let stopViewerWatch = watchViewerTree(viewerRoot(viewerCwd()), onViewerActivity);
+  const viewerWatchOpts = { watch: viewerWatchFactory(viewerWatchMode(process.platform)) };
+  let stopViewerWatch = watchViewerTree(viewerRoot(viewerCwd()), onViewerActivity, viewerWatchOpts);
   void warmBase();
   cwdTracker.onChange(({ cwd, repoKey }) => {
     knownRepoKeys.add(repoKey);
     send(CH.cwdChanged, { sessionId: SESSION_ID, cwd, repoKey });
     stopViewerWatch();
-    stopViewerWatch = watchViewerTree(viewerRoot(cwd), onViewerActivity);
+    stopViewerWatch = watchViewerTree(viewerRoot(cwd), onViewerActivity, viewerWatchOpts);
     void warmBase();
-    // §26.11 / §26 D42a — resume/reconstruct the run in the repo the operator just entered, not only the
-    // launch root: cd-ing into a repo whose run is stranded in `error` (or mid-work) must reconstruct its
-    // turn so the loop panel's Retry / mark-turn-complete act on it. Keyed to `repoKey` — the same identity
-    // the flow + the recovery handlers use — so the reconstructed activeTurn.repoDir matches. Idempotent
-    // (guarded on activeTurn/resumedRepos); the error path injects nothing, and a mid-work drive that finds
-    // no hosted agent safe-stops (§26.2) rather than leaking into a bare shell.
-    resumeLoop(repoKey);
   });
   // Drops echoed self-injected input from re-capture (§16.5).
-  // TODO(dylan): the watermark→reply row separation and selfInjectWindowMs default
-  // are tuned against bash/scripted echo; verify against a real Claude Code
-  // `[Pasted text]` placeholder + reply in the §F e2e (plan PR5) — recorded gap.
+  // untestable outside the e2e (watermark/selfInjectWindowMs are tuned against real agent echo + reply)
+  // — §12 gap tracked in #153.
   const suppressor = createInjectionSuppressor({
     cursorRow: () => shadow.reader.cursor().y,
     addMarker: (r) => shadow.addMarker(r),
@@ -323,170 +557,140 @@ async function createWindow(): Promise<void> {
     },
   });
 
-  const inject = createInjector({
+  const writeInjection = createInjector({
     write: (data) => ptyIo.io.write(data),
     isBracketedPaste: () => shadow.isBracketedPaste(),
     onInject: () => suppressor.noteInjection(),
   });
+  const sessionTurns = createSessionTurns({ launchOf: readSessionLaunch, recipientOf: (pid, tmux) => sessionRecipient(pid, ptyProcess.pid, tmux)?.identity ?? null });
+  const inject: Injector = (text, opts) => {
+    sessionTurns.injected(text, { submitted: opts?.submit ?? false });
+    writeInjection(text, opts);
+  };
 
-  // §26.3/§26.4 — the in-app turn descriptor the runner's domain ports read. A turn is the `work` actor
-  // (produces `plan.md`), the `reviewers` fan-out (produces every roster persona's
-  // `reviews/<iter>/<persona>.json`), or the `consolidate` actor (produces `reviews/<iter>/consolidated.json`
-  // with a verdict); `kind` selects the prompt recipe and the artifact-confirmed check.
-  type ActiveTurn =
-    | { kind: 'work'; repoDir: string; loopName: string; phase: string; turnKey: string }
-    | { kind: 'reviewers'; repoDir: string; loopName: string; phase: string; turnKey: string; personas: string[]; iteration: number }
-    | { kind: 'consolidate'; repoDir: string; loopName: string; phase: string; turnKey: string; iteration: number };
-  let activeTurn: ActiveTurn | null = null;
-  // §26 activity readout — an in-flight bootstrap (before state.yaml exists), and whether the current
-  // turn's PROMPT has been injected yet (deferred → "waiting", injected → the turn phrase). Both feed the
-  // status bar's activity via deriveLoopActivity; neither is authority, only display.
+  // §27 activity readout — an in-flight bootstrap (before the app-loop run state exists) feeds the status
+  // bar's activity via deriveLoopActivity; not authority, only display. Written by the §27 bootstrap
+  // coordinator and cleared when the bootstrap resolves.
   let pickupInFlight: { repoKey: string; issue: number; wipe: boolean } | null = null;
-  let turnPromptInjected = false;
-  let turnTimer: ReturnType<typeof setTimeout> | null = null;
-  let unwatchTurnDone: (() => void) | null = null;
-  let turnRunner: TurnRunner;
-  // §26.3/D47a(b) — whether a turn's expected artifact exists and parses. Standalone (not just the runner's
-  // dep) so the §26.3/D48 error-recovery "accept" path can gate on the SAME check the runner uses.
-  const artifactPresentFor = (turn: ActiveTurn): boolean => {
-    if (turn.kind === 'reviewers') return allReviewsPresent(turn.repoDir, turn.iteration, turn.personas);
-    if (turn.kind === 'consolidate') return consolidatedVerdict(turn.repoDir, turn.iteration) !== null;
-    // §26.3/D47a — the WORK turn's completion artifact comes from the loop (`def.workArtifact`), the SAME
-    // definition the injected instruction names, so the runner's gate and the agent's instruction can't
-    // desync. "" (impl-loop: work produces code, not a file) → no file gate; completion is the turn-done
-    // file alone (the runner still requires onDoneSignal). Non-empty (plan-loop) → the file must be present.
-    const rel = parseLoopDef(turn.repoDir, turn.loopName)?.workArtifact ?? '';
-    if (rel === '') return true;
-    try {
-      return statSync(path.join(turn.repoDir, rel)).size > 0;
-    } catch {
-      return false;
-    }
-  };
-  turnRunner = createTurnRunner({
-    compose: () => {
-      if (!activeTurn) return null;
-      if (activeTurn.kind === 'reviewers') {
-        return composeSpawnReviewersPrompt({
-          phase: activeTurn.phase,
-          iteration: activeTurn.iteration,
-          personas: activeTurn.personas,
-          turnKey: activeTurn.turnKey,
-        });
-      }
-      if (activeTurn.kind === 'consolidate') {
-        return composeConsolidatePrompt({
-          repoDir: activeTurn.repoDir,
-          loopName: activeTurn.loopName,
-          phase: activeTurn.phase,
-          iteration: activeTurn.iteration,
-          turnKey: activeTurn.turnKey,
-          // §26.5 — v1 omits the rising severity-floor ladder (severity_floor_track read, not enforced),
-          // so the clean policy is "keep-nothing → clean" and the floor is `minor` (defers nothing).
-          tokens: {
-            CLEAN_POLICY: 'Emit verdict "clean" only when findings_kept is empty after triage; otherwise "needs-work".',
-            SEVERITY_FLOOR: 'minor',
-          },
-        });
-      }
-      const s = parseAgentLoopState(activeTurn.repoDir);
-      return composeWorkPrompt({
-        repoDir: activeTurn.repoDir,
-        loopName: activeTurn.loopName,
-        phase: activeTurn.phase,
-        turnKey: activeTurn.turnKey,
-        // §26.3/D47a — the same `def.workArtifact` the runner's gate uses (artifactPresentFor), so the
-        // injected "verify before done" instruction and the completion check name the same file (or none).
-        workArtifact: parseLoopDef(activeTurn.repoDir, activeTurn.loopName)?.workArtifact ?? '',
-        tokens: {
-          ITERATION: String(s?.iteration ?? 1),
-          PR_NUMBER: s?.pr != null ? String(s.pr) : '',
-          HEAD_REF: s?.branch ?? '',
-          PLAN_LINE_THRESHOLD: '1000',
-        },
-      });
-    },
-    inject: (prompt, opts) => {
-      // §26.3/D46 — clearing the prior turn's done-signal any earlier than the next turn's PROMPT inject
-      // would drop a completion that arrived during the transition.
-      if (!opts?.preamble && activeTurn) {
-        clearTurnDone(activeTurn.repoDir);
-        // §26 activity — the turn prompt landing flips the strip readout from "Waiting for the agent" to
-        // the turn phrase (the preamble keeps the wait phrase; it is not the turn working yet).
-        turnPromptInjected = true;
-        pushFlowChanged();
-      }
-      inject(prompt, { submit: true });
-    },
-    hostedAgent: () => classifyHostedAgent(hostedAgentPresent(tracker.summaries()), agentActivity),
-    artifactPresent: () => (activeTurn ? artifactPresentFor(activeTurn) : false),
-    armTimer: () => {
-      if (turnTimer) clearTimeout(turnTimer); // self-clearing: a re-arm (each activity edge) replaces, never leaks
-      turnTimer = setTimeout(() => turnRunner.onStall(), config.stallTimeoutMs);
-    },
-    cancelTimer: () => {
-      if (turnTimer) clearTimeout(turnTimer);
-      turnTimer = null;
-    },
-    writeError: (reason) => {
-      if (!activeTurn) return;
-      const s = parseAgentLoopState(activeTurn.repoDir);
-      writeLoopState(activeTurn.repoDir, {
-        status: 'error',
-        iteration: s?.iteration ?? 1,
-        pr: s?.pr ?? null,
-        branch: s?.branch ?? null,
-        boundLoop: activeTurn.loopName,
-        linkedIssues: s?.linkedIssues ?? [],
-        errorReason: reason,
-      });
-      audit.recordCommand(activeTurn.repoDir, 'turn', `turn ${activeTurn.turnKey} failed: ${reason}`, 1);
-      pushFlowChanged();
-      // §26.3/D48 — a live turn-runner failure is never silent: raise the blocking error dialog with the
-      // reason (the panel's error pill + Retry stay; the dialog only informs). Only fires on a fresh
-      // transition into error — resume/reconstruction (§26.11) rebuilds activeTurn without driving writeError.
-      send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason });
-    },
-    onComplete: (turnKey) => {
-      const finished = activeTurn;
-      if (finished) audit.recordCommand(finished.repoDir, 'turn', `turn ${turnKey} complete`, 0);
-      pushFlowChanged();
-      chainAfter(finished);
-    },
-    // §26.3/D46 — re-arm the shadow quiescence window so a chained turn waits for a fresh active→quiet
-    // edge before injecting, rather than racing the still-streaming agent on the stale post-done-signal quiet.
-    noteSettle: () => shadow.noteSettle(),
-  });
-  // §26.4/§26.6 — the turn→next-turn chain a completed turn advances into. One definition shared by the
-  // automatic completion path (onComplete) and the §26.3/D48 recovery "accept" path (markTurnComplete),
-  // so a human-accepted turn advances through the exact same steps a signalled one would.
-  const chainAfter = (finished: ActiveTurn | null): void => {
-    // §26.4 — the work turn chains into the reviewer fan-out (same loop, same iteration).
-    if (finished?.kind === 'work') startReviewersTurn(finished.repoDir, finished.loopName, finished.phase);
-    // §26.3/D46 — the fan-out chains into the consolidate turn, /clear-ing the instance first so the
-    // consolidator merges in a fresh main-instance context (the work-agent's context cannot bias it).
-    else if (finished?.kind === 'reviewers') {
-      startConsolidateTurn(finished.repoDir, finished.loopName, finished.phase, finished.iteration, CLEAR_PREAMBLE);
-    }
-    // §26.6 — the consolidate verdict decides the branch (clean STOPs at the gate, needs-work re-iterates).
-    else if (finished?.kind === 'consolidate') advanceAfterConsolidate(finished);
-  };
-  // §27.15 — the §27 (app-namespace) work-turn engine, driving the SAME hosted instance as the §26 runner
-  // through its own domain ports. Only one turn is ever in flight (one instance), so the shadow signals fan
-  // out to BOTH runners below; the idle one no-ops (each guards on its own in-flight state). The §27 engine
-  // keeps its run state and done-file in the §27 loop area, disjoint from §26's `.agent-loop/` (AC10).
+  // The main-side carrier for a transient notice produced AFTER a transition reply was
+  // already sent (the coordinator's asynchronous §19.3 busy-shell refusal). It rides the next `flow:state`
+  // response for the repo — consumed one-shot when that view is built — because there is no delivery-ack
+  // channel to hang it on. The strip then holds it across passive re-pulls and clears it on the next
+  // transition. Keyed by repoKey; the receiver never re-derives the target (one payload = one repo).
+  const pendingNotices = createPendingNotices();
+  // §27.15 — the §27 (app-namespace) work-turn engine, driving the hosted instance through its own domain
+  // ports. Only one turn is ever in flight (one instance). It keeps its run state and done-file in the §27
+  // loop area (AC10).
   const appTurnDoneSubdir = path.join(...APP_LOOP_DIR_SEGMENTS);
   let appTurnTimer: ReturnType<typeof setTimeout> | null = null;
+  let agentWaitTimer: ReturnType<typeof setTimeout> | null = null;
   let unwatchAppTurnDone: (() => void) | null = null;
   // §27.15 — one def-resolution context shared by the engine's resolveDef and the §27 gate executor, so both
   // resolve the same def from the same tiers.
-  const appDefContext = (repoDir: string): LoopDefV2Context => ({
-    tiers: { operator: userConfigLoopsV2Dir(), appBundled: resolveExampleLoopsV2Dir(iconLoc) },
-    repoDir,
+  const appDefContext = (repoDir: string): LoopDefV2Context => {
+    const load = resolveActiveDefinition(repoDir);
+    return {
+      tiers: resolveAppLoopDefTiers(iconLoc),
+      repoDir,
+      ...(load.ok ? { flow: load.definition.name } : {}),
+    };
+  };
+  // Report reconstruction can run while the loop view is being restored; resolve only its definition.
+  const assembleFlowReport = (repoDir: string, report: SectionedReport): void => {
+    const load = resolveActiveDefinition(repoDir);
+    if (!load.ok) throw new Error(load.error);
+    assembleReportOnDisk(report, load.definition.steps.map((step) => step.id));
+  };
+  let lifecycle: FlowLifecycle;
+  const agentQuestion = createAgentQuestion({
+    readiness: hostedAgentState,
+    inject: (text) => inject(text, { submit: true }),
   });
-  let terminateFlowLifecycle: (repoDir: string) => FlowStateView;
+  // §27.9.1 — the engine-held gate controller; it owns per-step gate authority from Start to run end.
+  const autoGateTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let nextAutoGateTimer = 0;
+  const observedResolveDef = composeObservedResolveDef(appDefContext);
+  const autoGate = createAutoGate({
+    audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'gate', cmd, exit),
+    resolveDef: (repoDir, loop) => defResolutionOf(observedResolveDef(repoDir, loop)),
+    currentRun: composeCurrentRun(flowGlobalDir, resolveAppLoopDefTiers(iconLoc)),
+    runInProgressAt: composeRunInProgressAt(),
+    onViewChanged: () => pushFlowChanged(),
+    emitError: (_repoDir, reason) => loopMessages.post('error', reason),
+    setTimer: (cb, ms) => {
+      const id = ++nextAutoGateTimer;
+      autoGateTimers.set(
+        id,
+        setTimeout(() => {
+          autoGateTimers.delete(id);
+          cb();
+        }, ms),
+      );
+      return { id };
+    },
+    clearTimer: (h) => {
+      const t = autoGateTimers.get(h.id);
+      if (t !== undefined) clearTimeout(t);
+      autoGateTimers.delete(h.id);
+    },
+    decisionBoundMs: config.autoGateDecisionMs,
+    currentSlice: (repoDir) => flow.currentSlice(repoDir),
+    askAgentWhy: (question) => agentQuestion.ask(question),
+    withdrawAgentQuestion: () => agentQuestion.withdraw(),
+    readStepDecision: composeStepDecisionRead(observedResolveDef),
+  });
   const appEngine = createAppLoopEngine({
     inject: (text) => inject(text, { submit: true }),
+    // §27.12 — the agent runs the bundled checker with this same app binary in plain-Node mode.
+    artifactCheckCommand: (check) =>
+      artifactCheckCommand({ execPath: process.execPath, script: resolveArtifactCheckScript(__dirname) }, check),
+    // §28.5.3 — the machine completion predicates the RED/GREEN gate consults.
+    completionPredicates: createLoopCompletionPredicates(),
+    // §28.5.3/§28.8.3 — the GREEN engine ports: record the changed-test flag (the disjoint changed-tests.yaml
+    // writer, best-effort-wrapped in the engine) and read the RED baseline the frozen check keys off.
+    recordChangedTests,
+    readBaseline: readBaselineCommit,
+    clearBaseline: clearBaselineCommit,
+    currentBranch: currentGitBranch,
+    ensureReviewerInstallation: (repoDir) => reviewerRecovery.prepare(repoDir, identifiedAgent(tracker.summaries(), foregroundProgram())).problems,
+    unrunnableReviewers: (repoDir, reviewers, kind) => {
+      const home = codexHome();
+      return unrunnableReviewers(kind, repoDir, reviewers, {
+        codexAgentsDir: home === null ? null : codexAgentsDir(home),
+        sessionStartedAt: () => foregroundStartedAt(ptyProcess.pid),
+      });
+    },
+    hostedAgentKind: () => hostedAgentKind(tracker.summaries(), foregroundProgram()),
+    pickupBranch: (repoDir) =>
+      resolvePickupBranch(
+        pickupRecordPredatesRun.has(repoDir) ? { kind: 'none' } : readPickupRecord(repoDir),
+        trustedAppBootstraps.get(repoDir) ?? null,
+        {
+          ticket: flow.state(repoDir).refs?.ticket ?? null,
+          pr: flow.state(repoDir).refs?.pr ?? null,
+          startedAt: inProgressRunIdentity(repoDir)?.startedAt ?? null,
+        },
+      ),
+    // The ticket/PR this repo's work turn is operating on — the SAME identity the gate side-effects act on
+    // (resolveAppGateRefs, below), so the composed work prompt binds the agent to the engine-resolved issue and
+    // cannot diverge from the ticket update-issue-body writes to (CLAUDE.md: never re-derive from ambient state).
+    // §28.4.2 — a back-to-RED brief applies only while the flow is still on the slice it was written for.
+    sliceBrief: (repoDir) => {
+      const brief = readSliceBrief(repoDir);
+      return brief !== null && brief.slice === flow.currentSlice(repoDir) ? brief : null;
+    },
+    currentSlice: (repoDir) => flow.currentSlice(repoDir),
+    reopenStep: (repoDir) => flow.sliceStartStep(repoDir),
+    clearDecision: clearDecisionFile,
+    stepDecides: (repoDir, stepId) => {
+      const load = resolveActiveDefinition(repoDir);
+      return load.ok ? (load.definition.steps.find((st) => st.id === stepId)?.decides ?? null) : null;
+    },
+    workRefs: (repoDir) => {
+      const trusted = trustedAppBootstraps.get(repoDir) ?? null;
+      const r = resolveAppGateRefs(flow.state(repoDir).refs, trusted);
+      return { ticket: r.ticket, pr: r.pr, ...(trusted !== null && isAdoptedPickup(trusted) ? { adoption: adoptedRunRefs(trusted) } : {}) };
+    },
     // §27.9/AC6 — the polish stand-down is app-owned loop state in its own file; the engine consults it before
     // running any lever that would re-enter a turn, so the orchestrator stands down until approve ends it. The
     // stand-down identity is single-sourced in `isPolishActiveForStep` (the view's `inPolish` derives from the
@@ -495,7 +699,7 @@ async function createWindow(): Promise<void> {
     // §27.9/AC6 — a fresh work-turn entry clears any stale stand-down (see the engine's `enter`), so an abandoned
     // polish cannot resurrect on a later same-step re-drive.
     clearPolish,
-    hostedAgent: () => classifyHostedAgent(hostedAgentPresent(tracker.summaries()), agentActivity),
+    hostedAgent: hostedAgentState,
     armTimer: () => {
       if (appTurnTimer) clearTimeout(appTurnTimer); // self-clearing: each activity edge replaces, never leaks
       appTurnTimer = setTimeout(() => appEngine.onStall(), config.stallTimeoutMs);
@@ -504,8 +708,16 @@ async function createWindow(): Promise<void> {
       if (appTurnTimer) clearTimeout(appTurnTimer);
       appTurnTimer = null;
     },
+    armAgentWait: () => {
+      if (agentWaitTimer) clearTimeout(agentWaitTimer);
+      agentWaitTimer = setTimeout(() => appEngine.onAgentWaitElapsed(), config.agentWaitMs);
+    },
+    cancelAgentWait: () => {
+      if (agentWaitTimer) clearTimeout(agentWaitTimer);
+      agentWaitTimer = null;
+    },
     noteSettle: () => shadow.noteSettle(),
-    resolveDef: (repoDir, name) => resolveLoopDefV2(name, appDefContext(repoDir)),
+    resolveDef: (repoDir, name) => observedResolveDef(repoDir, name),
     readRecipe: (absPath) => {
       try {
         return readFileSync(absPath, 'utf8');
@@ -521,6 +733,7 @@ async function createWindow(): Promise<void> {
       }
     },
     inputState: probeChainedInput,
+    assembleReport: assembleFlowReport,
     persist: (repoDir, state) => writeAppLoopState(repoDir, state),
     // §27.5 — the round-keyed report location: the confined absolute path the engine reads back and the
     // repo-relative path the fixer is told to write, from the ONE resolver (writer↔reader-location).
@@ -534,13 +747,26 @@ async function createWindow(): Promise<void> {
       const abs = consolidatorOutputFile(repoDir, round);
       return abs ? { abs, rel: consolidatorOutputRel(round) } : null;
     },
+    // §28.5.3 — the round-keyed refactor-result location: the confined absolute path the round gate reads back
+    // and the repo-relative path the fixer is told to write, from the ONE resolver (writer↔reader-location).
+    resolveRefactorResultLocation: (repoDir, round) => {
+      const abs = refactorResultFile(repoDir, round);
+      return abs ? { abs, rel: refactorResultRel(round) } : null;
+    },
     audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'turn', cmd, exit),
-    emitError: (reason) => send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason }),
+    emitError: (reason) => loopMessages.post('error', reason),
     onViewChanged: () => pushFlowChanged(),
-    terminateFlow: (repoDir) => void terminateFlowLifecycle(repoDir),
+    terminateFlow: (repoDir) => lifecycle.terminateUnattended(repoDir),
+    gateReaching: autoGate.gateReaching,
+    gateReached: autoGate.gateReached,
+    gateNotReached: autoGate.gateNotReached,
+    loopRunEvent: autoGate.loopRunEvent,
+    interruptArmed: autoGate.interruptArmed,
+    consumeInterrupt: autoGate.consumeInterrupt,
   });
+  const loopBindingResolve = composeLoopBindingResolve(autoGate, observedResolveDef);
   // Watch the §27 done-file (in the §27 loop area) for the active §27 turn, key-matched so a prior turn's
-  // latched file cannot complete a different one — the §27 analogue of armTurnDoneWatch (§27.12).
+  // latched file cannot complete a different one (§27.12).
   const armAppTurnDoneWatch = (repoDir: string): void => {
     unwatchAppTurnDone?.();
     unwatchAppTurnDone = watchTurnDone(
@@ -551,307 +777,18 @@ async function createWindow(): Promise<void> {
       appTurnDoneSubdir,
     );
   };
-  // The §8.3 active→quiet flip is the orchestrator's "instance is now injectable" signal (§26.2) —
-  // assigned once the runners exist so the shadow's onStatus (built earlier) can fire it forward. Fans out
-  // to both engines; the idle one no-ops (§27.15 — one instance, one turn in flight).
+  // The §8.3 active→quiet flip is the engine's "instance is now injectable" signal (§27.2) — assigned once
+  // the engine exists so the shadow's onStatus (built earlier) can fire it forward.
   notifyInjectable = () => {
-    turnRunner.onInjectable();
     appEngine.onInjectable();
+    agentQuestion.onInjectable();
   };
-  // Every §8.3 visible-content edge resets the in-flight turn's stall watchdog (§26.3): a streaming turn
+  // Every §8.3 visible-content edge resets the in-flight turn's stall watchdog (§27.12): a streaming turn
   // keeps producing edges so it never stalls, while a frozen screen stops producing them and counts down.
-  // Inert unless a turn is in flight (each runner guards it), so this is idle-cheap outside a loop.
+  // Inert unless a turn is in flight (the engine guards it), so this is idle-cheap outside a loop.
   shadow.onActivity(() => {
-    turnRunner.noteActivity();
     appEngine.noteActivity();
   });
-  // §26.3/D47a — the turn-done file is the sole completion signal, so EVERY turn-starter must call this,
-  // not just the work turn: a chain entered mid-run (§26.11 resume into reviewers/consolidate) would
-  // otherwise have no completion trigger at all.
-  const armTurnDoneWatch = (repoDir: string): void => {
-    unwatchTurnDone?.();
-    unwatchTurnDone = watchTurnDone(repoDir, () => {
-      // §26.3/D46 — key-match: a prior turn's latched file must not complete a different in-flight turn.
-      if (readTurnDone(repoDir) === activeTurn?.turnKey) turnRunner.onDoneSignal();
-    });
-  };
-  const startWorkTurn = (repoDir: string, loopName: string, phase: string, preamble?: string): void => {
-    activeTurn = { kind: 'work', repoDir, loopName, phase, turnKey: `work-${phase}` };
-    armTurnDoneWatch(repoDir);
-    turnPromptInjected = false; // §26 activity — a new turn starts in "waiting" until its prompt injects
-    turnRunner.requestTurn(activeTurn.turnKey, { preamble });
-  };
-  // §26.3/D48 — clear an `error` status back to the turn's phase entry status (dropping the stale reason)
-  // so the mirror leaves the error state. Shared by the Retry (re-drive) and the accept (advance) recovery
-  // paths; a no-op when the def/phase can't be resolved (retry still proceeds to re-request the turn).
-  const clearErrorToEntry = (repoKey: string, turn: ActiveTurn): void => {
-    const def = parseLoopDef(repoKey, turn.loopName);
-    const entryStatus = def?.phases.find((p) => p.id === turn.phase)?.entryStatus;
-    if (!entryStatus) return;
-    const s = parseAgentLoopState(repoKey);
-    writeLoopState(repoKey, {
-      status: entryStatus,
-      iteration: s?.iteration ?? 1,
-      pr: s?.pr ?? null,
-      branch: s?.branch ?? null,
-      boundLoop: turn.loopName,
-      linkedIssues: s?.linkedIssues ?? [],
-    });
-    pushFlowChanged();
-  };
-  // §26.3/D48 recovery — re-drive the turn that stopped in `error` (e.g. after the operator starts Claude
-  // for a `no hosted agent` stop). Clear the error status, then re-request the SAME turn: it injects if the
-  // agent is now present, or stops in error again if not. No-op when no turn is active for this repo.
-  const retryActiveTurn = (repoKey: string): void => {
-    const turn = activeTurn; // capture: the intervening writes must not lose the null-narrowing
-    if (!turn || turn.repoDir !== repoKey) return;
-    clearErrorToEntry(repoKey, turn);
-    turnRunner.requestTurn(turn.turnKey);
-  };
-  // §26.3/D47a(c) + D48 — the operator's "this turn is done" control. When the run stopped in `error` and
-  // the errored turn's artifact is actually present (a late done-signal the engine gave up on — e.g. a plan
-  // finished after the run erred), ACCEPT it: clear the error and chain to the next turn via the SAME path a
-  // signalled completion takes (work→reviewers), WITHOUT re-running the turn — so an accepted plan is never
-  // regenerated. Otherwise (a live in-flight turn) it is the D47a(c) manual-advance override, unchanged.
-  const markTurnComplete = (repoKey: string): void => {
-    const turn = activeTurn;
-    if (turn && turn.repoDir === repoKey && parseAgentLoopState(repoKey)?.status === 'error') {
-      if (!artifactPresentFor(turn)) return; // nothing to accept — Retry (re-run) is the path
-      audit.recordCommand(turn.repoDir, 'turn', `turn ${turn.turnKey} accepted (artifact present)`, 0);
-      clearErrorToEntry(repoKey, turn);
-      chainAfter(turn);
-      return;
-    }
-    turnRunner.markComplete();
-  };
-  // §26.5 — the plan-phase skip footprint, or null when there is no plan.md (the impl phase's file-set
-  // footprint is a recorded v1 gap, so the skip-opt is confined to the plan phase where plan.md exists).
-  const planFootprint = (repoDir: string): { kind: 'plan'; digest: string } | null => {
-    const digest = planDigest(repoDir);
-    return digest === '' ? null : { kind: 'plan', digest };
-  };
-  // §26.10 — price the run's accumulated session-log tokens (main session + subagent logs), swept from the
-  // instant the flow started: the repo's project dir accumulates every session ever logged against it, so an
-  // unbounded sweep reports the repo's lifetime spend rather than this run's. A flow with no recorded start
-  // (one begun before the instant was persisted) sweeps unbounded rather than reporting nothing.
-  // Best-effort: any failure degrades to $0 rather than aborting the loop's critical path (CLAUDE.md
-  // side-effect rule).
-  const iterationCost = (repoDir: string): CostResult => {
-    try {
-      const since = createFlowStateStore(repoDir).read()?.startedAt;
-      return priceTokens(readSessionTokens(sessionLogDir(repoDir, process.env, os.homedir()), since));
-    } catch {
-      return { usd: 0, unpricedModels: [] };
-    }
-  };
-  // §26.7 — CI runs, it does not block. At each iteration boundary take a BEST-EFFORT, NON-BLOCKING
-  // snapshot of whatever CI state already exists on the non-draft PR and record it (display-only). This is
-  // fire-and-forget: the loop has ALREADY advanced (gate STOP or re-iterate) by the time gh returns, so a
-  // slow/pending CI check can never stall the loop (§26.7 removes the engine's polling ci-waiter).
-  const captureCiSnapshot = (repoDir: string, pr: number | null, iteration: number): void => {
-    if (pr === null) return; // no PR yet → no checks to read (§26.7 "omitted if none")
-    void createRealCiChecks(repoDir)
-      .snapshot(pr)
-      .then((snap) => {
-        if (snap) {
-          audit.recordCi(repoDir, iteration, snap);
-          pushFlowChanged();
-        }
-      });
-  };
-  // §26.4/§26.5 — fan the phase's reviewer roster out as parallel subagents, MINUS the personas the skip-opt
-  // prunes: a persona clean last iteration with an unchanged plan footprint is dropped and its last-clean
-  // review reused (carried forward), so the consolidator still reads a full set. An empty roster means
-  // nothing to fan out; a fully-pruned roster carries every review forward and goes straight to consolidate.
-  const startReviewersTurn = (repoDir: string, loopName: string, phase: string): void => {
-    const def = parseLoopDef(repoDir, loopName);
-    const roster = def ? reviewerRosterForPhase(def, phase) : [];
-    if (roster.length === 0) return;
-    const s = parseAgentLoopState(repoDir);
-    const iteration = s?.iteration ?? 1;
-    const fp = planFootprint(repoDir);
-    const { active, pruned } = fp
-      ? prunablePersonas(roster, readLoopExtension(repoDir).personaState, iteration, fp)
-      : { active: roster, pruned: [] as string[] };
-    if (pruned.length > 0) carryForwardReviews(repoDir, pruned, iteration - 1, iteration);
-    if (active.length === 0) {
-      // Every persona reused — no fan-out to run; /clear and consolidate the carried-forward reviews.
-      startConsolidateTurn(repoDir, loopName, phase, iteration, CLEAR_PREAMBLE);
-      return;
-    }
-    activeTurn = { kind: 'reviewers', repoDir, loopName, phase, turnKey: `review-${phase}`, personas: active, iteration };
-    armTurnDoneWatch(repoDir);
-    turnPromptInjected = false;
-    turnRunner.requestTurn(activeTurn.turnKey);
-  };
-  // §26.3/D46 — the actor-boundary context reset, passed as the next turn's gated `preamble` so the turn
-  // runner injects it only once the agent has re-quiesced (never on the racing done-signal file), then
-  // waits for /clear to drain before the turn prompt. Replaces the old un-gated inject-then-mark-active.
-  const CLEAR_PREAMBLE = '/clear';
-  // §26.3/D45 — run the consolidate turn: a fresh main-instance turn that reads the fan-out's persona
-  // reviews and writes `reviews/<iter>/consolidated.json` with a verdict (advances when that verdict
-  // parses; retry-then-error on a missing/malformed one, like every turn).
-  const startConsolidateTurn = (repoDir: string, loopName: string, phase: string, iteration: number, preamble?: string): void => {
-    activeTurn = { kind: 'consolidate', repoDir, loopName, phase, turnKey: `consolidate-${phase}`, iteration };
-    armTurnDoneWatch(repoDir);
-    turnPromptInjected = false;
-    turnRunner.requestTurn(activeTurn.turnKey, { preamble });
-  };
-  // §26.6/§26.13 L4 — branch on the consolidate verdict (normalized against the bound LoopDef taxonomy):
-  // `clean` writes the phase's post-clean gate status and STOPs (awaits the human); `needs-work` writes
-  // the next iteration at the phase entry status, /clear-s, and re-runs the work turn.
-  const advanceAfterConsolidate = (finished: { repoDir: string; loopName: string; phase: string; iteration: number }): void => {
-    const def = parseLoopDef(finished.repoDir, finished.loopName);
-    const raw = consolidatedVerdict(finished.repoDir, finished.iteration);
-    const verdict = def && raw !== null ? normalizeConsolidatedVerdict(def, raw) : 'needs-work';
-    const phase = def?.phases.find((p) => p.id === finished.phase);
-    const ext = readLoopExtension(finished.repoDir);
-    // §26.8 — advance the stuck detector: the top-3-kept finding signature, compared against the prior
-    // one. Two identical signatures in a row flags the run stuck, which routes the needs-work verdict to
-    // the triage gate for the human to confirm impasse.
-    const sig = findingSignature(consolidatedFindings(finished.repoDir, finished.iteration), def?.verdicts?.severityOrder ?? []);
-    const impasse = nextImpasse(ext.impasse.lastFindingsSig, ext.impasse.consecutiveIdentical, sig);
-    // §26.6/§26.8 — decide whether this needs-work verdict auto-iterates or STOPs at the phase's triage gate.
-    const outcome = decideConsolidateOutcome({
-      verdict,
-      iteration: finished.iteration,
-      postCleanGate: phase?.postCleanGate ?? '',
-      postNeedsWorkGate: phase?.postNeedsWorkGate ?? '',
-      capBaseline: ext.capBaseline,
-      iterationCap: phase?.iterationCap ?? 0,
-      stuck: impasse.stuck,
-    });
-    // §26.5 skip-opt — fold this iteration's clean personas (their own review verdict) into persona_state
-    // with the current plan footprint, so the next fan-out can prune the unchanged-clean ones. Confined to
-    // the plan phase (a plan footprint exists); the impl file-set footprint is a recorded v1 gap.
-    const fp = planFootprint(finished.repoDir);
-    const personaState = fp
-      ? recordCleanPersonas(
-          ext.personaState,
-          (def ? reviewerRosterForPhase(def, finished.phase) : []).filter((p) => {
-            const v = personaVerdict(finished.repoDir, finished.iteration, p);
-            return v !== null && def !== null && isPersonaClean(def, v);
-          }),
-          finished.iteration,
-          fp,
-        )
-      : null;
-    // §26.10 — the display-only cost meter: price the run's accumulated session-log tokens at the iteration
-    // boundary, persist it (strip readout), and record the per-iteration §25 cost event. Best-effort — a
-    // failure here must never abort the loop (CLAUDE.md), so it degrades to $0 and the recorder never throws.
-    const cost = iterationCost(finished.repoDir);
-    const s = parseAgentLoopState(finished.repoDir);
-    const base = {
-      pr: s?.pr ?? null,
-      branch: s?.branch ?? null,
-      boundLoop: finished.loopName,
-      linkedIssues: s?.linkedIssues ?? [],
-      // §26.8 — persist the signature run on every consolidate so the next iteration can detect x2.
-      impasse: { consecutiveIdentical: impasse.consecutiveIdentical, lastFindingsSig: impasse.lastFindingsSig },
-      ...(personaState ? { personaState } : {}),
-      cost,
-    };
-    if (outcome.kind === 'gate') {
-      writeLoopState(finished.repoDir, { ...base, status: outcome.status, iteration: finished.iteration });
-      audit.recordCost(finished.repoDir, finished.iteration, cost);
-      captureCiSnapshot(finished.repoDir, s?.pr ?? null, finished.iteration);
-      pushFlowChanged();
-      return;
-    }
-    writeLoopState(finished.repoDir, {
-      ...base,
-      status: phase?.entryStatus ?? s?.status ?? '',
-      iteration: outcome.nextIteration,
-    });
-    audit.recordCost(finished.repoDir, finished.iteration, cost);
-    captureCiSnapshot(finished.repoDir, s?.pr ?? null, finished.iteration);
-    pushFlowChanged();
-    startWorkTurn(finished.repoDir, finished.loopName, finished.phase, CLEAR_PREAMBLE);
-  };
-
-  // §26.11 / L8 — auto-resume an interrupted run from <repo>/.agent-loop/state.yaml (decision in
-  // loopResume.ts). Best-effort: any gap — no state, no bound loop, no resume_contract — is a silent no-op.
-  const resumedRepos = new Set<string>();
-  const resumeLoop = (repoDir: string): void => {
-    const turnInFlight = turnRunner.state() === 'in-flight';
-    const s = parseAgentLoopState(repoDir);
-    if (!s) return;
-    const loopName = readLoopExtension(repoDir).boundLoop;
-    if (!loopName) return;
-    const def = parseLoopDef(repoDir, loopName);
-    if (!def?.resume) return;
-    // §26.3/D48 recovery — a run persisted in `error` is NOT auto-re-driven (human-owned), but it IS
-    // reconstructed (no injection) so the loop panel's Retry (re-run) and "mark turn complete" (accept the
-    // present artifact and advance) act on the right turn after a relaunch. This is NOT one-shot: returning
-    // to an error repo after a detour to another must re-point the single turn slot at THIS repo, or the
-    // first repo's Retry silently no-ops (§16.3). Which turn errored is inferred from artifact evidence.
-    // Single-phase defs only — the vendored plan-loop/impl-loop are single-phase; a multi-phase error's
-    // phase is ambiguous from state.yaml alone (recorded gap).
-    if (s.status === 'error') {
-      if (!shouldReconstructErrorTurn(repoDir, activeTurn?.repoDir ?? null, turnInFlight)) return;
-      if (def.phases.length !== 1) return;
-      const errPhase = def.phases[0];
-      const errRoster = reviewerRosterForPhase(def, errPhase.id);
-      const kind = currentTurnByArtifacts(def.resume.midIterSafe, {
-        reviewsStarted: errRoster.length > 0 && anyReviewPresent(repoDir, s.iteration, errRoster),
-        reviewsComplete: errRoster.length > 0 && allReviewsPresent(repoDir, s.iteration, errRoster),
-        consolidated: consolidatedVerdict(repoDir, s.iteration) !== null,
-      });
-      if (kind === 'post-consolidate') return; // the verdict branch, not a turn to reconstruct (recorded gap)
-      audit.recordCommand(repoDir, 'resume', `reconstruct ${kind} error at iter ${s.iteration}`, 0);
-      if (kind === 'work') {
-        activeTurn = { kind: 'work', repoDir, loopName, phase: errPhase.id, turnKey: `work-${errPhase.id}` };
-      } else if (kind === 'reviewers') {
-        activeTurn = {
-          kind: 'reviewers',
-          repoDir,
-          loopName,
-          phase: errPhase.id,
-          turnKey: `review-${errPhase.id}`,
-          personas: errRoster,
-          iteration: s.iteration,
-        };
-      } else {
-        activeTurn = {
-          kind: 'consolidate',
-          repoDir,
-          loopName,
-          phase: errPhase.id,
-          turnKey: `consolidate-${errPhase.id}`,
-          iteration: s.iteration,
-        };
-      }
-      // Arm the file watch for whichever turn was reconstructed, so the operator's Retry (which re-injects)
-      // can complete via the turn-done file — the sole completion signal since §26 D42a.
-      armTurnDoneWatch(repoDir);
-      return;
-    }
-    // The DRIVING resume injects a turn, so it fires at most once per repo and never while a turn is in
-    // flight (the single runner would drop the request) — unlike the reconstruct path above.
-    if (!canResumeRepo(repoDir, resumedRepos, turnInFlight)) return;
-    const phase = def.phases.find((p) => p.entryStatus === s.status);
-    const roster = phase ? reviewerRosterForPhase(def, phase.id) : [];
-    const decision = decideResume({
-      status: s.status,
-      iteration: s.iteration,
-      phases: def.phases.map((p) => ({ id: p.id, entryStatus: p.entryStatus })),
-      midIterSafe: def.resume.midIterSafe,
-      artifacts: {
-        reviewsStarted: roster.length > 0 && anyReviewPresent(repoDir, s.iteration, roster),
-        reviewsComplete: roster.length > 0 && allReviewsPresent(repoDir, s.iteration, roster),
-        consolidated: consolidatedVerdict(repoDir, s.iteration) !== null,
-      },
-    });
-    if (decision.kind === 'none') return;
-    resumedRepos.add(repoDir);
-    audit.recordCommand(repoDir, 'resume', `resume ${decision.kind} at ${s.status} iter ${s.iteration}`, 0);
-    if (decision.kind === 'work') startWorkTurn(repoDir, loopName, decision.phaseId);
-    else if (decision.kind === 'reviewers') startReviewersTurn(repoDir, loopName, decision.phaseId);
-    else if (decision.kind === 'consolidate') startConsolidateTurn(repoDir, loopName, decision.phaseId, decision.iteration);
-    // Every turn of the iteration already produced its artifact — only the verdict branch remains.
-    else advanceAfterConsolidate({ repoDir, loopName, phase: decision.phaseId, iteration: decision.iteration });
-  };
-
   let nextFlowEntryToken = 0;
   const currentFlowEntryTokens = new Map<string, number>();
   let activeFlowEntryOccurrence: { repoKey: string; entry: AppLoopEntry; token: number } | null = null;
@@ -871,150 +808,66 @@ async function createWindow(): Promise<void> {
     }
   };
 
-  // §26.9 / L1 — entering a `bootstrap: pickup` loop step runs in-app pickup (gh/git + state.yaml write)
-  // OUT OF BAND, replacing the retired §24.2.3 T3 injected `agent-loop pickup`. Fire-and-forget: on
-  // completion it records an audit command event and pushes flow:onStateChanged so the T2 mirror
-  // re-pulls and renders the freshly-written status. `audit` is built below but referenced lazily here.
-  // The context one pickup run needs, captured so a wipe-and-retry conflict (§26.9) can re-fire the exact
-  // same bootstrap after the operator confirms. `stepId` is the loop step to roll back to on failure/decline.
-  interface PickupJob {
-    repoKey: string;
-    stepId: string;
-    issue: number;
-    loopName: string;
-    def: LoopDef;
-    pickup: PickupContract;
-  }
-  // Conflicts awaiting the operator's wipe/cancel answer, keyed by repo (one active flow per repo).
-  const pendingConflict = new Map<string, PickupJob>();
-
-  const firePickup = (job: PickupJob, wipeConflict: boolean): void => {
-    const { repoKey, stepId, issue, loopName, def, pickup } = job;
-    // §26 activity — the async bootstrap is now visibly in flight (the status bar shows "Bootstrapping #n"
-    // + spinner). Cleared when the pickup resolves, whatever the outcome.
-    pickupInFlight = { repoKey, issue, wipe: wipeConflict };
-    pushFlowChanged();
-    void runPickup(createRealPickupDeps(repoKey), { repoDir: repoKey, issue, loopName, pickup, wipeConflict })
-      .then((result) => {
-        if (pickupInFlight?.repoKey === repoKey) pickupInFlight = null;
-        audit.recordCommand(repoKey, 'pickup', `pickup #${issue}`, result.ok ? 0 : 1);
-        // The pickup is fire-and-forget: the operator may have terminated or navigated the flow off this
-        // step while it ran. A stale result must not drive a turn, prompt a wipe, or roll back a step the
-        // flow already left (§26.9) — otherwise a terminated flow gets a work prompt injected against it.
-        const live = flow.state(repoKey);
-        const action = decidePickupAction(result, live.status === 'in_progress' && live.stepName === stepId);
-        switch (action.kind) {
-          case 'stale':
-            return;
-          case 'work': {
-            pushFlowChanged();
-            // §26.3 / L2 — bootstrap done; drive the work-{phase} turn. The phase is the one whose
-            // entry_status the freshly-written state.yaml now sits at (the bound def's first phase). §26 D42a
-            // (Q3) — like every other loop-step entry, the first work turn is preceded by an actor-boundary
-            // /clear (§26.3/D46) so the loop starts from a clean agent context.
-            const phase = def.phases.find((p) => p.entryStatus === action.status)?.id ?? def.phases[0]?.id;
-            if (phase) startWorkTurn(repoKey, loopName, phase, CLEAR_PREAMBLE);
-            return;
-          }
-          case 'conflict':
-            // §26.9 wipe-and-retry — the branch already exists and NOTHING destructive was done. Keep the
-            // flow on the loop step and ask the operator to confirm the (destructive, outward-facing) wipe;
-            // the answer returns on flow:resolveBootstrapConflict.
-            pendingConflict.set(repoKey, job);
-            send(CH.flowOnBootstrapConflict, { sessionId: SESSION_ID, branch: action.branch, repoKey });
-            return;
-          case 'revert':
-            // §26.9 — hard failure (dirty tree / unresolvable base / …). NEVER leave the flow stranded on
-            // the half-entered loop step: roll it back one step (Option C) and surface the reason in a
-            // blocking error dialog (CLAUDE.md — a critical-path failure the operator cannot see or fix by
-            // clicking must never be swallowed).
-            flow.revertStep(repoKey, stepId);
-            pushFlowChanged();
-            send(CH.flowOnBootstrapError, { sessionId: SESSION_ID, repoKey, step: stepId, reason: action.reason });
-            return;
-        }
-      });
-  };
-
-  const runPickupForStep = (step: FlowStepDef, inputs: Record<string, string>): void => {
-    const repoKey = activeFlowEntryOccurrence?.repoKey ?? null;
-    if (!repoKey || step.kind !== 'loop' || !step.loop) return;
-    const def = parseLoopDef(repoKey, step.loop);
-    if (!def?.pickup) return; // no pickup_contract → nothing to bootstrap from
-    const ticketInput = (step.inputs ?? []).find((i) => i.type === 'github-ticket');
-    const raw = ticketInput ? inputs[ticketInput.name] : undefined;
-    const issue = raw && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : null;
-    if (issue === null) return; // cannot bootstrap without a resolved github-ticket issue number
-    firePickup({ repoKey, stepId: step.id, issue, loopName: step.loop, def, pickup: def.pickup }, false);
-  };
-
-  // §26.9 — the operator's answer to a bootstrap conflict. `wipe` re-fires the SAME job with the wipe
-  // enabled; declining rolls the flow back one step (the flow was held on the loop step while the confirm
-  // was up). A stale answer (nothing pending) is inert.
-  const resolveBootstrapConflict = (repoKey: string, wipe: boolean): void => {
-    const job = pendingConflict.get(repoKey);
-    if (!job) return;
-    pendingConflict.delete(repoKey);
-    if (wipe) {
-      firePickup(job, true);
-      return;
-    }
-    flow.revertStep(repoKey, job.stepId);
-    pushFlowChanged();
-  };
-
-  // §26 D42a — entering a loop step with NO `bootstrap: pickup` RESUMES the existing run under the step's
-  // loop (`agent-loop resume --loop <new>`): rebind state.yaml to the new loop (fresh internal state, but
-  // the same PR/branch/issues carried), then drive its first work turn behind an actor-boundary /clear
-  // (§26.3/D46). Decision in loopRebind.ts; the "nothing to resume" outcomes are audited no-ops (a loop
-  // step can be display-only), and only a persist failure mid-rebind is surfaced.
-  const resumeLoopForStep = (step: FlowStepDef): void => {
-    const repoKey = activeFlowEntryOccurrence?.repoKey ?? null;
-    if (!repoKey || step.kind !== 'loop' || !step.loop) return;
-    const prior = parseAgentLoopState(repoKey);
-    const plan = planStepResume(
-      prior && { pr: prior.pr, branch: prior.branch, linkedIssues: prior.linkedIssues, iteration: prior.iteration },
-      step.loop,
-      parseLoopDef(repoKey, step.loop),
-    );
-    if (!plan.ok) {
-      // Nothing to resume (no def, no prior run, or a phase-less def). Not a blocking error: a loop step
-      // can legitimately be display-only (its state.yaml mirror still renders), and the flow stays
-      // recoverable via Terminate/Restart. Record why so the no-op leaves a trace (§25), never silent.
-      audit.recordCommand(repoKey, 'resume', `loop step not resumed: ${plan.reason}`, 1);
-      return;
-    }
-    try {
-      writeLoopState(repoKey, plan.write);
-    } catch (e) {
-      // A persist failure DID interrupt a rebind that was going to run — surface it (the state on disk may
-      // be half-written) so the operator can retry rather than sit on a silently-failed transition.
-      send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason: `could not persist the loop rebind: ${String(e)}` });
-      return;
-    }
-    startWorkTurn(repoKey, step.loop, plan.workPhase, CLEAR_PREAMBLE);
-  };
-
-  // §18.6/§19.3: a manual step's only automatic entry action is injecting its `skill`, refused over a
-  // busy shell — a live OSC-133 command span means not at a ready prompt. A `bootstrap: pickup` loop
-  // step runs in-app pickup instead (§26.9); a non-pickup loop step RESUMES the existing run (§26 D42a).
-  // Must be built after the injector + tracker exist.
+  // §18.6/§19.3: a manual step's only automatic entry action is injecting its `skill`, refused over a busy
+  // shell — a live OSC-133 command span means not at a ready prompt. A loop step binds the §27 engine via the
+  // preparer (positions 2/4/5/6) then the dispatch (positions 7/8). Must be built after the injector + tracker.
   let appBootstrapCoordinator: AppLoopBootstrapCoordinator | null = null;
+  // Resolve the bound def, then REFUSE (with the right operator-facing surface) or
+  // READY (optionally carrying AC 5's migration notice). The order lives in createLoopBindingPreparer; the
+  // effects are wired here to the real resolver, engine, IPC and flow machine (CLAUDE.md injection-seam).
+  const prepareLoopBinding = createLoopBindingPreparer({
+    resolveDef: (step) => {
+      const t = activeFlowEntryOccurrence;
+      if (!t || step.loop === undefined) return { ok: false, reason: 'this loop step names no loop to run' };
+      return loopBindingResolve(t.repoKey, step.id, step.loop);
+    },
+    canEnterWork: () => appEngine.canEnter(),
+    // Position 2 — an unresolved def keeps the surviving app-namespace step (reverting would be an AC 2
+    // change), so surface the reason on the per-step loop-error path and dispatch nothing.
+    refuseUnresolved: (reason) => loopMessages.post('error', reason),
+    // Positions 4/5 — surface the durable bootstrap error, then DEFER an identity-guarded revert + push. The
+    // entry action fires inside advance's `enter(view())`, whose reply view was captured at the entered step;
+    // a synchronous revert's push would be overwritten by that stale reply, so the revert rides a later tick
+    // (mirrors the coordinator's naturally-async rollbackStep guard — entryToken + status + step + issue).
+    refuseAndRevert: createRefuseAndRevert({
+      activeOccurrence: () =>
+        activeFlowEntryOccurrence
+          ? { repoKey: activeFlowEntryOccurrence.repoKey, token: activeFlowEntryOccurrence.token }
+          : null,
+      entryToken: (repoKey) => currentFlowEntryTokens.get(repoKey),
+      identity: (repoKey) => {
+        const s = flow.state(repoKey);
+        return { step: s.stepName, status: s.status, issue: s.refs?.ticket ?? null };
+      },
+      emitError: (repoKey, step, reason) => send(CH.flowOnBootstrapError, { sessionId: SESSION_ID, repoKey, step, reason }),
+      revert: (repoKey, step) => lifecycle.rollbackStep(repoKey, step),
+      push: () => pushFlowChanged(),
+      defer: (fn) => setImmediate(fn),
+    }),
+    // Position 6 — AC 5's def migration, only when the binding resolved from the app-bundled tier and the
+    // operator tier exists; the copy is best-effort and returns its one-shot notice (or null).
+    migrateIfBundled: (step, resolved) => migrateBundledLoopDefOnEntry(step, resolved, resolveAppLoopDefTiers(iconLoc)),
+  });
   const flowEntryActions = createFlowEntryActions({
     isShellBusy: () => tracker.summaries().some((s) => s.running),
     inject: (text) => inject(text, { submit: false }),
-    runPickup: runPickupForStep,
-    resumeLoop: resumeLoopForStep,
-    // §27.15/§27.3 — an app-namespace step binds the §27 engine: start its work turn (run the declared
-    // boundary, inject the work prompt once when injectable), NEVER a §26 run. The engine no-ops when the
-    // def fails to resolve — the run-less/failure view (deriveAppLoopView) is the operator's surface then.
+    prepareLoopBinding,
+    // AC 10 — dispatch a READY binding. The coordinator injects the step's `skill`
+    // (submitted, §19.3-refused on a busy shell) strictly BEFORE the engine boundary on BOTH routes: a
+    // no-`pickup` def defers the accepted turn and chains the boundary off the skill's submit; a `pickup` def
+    // injects after the bootstrap's work entry. So the seam only forwards the collapsed skill line on the job
+    // (CWE-74). The `!resolved.ok`/no-coordinator arm is a defensive direct entry the preparer's position 2
+    // has already made unreachable on the live path.
     enterAppLoop: (step) => {
       const t = activeFlowEntryOccurrence;
-      if (!t || !step.loop) return;
-      const resolved = resolveLoopDefV2(step.loop, appDefContext(t.repoKey));
+      if (!t || step.loop === undefined) return;
+      const resolved = observedResolveDef(t.repoKey, step.loop);
       const issue = flow.state(t.repoKey).refs?.ticket ?? null;
+      // §28.4 D1 — which impl-slice this entry is for; the engine keys the result artifact off it so a
+      // loop-back re-entered RED writes `red-result.slice-N.json` fresh instead of resuming slice 1's product.
+      const slice = flow.currentSlice(t.repoKey);
       if (!resolved.ok || appBootstrapCoordinator === null) {
-        appEngine.enter(t.repoKey, step.loop, step.id, t.entry);
+        appEngine.enter(t.repoKey, step.loop, step.id, t.entry, { slice });
         armAppTurnDoneWatch(t.repoKey);
         return;
       }
@@ -1025,10 +878,9 @@ async function createWindow(): Promise<void> {
         entryToken: t.token,
         entry: t.entry,
         issue,
-        bootstrap:
-          resolved.def.pickup === null
-            ? null
-            : toAppLoopBootstrapSpec(resolved.def.origin, resolved.def.pickup),
+        slice,
+        bootstrap: jobBootstrapFor(resolved.def.pickup, flow.state(t.repoKey).refs),
+        ...(step.skill ? { skill: injectableSkill(step.skill) } : {}),
       });
     },
   });
@@ -1056,58 +908,155 @@ async function createWindow(): Promise<void> {
     recordCost: (repoDir, cost) => audit.recordAppCost(repoDir, cost),
   });
   const disposeCostSampleTimers = (): void => {
-    for (const armed of costSampleTimers.values()) clearTimeout(armed);
-    costSampleTimers.clear();
+    // Retire in-flight drains too, so they cannot record or re-arm after the window closes.
+    for (const repoKey of costSampleTimers.keys()) appCostMeter.pushWindow(repoKey, null, null);
   };
   const appLoopCostReadout = (repoKey: string): string | null => {
     const cost = appCostMeter.current(repoKey);
     return cost === null ? null : formatCost(cost);
   };
+  // §18.7.3 — the one authoritative flow-definition resolver every in-process consumer shares (via
+  // resolveActiveDefinition), so none can resolve a different flow from another (the shared-semantics /
+  // "parallel copies that agree today" rule). Its seams and the AC9 begun-run binding live in runResolver.ts,
+  // the one factory the integration tests drive too.
+  const resolveRun = createRunResolver(flowGlobalDir, resolveAppLoopDefTiers(iconLoc));
+  const resolveActiveDefinition = (repoKey: string): FlowLoad => resolveRun(repoKey).load;
+  // §18.7.4 AC11 — the one cross-process worktree lock that both flow:start and the active-flow write take.
+  const worktreeLock = createWorktreeLock({ lockRoot: worktreeLockRoot(flowGlobalDir) });
+  const activeFlowGate = createActiveFlowGate(worktreeLock);
+  const heldRunRecovery = createHeldRunRecovery({
+    lock: worktreeLock,
+    ...realHeldRunRecoveryDeps(flowGlobalDir, resolveAppLoopDefTiers(iconLoc)),
+    terminate: (repoKey) => terminateWithReviewers(flow, repoKey, (key) => removeRunReviewers(key)),
+    selectIfUnlocked,
+  });
+
   const flow = createFlowManager({
     globalDir: flowGlobalDir,
+    loadDefinition: (repoKey) => resolveRun(repoKey),
     onEnterStep: (step, inputs) => flowEntryActions(step, inputs),
-    readLoopState: (repoKey) => parseAgentLoopState(repoKey),
-    readLoopDef: (repoKey, name) => parseLoopDef(repoKey, name),
-    // §26.10 — the display-only cost readout for the strip: format the last-recorded cost from the
-    // orchestrator-owned extension (loopStateReader), or null before any iteration recorded one.
-    readLoopCost: (repoKey) => {
-      const c = readLoopExtension(repoKey).cost;
-      return c ? formatCost(c) : null;
-    },
     // §27.15 — the §27 (app-namespace) loop-view provider: resolve the bound app-def across the operator
     // and app-bundled tiers and produce its whole run-less/failure view. Tier roots are chosen by the
     // parsed namespace, never derived from repo content; the loop name is held to a safe segment inside
     // the resolver before any tier root is joined.
     readAppLoopView: (repoKey, name) =>
-      provideAppLoopView(
-        appEngine,
-        name,
-        {
-          tiers: { operator: userConfigLoopsV2Dir(), appBundled: resolveExampleLoopsV2Dir(iconLoc) },
-          repoDir: repoKey,
-        },
-        appLoopCostReadout(repoKey),
-      ),
+      provideAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor, (n) => observedResolveDef(repoKey, n), appLoopCostReadout(repoKey)),
+    gateAccepted: isGateAccepted,
     pushCostWindow: (repoKey, loop, startedAt) => appCostMeter.pushWindow(repoKey, loop, startedAt),
   });
 
+  const tokenMeter = createTokenMeter({
+    auditRoot: auditRootDir(flowGlobalDir),
+    logRoots: { claudeConfigRoot: userConfigRoot(), codexHome: codexHome() },
+    schedule: {
+      start(refresh) {
+        const timer = setInterval(() => void refresh(), TOKEN_REFRESH_MS);
+        return () => clearInterval(timer);
+      },
+    },
+    showing: uiSettings.get().showTokenCounts,
+    now: () => Date.now(),
+    changed: pushFlowChanged,
+  });
+  win.once('closed', () => tokenMeter.dispose());
   // Flow audit record (§25): observe-only, best-effort — records each run's lifecycle to
-  // ~/.agent-terminal/audit/<repo>/<flow>_<ts>.yaml. Never throws into the flow path.
+  // <app-state home>/.agent-terminal/audit/<repo>/<flow>_<ts>.yaml. The audit tree hangs off the SAME
+  // app-state home as the global flow.yaml (flowGlobalDir, APP_HOME_DIR-overridable), never a second
+  // home literal. Never throws into the flow path.
   const audit = createAuditRecorder({
-    root: auditRootDir(os.homedir()),
+    root: auditRootDir(flowGlobalDir),
     now: () => new Date(),
     flowName: (repoKey) => {
-      const load = loadFlowDefinitionLocalFirst(repoKey, flowGlobalDir);
+      const load = resolveActiveDefinition(repoKey);
       return load.ok ? load.definition.name : null;
     },
+    countsAtClose: (run, step, closedAt) => tokenMeter.countsAtClose(run, step, closedAt),
   });
+  const sessionAudit = createMcpSessionAudit({ sessions: sessionTurns, audit, repo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot) });
+  const agentHosting = createAgentHosting({
+    terminalRepo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot),
+    currentRun: (repoKey) => readCurrentAuditRun(auditRootDir(flowGlobalDir), repoKey),
+    hostedAgent: () => sessionAgent(tracker.summaries(), foregroundProgram()),
+    record: (repoKey, agent) => audit.recordHostedAgent(repoKey, agent),
+  });
+  // Deferred past the OSC parse and the transition; the sample still blocks the main process while `ps` runs, until the
+  // run has recorded every agent.
+  const sampleHostedAgent = (): void => void setImmediate(() => agentHosting.sample());
+  tracker.onChange(sampleHostedAgent);
+  const recordTransitionAndSample: AuditRecorder['recordTransition'] = (...args) => {
+    audit.recordTransition(...args);
+    sampleHostedAgent();
+  };
+  const recordFlowTransition = composeRecordFlowTransition({ recordTransition: recordTransitionAndSample }, autoGate);
 
-  // TODO(dylanb): §27.12 — after a relaunch this map is empty, so appGateGithub's verifyBootstrap takes its
-  // `bootstrap === null` early return and the gate's PR-identity check is silently skipped. The persisted
-  // document (readAppLoopBootstrap) cannot simply seed it: resolveAppGateRefs lets a bootstrap OVERRIDE the
-  // flow's own refs, and that document is repo-scoped rather than step-scoped, so a stale one retargets
-  // `gh pr ready` at another PR. Closing this needs the persisted identity bound to the step it bootstrapped.
-  const trustedAppBootstraps = new Map<string, AppLoopBootstrap>();
+  const trustedAppBootstraps = createTrustedPickups({
+    currentRun: inProgressRunIdentity,
+    persistFailed: (repoDir, reason) => {
+      audit.recordCommand(repoDir, 'pickup', `§27 pickup could not be saved for a relaunch: ${reason}`, 1);
+      loopMessages.post('error', `The run's pull request could not be saved, so a relaunch will not know it: ${reason}`);
+    },
+    forgetFailed: (repoDir, reason) => {
+      audit.recordCommand(repoDir, 'pickup', `§27 a forgotten run pickup could not be removed: ${reason}`, 1);
+      loopMessages.post('error', `The run's saved pull request could not be removed, so a relaunch could trust it again: ${reason}. Remove ${runPickupRel()}.`);
+    },
+  });
+  // §27.10 — bootstrap.yaml outlives its run, so once a run begins or ends in this process the persisted record
+  // describes an earlier run until this run's own pickup is accepted; only a run resumed across a relaunch reads it.
+  const pickupRecordPredatesRun = new Set<string>();
+  // §27.13
+  const runsBegunHere = new Set<string>();
+  /** The first pickup step the flow has reached, or null when its flow does not load or has reached none. */
+  const reachedPickup = (repoKey: string): ReachedPickupStep<PickupV2> => {
+    const load = resolveActiveDefinition(repoKey);
+    if (!load.ok) return null;
+    return reachedPickupStep(load.definition.steps, flow.state(repoKey).position, (step: FlowStepDef): PickupV2 | null => {
+      if (step.kind !== 'loop' || step.loop === undefined) return null;
+      const resolved = observedResolveDef(repoKey, step.loop);
+      return resolved.ok ? resolved.def.pickup : null;
+    }, flow.state(repoKey).stepRuns);
+  };
+  const adoptingPickupStep = (repoKey: string): boolean => {
+    const reached = reachedPickup(repoKey);
+    return reached !== null && isAdoptPickup(reached.contract);
+  };
+  const pickupHeldRun = (repoKey: string): HeldPickupRun | null => {
+    const run = inProgressRunIdentity(repoKey);
+    if (run === null || trustedAppBootstraps.get(repoKey) !== undefined) return null;
+    const view = flow.state(repoKey);
+    const reached = reachedPickup(repoKey);
+    const adopting = reached !== null && isAdoptPickup(reached.contract);
+    const held = awaitingPickupConfirm({
+      run,
+      pickupInFlight: pickupInFlight?.repoKey === repoKey,
+      pickupStep: reached?.at ?? 'none',
+      runBegunHere: runsBegunHere.has(repoKey),
+      flowRefs: { ticket: view.refs?.ticket ?? null, pr: view.refs?.pr ?? null },
+      bootstrapRecord: readPickupRecord(repoKey),
+      ...(adopting ? { adopting: true as const } : {}),
+    });
+    if (held === null || reached === null) return null;
+    return { run: held, initialStatus: isAdoptPickup(reached.contract) ? null : reached.contract.initialStatus };
+  };
+  const pickupConfirmations = createRunPickupConfirmations({
+    heldRun: pickupHeldRun,
+    evidence: (repoKey) => {
+      const branch = currentGitBranch(repoKey);
+      const refs = flow.state(repoKey).refs;
+      return {
+        branch: branch.ok ? branch.branch : null,
+        flowTicket: refs?.ticket ?? null,
+        bootstrapRecord: readPickupRecord(repoKey),
+        ...(adoptingPickupStep(repoKey) ? { adopting: { pr: refs?.pr ?? null, startedAt: inProgressRunIdentity(repoKey)?.startedAt ?? null } } : {}),
+      };
+    },
+    lookup: (repoKey) => createRealPullRequestLookup(repoKey, adoptingPickupStep(repoKey) ? 'ignore' : 'refuse'),
+    trust: (repoKey, pickup) => {
+      trustedAppBootstraps.set(repoKey, pickup);
+      pickupRecordPredatesRun.delete(repoKey);
+    },
+    changed: () => pushFlowChanged(),
+  });
+  const pickupHoldRefusal = (repoKey: string): string | null => (pickupConfirmations.held(repoKey) ? PICKUP_CONFIRM_FIRST : null);
   const appBootstrapSessions = new Map<string, AppLoopBootstrapSession>();
   const appBootstrapSession = (repoDir: string): AppLoopBootstrapSession => {
     const existing = appBootstrapSessions.get(repoDir);
@@ -1120,6 +1069,20 @@ async function createWindow(): Promise<void> {
     });
     appBootstrapSessions.set(repoDir, session);
     return session;
+  };
+  const adoptionDepsByRepo = new Map<string, AdoptionStartDeps>();
+  const adoptionDeps = (repoDir: string): AdoptionStartDeps => {
+    const existing = adoptionDepsByRepo.get(repoDir);
+    if (existing !== undefined) return existing;
+    const deps: AdoptionStartDeps = {
+      git: createRealAdoptionGit(repoDir),
+      github: createRealAdoptionGitHub(repoDir),
+      prepareRecord: (intent) => writeAdoptedPickupIntent(repoDir, intent),
+      writeRecord: (pickup) => writeAdoptedPickup(repoDir, pickup),
+      clearRecord: () => clearAppLoopBootstrap(repoDir),
+    };
+    adoptionDepsByRepo.set(repoDir, deps);
+    return deps;
   };
   appBootstrapCoordinator = createAppLoopBootstrapCoordinator({
     run: async (repoDir, request) => {
@@ -1136,52 +1099,95 @@ async function createWindow(): Promise<void> {
         pushFlowChanged();
       }
     },
-    compensateBootstrap: (job, ownership) =>
-      appBootstrapSession(job.repoDir).compensate(ownership),
+    adopt: async (repoDir, pr, pick) => {
+      pickupInFlight = { repoKey: repoDir, issue: pr, wipe: false };
+      pushFlowChanged();
+      try {
+        const run = inProgressRunIdentity(repoDir);
+        if (run === null) return { ok: false, kind: 'error', error: 'adopting a pull request needs a run in progress' };
+        return await runAdoptionStart(adoptionDeps(repoDir), { pr, startedAt: run.startedAt, ...(pick === undefined ? {} : { pick }) });
+      } finally {
+        if (pickupInFlight?.repoKey === repoDir) pickupInFlight = null;
+        pushFlowChanged();
+      }
+    },
+    compensateBootstrap: (job, ownership) => {
+      switch (ownership.kind) {
+        case 'adopted':
+          return compensateAdoption(adoptionDeps(job.repoDir), ownership);
+        case 'opened':
+          return appBootstrapSession(job.repoDir).compensate(ownership);
+        default:
+          return ownership satisfies never;
+      }
+    },
     finalizeBootstrap: (job, identity) => {
-      if (job.issue === null || job.bootstrap === null) return Promise.resolve();
+      if (job.issue === null || job.bootstrap === null || isAdoptPickup(job.bootstrap)) return Promise.resolve();
       return appBootstrapSession(job.repoDir).finalize(
         { issue: job.issue, spec: job.bootstrap },
         identity,
       );
     },
-    hasBootstrapForJob: (job) => {
-      const trusted = trustedAppBootstraps.get(job.repoDir);
-      return trusted?.issue === job.issue;
-    },
+    hasBootstrapForJob: (job) => trustedPickupServesJob(job, trustedAppBootstraps.get(job.repoDir)),
     isCurrentJob: (job) => {
       const current = flow.state(job.repoDir);
       return (
         currentFlowEntryTokens.get(job.repoDir) === job.entryToken &&
         current.status === 'in_progress' &&
         current.stepName === job.stepId &&
-        (current.refs?.ticket ?? null) === job.issue
+        jobMatchesFlowRefs(job, current.refs)
       );
     },
     canEnterWork: () => appEngine.canEnter(),
-    acceptBootstrap: (job, identity) =>
-      trustedAppBootstraps.set(job.repoDir, identity),
+    acceptBootstrap: (job, identity) => {
+      trustedAppBootstraps.set(job.repoDir, identity);
+      pickupRecordPredatesRun.delete(job.repoDir);
+      if (isAdoptedPickup(identity)) audit.recordTicket(job.repoDir, identity.primary);
+    },
     rollbackStep: (job) => {
       const current = flow.state(job.repoDir);
       if (
         currentFlowEntryTokens.get(job.repoDir) !== job.entryToken ||
         current.status !== 'in_progress' ||
         current.stepName !== job.stepId ||
-        (current.refs?.ticket ?? null) !== job.issue
+        !jobMatchesFlowRefs(job, current.refs)
       ) {
         return false;
       }
-      flow.revertStep(job.repoDir, job.stepId);
+      lifecycle.rollbackStep(job.repoDir, job.stepId);
       pushFlowChanged();
       return true;
     },
-    enterWork: (repoDir, loopName, stepId, entry) => {
-      const result = appEngine.enter(repoDir, loopName, stepId, entry);
+    enterWork: (repoDir, loopName, stepId, entry, deferRequest, slice) => {
+      // With `deferRequest` the engine ACCEPTS the turn (occupying the runner) without requesting it;
+      // the coordinator fires `triggerWork` off the skill injection's completion so the boundary preamble is
+      // written strictly after the skill's submit (CWE-74). Non-deferred, the turn requests now.
+      const result = appEngine.enter(repoDir, loopName, stepId, entry, { deferRequest, ...(slice !== undefined ? { slice } : {}) });
       if (result === 'entered') {
         armAppTurnDoneWatch(repoDir);
         pushFlowChanged();
       }
       return result;
+    },
+    // Inject the collapsed skill line submitted, signalling completion once its submit `\r` is written
+    // so the deferred work turn can chain strictly after it.
+    inject: (text, onComplete) => inject(text, { submit: true, onComplete }),
+    // §19.3 — a live OSC-133 command span means the shell is not at a ready prompt.
+    isShellBusy: () => tracker.summaries().some((s) => s.running),
+    // The coordinator's async busy-shell refusal is not an error (the work turn runs
+    // fine); stash it on the main-side carrier so it rides the next `flow:state` response for the repo.
+    emitNotice: ({ repoDir, notice }) => {
+      pendingNotices.post(repoDir, notice);
+      pushFlowChanged();
+    },
+    // Request the turn deferred by `enterWork(…, true)`, and abandon one never triggered.
+    triggerWork: () => appEngine.triggerDeferredTurn(),
+    cancelWork: () => appEngine.cancelDeferredTurn(),
+    // CWE-755 — the deadline the deferred turn's skill injection must signal completion within, or the
+    // coordinator reverts rather than leave the runner occupied by a turn never requested.
+    armDeferDeadline: (onLapse) => {
+      const timer = setTimeout(onLapse, DEFER_DEADLINE_MS);
+      return () => clearTimeout(timer);
     },
     emitError: ({ repoDir, stepId, reason }) =>
       send(CH.flowOnBootstrapError, {
@@ -1197,6 +1203,15 @@ async function createWindow(): Promise<void> {
         step: stepId,
         ...conflict,
       }),
+    emitTicketChoice: ({ repoDir, stepId, pr, choiceId, tickets }) =>
+      send(CH.flowOnAdoptTicketChoice, {
+        sessionId: SESSION_ID,
+        repoKey: repoDir,
+        step: stepId,
+        pr,
+        choiceId,
+        tickets: tickets.map((t) => ({ repo: t.repo, number: t.number })),
+      }),
     audit: (repoDir, kind, stepId, detail) =>
       audit.recordCommand(
         repoDir,
@@ -1208,58 +1223,48 @@ async function createWindow(): Promise<void> {
 
   // §24.2.3 T7 — resolve a ticket/PR's title/body/url for the popout, best-effort via `gh`, cached.
   const githubRefs = createGithubRefs();
-
-  // T2 (§24.2.3): watch a loop repo's state.yaml so a hand-edit re-pushes over the EXISTING
-  // flow:onStateChanged seam (§24.2.2 S5) — no new plumbing. One watcher per repo, established
-  // lazily; since the strip just re-pulls, duplicate file events are harmless.
-  const loopWatchers = new Map<string, () => void>();
-  // T4 (§24.2.3): the raise/dedup decision lives in loopNotifier (unit-tested); only the untestable
-  // Electron Notification surface is created here.
-  const loopNotifier = createLoopNotifier({
-    isFocused: () => !win.isDestroyed() && win.isFocused(),
-    onFocusChanged: (listener) => {
-      win.on('blur', listener);
-      win.on('focus', listener);
-    },
-    focusWindow: () => {
-      if (win.isDestroyed()) return;
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    },
-    reveal: () => send(CH.flowRevealLoop, { sessionId: SESSION_ID }),
-    // A refused raise is indistinguishable from one never attempted unless it is recorded: macOS denies
-    // an unsigned bundle outright (UNErrorDomain 1), which silently disabled this surface for its whole life.
-    notify: ({ title, body, repoKey, onActivate }) => {
-      if (!Notification.isSupported()) {
-        audit.recordNotifyFailed(repoKey, 'the platform supports no notifications');
-        return () => {};
-      }
-      const notification = new Notification({ title, body });
-      notification.on('click', onActivate);
-      notification.on('failed', (_event, error) => audit.recordNotifyFailed(repoKey, String(error)));
-      notification.show();
-      return () => notification.close();
-    },
+  const statusFlow = createFlowManager({
+    globalDir: flowGlobalDir,
+    loadDefinition: repoKey => resolveRun(repoKey),
+    readAppLoopView: (repoKey, name) => observeAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor),
+    gateAccepted: isGateAccepted,
   });
+  const controllerStatus = createControllerStatus({
+    current: () => {
+      const repoKey = cwdTracker.repoKey() ?? resolveRepoKey(launchRoot);
+      const load = resolveActiveDefinition(repoKey);
+      return { repoKey, flowName: load.ok ? load.definition.name : null, view: statusFlow.state(repoKey), activity: waitingDetector.current(), loopMessage: loopMessages.current() };
+    },
+    refTitle: async (repoKey, kind, number) => (await createGithubRefs()(repoKey, kind, number))?.title ?? null,
+    branch: repoKey => readBranchLabel(repoKey),
+  }, { branchRefreshMs: config.branchRefreshMs });
+  controllerStatus.subscribe(work => {
+    currentWork = work;
+    for (const listener of statusListeners) listener(work);
+  });
+  refreshControllerStatus = () => controllerStatus.refresh();
+  const stopStatusCwd = cwdTracker.onChange(() => controllerStatus.refresh());
+  const statusTimer = setInterval(() => controllerStatus.refresh(), 250);
+  controllerStatus.refresh();
+  win.once('closed', () => {
+    clearInterval(statusTimer);
+    stopStatusCwd();
+    controllerStatus.dispose();
+    statusListeners.clear();
+  });
+
+
   const trackLoop = (repoKey: string, view: FlowStateView): FlowStateView => {
-    // Watch state.yaml whenever it feeds the view — the loop mirror (loop steps) OR the cross-step
-    // refs (§24.2.3 T7, e.g. a PR appearing on a manual step) — so either updates live (§24.2.2 S5).
-    // Only cache a watcher that actually attached: refs can show a typed-input ticket before the
-    // .agent-loop dir exists, and caching a failed attempt would block re-attaching once it appears.
-    if ((view.loop || view.refs) && !loopWatchers.has(repoKey)) {
-      const unwatch = watchAgentLoopState(repoKey, pushFlowChanged);
-      if (unwatch) loopWatchers.set(repoKey, unwatch);
-    }
     loopNotifier.observe(repoKey, view);
-    // §25.5: every view computation (including the state.yaml-watch re-pull) observes the loop mirror,
-    // so an external `agent-loop` advance is recorded as well as one fired from the strip.
+    // §25.5: every view computation observes the loop mirror, so a §27 loop advance is recorded whether it
+    // was fired from the strip or reconstructed on a state re-pull.
     audit.recordLoop(repoKey, view.loop ?? null);
-    return view;
+    return tokenMeter.withTokens(repoKey, view);
   };
   // todoTemplate:instantiate (§6/§4.1): add a named template's items to the repo's todo list; a
   // missing flow/template is a no-op returning the unchanged list.
   const instantiateTemplate = (repoKey: string, ref: string): ReturnType<typeof todoStore.list> => {
-    const load = loadFlowDefinitionLocalFirst(repoKey, flowGlobalDir);
+    const load = resolveActiveDefinition(repoKey);
     if (!load.ok) return todoStore.list(repoKey);
     const md = loadTodoTemplateFile(todoTemplatesDir(load.flowDir), ref);
     if (md === null) return todoStore.list(repoKey);
@@ -1275,42 +1280,62 @@ async function createWindow(): Promise<void> {
     return list;
   };
 
-  // §26 — the live "what the loop mechanics are doing now" descriptor, derived fresh on every view so a
-  // spinner phrase is never stale. Scoped to the repo the view is for.
+  // §27.10 — the live "what the loop mechanics are doing now" descriptor, derived fresh on every view so a
+  // spinner phrase is never stale. Scoped to the repo the view is for. Only the surviving bootstrap (pickup)
+  // phrase remains; the retired engine's turn-phase arm is gone.
   const loopActivityFor = (repoKey: string): LoopActivity | null =>
     deriveLoopActivity({
       pickup: pickupInFlight?.repoKey === repoKey ? { issue: pickupInFlight.issue, wipe: pickupInFlight.wipe } : null,
-      turn:
-        activeTurn?.repoDir === repoKey && turnRunner.state() === 'in-flight'
-          ? { kind: activeTurn.kind, injected: turnPromptInjected }
-          : null,
     });
 
   const withDerived = (repoKey: string, view: FlowStateView): FlowStateView => {
-    const base = deriveFlowView(view, todoStore.list(repoKey), agentActivity);
+    const base = deriveFlowView(view, todoStore.list(repoKey), windowStatus.shown());
     const activity = loopActivityFor(repoKey);
-    return activity ? { ...base, loopActivity: activity } : base;
+    const pickupConfirm = pickupConfirmations.view(repoKey);
+    return {
+      ...base,
+      ...reviewerRecovery.retryView(repoKey),
+      ...(activity ? { loopActivity: activity } : {}),
+      ...(pickupConfirm !== undefined ? { pickupConfirm } : {}),
+    };
   };
 
-  terminateFlowLifecycle = (repoKey) => {
-    const after = flow.terminate(repoKey);
-    currentFlowEntryTokens.delete(repoKey);
-    trustedAppBootstraps.delete(repoKey);
-    audit.recordTerminate(repoKey);
-    todoStore.clear(repoKey);
-    store.clear();
-    send(CH.monitorCleared, { sessionId: SESSION_ID });
-    pushFlowChanged();
-    return trackLoop(repoKey, withDerived(repoKey, after));
-  };
+  lifecycle = createFlowLifecycle({
+    lock: worktreeLock,
+    flow,
+    recovery: heldRunRecovery,
+    pendingNotices,
+    loopTurnActive: (repoKey) => appEngine.activeRepoDir() === repoKey,
+    forgetRunEntry: (repoKey) => {
+      currentFlowEntryTokens.delete(repoKey);
+      trustedAppBootstraps.delete(repoKey);
+      pickupRecordPredatesRun.add(repoKey);
+    },
+    endRun: composeLifecycleEndRun(autoGate),
+    removeReviewers: (repoKey) => removeRunReviewers(repoKey),
+    recordTerminate: (repoKey) => { void recordHumanPrompts(); audit.recordTerminate(repoKey); },
+    recordRollback: (repoKey, before, after) => recordTransitionAndSample(repoKey, 'rollback', before, after),
+    releaseLoopTurn: (repoKey) => appEngine.releaseStalledTurn(repoKey),
+    clearTodos: (repoKey) => todoStore.clear(repoKey),
+    clearSliceBrief: (repoKey) => clearSliceBrief(repoKey),
+    clearMonitor: () => {
+      store.clear();
+      send(CH.monitorCleared, { sessionId: SESSION_ID });
+    },
+    flowChanged: pushFlowChanged,
+    presentView: (repoKey, view) => trackLoop(repoKey, withDerived(repoKey, view)),
+  });
 
-  const withoutTrustedBootstrap = <T>(repoKey: string, transition: () => T): T => {
-    const previous = trustedAppBootstraps.get(repoKey);
-    trustedAppBootstraps.delete(repoKey);
+  const beginRunHere = <T>(repoKey: string, transition: () => T): T => {
+    const predated = pickupRecordPredatesRun.has(repoKey);
+    const begunHere = runsBegunHere.has(repoKey);
+    pickupRecordPredatesRun.add(repoKey);
+    runsBegunHere.add(repoKey);
     try {
       return transition();
     } catch (e) {
-      if (previous !== undefined) trustedAppBootstraps.set(repoKey, previous);
+      if (!predated) pickupRecordPredatesRun.delete(repoKey);
+      if (!begunHere) runsBegunHere.delete(repoKey);
       throw e;
     }
   };
@@ -1319,10 +1344,10 @@ async function createWindow(): Promise<void> {
   // mutation inside the bootstrap-attribution window (inTransition), record, then re-derive. Shared by
   // the start/restart/undo handlers, which differ only by kind and mutation; advance/provideInput keep
   // their own bodies because their readiness/notice handling diverges.
-  const recordedTransition = (repoKey: string, kind: TransitionKind, mutate: () => FlowStateView): FlowStateView => {
+  const recordedTransition = (repoKey: string, kind: Exclude<TransitionKind, 'rollback'>, mutate: () => FlowStateView): FlowStateView => {
     const before = flow.state(repoKey);
     const after = inTransition(repoKey, appLoopEntryFor(kind), mutate);
-    audit.recordTransition(repoKey, kind, before, after);
+    recordFlowTransition(repoKey, kind, before, after);
     return trackLoop(repoKey, withDerived(repoKey, after));
   };
 
@@ -1332,170 +1357,412 @@ async function createWindow(): Promise<void> {
   const todoSnapshot = (repoKey: string): { id: string; text: string; status: TodoStatus }[] =>
     todoStore.list(repoKey).map((t) => ({ id: t.id, text: t.text, status: t.status }));
 
-  // The current step's declared input types (§18.4), keyed by name — the audit classifier reads this
-  // to tag a `github-ticket` value as a ticket association (§25.5). Empty when the definition or step
-  // can't be resolved, so audit degrades to recording bare `input.resolved` events.
-  const inputTypeMap = (repoKey: string): Record<string, string> => {
-    const load = loadFlowDefinitionLocalFirst(repoKey, flowGlobalDir);
-    if (!load.ok) return {};
-    const step = load.definition.steps[flow.state(repoKey).position - 1];
-    const map: Record<string, string> = {};
-    for (const input of step?.inputs ?? []) map[input.name] = input.type;
-    return map;
-  };
-
-  // The bound LoopDef name of the flow's current loop step for `repoKey` (§26.6 gate handler) — null when
-  // the definition/step doesn't resolve or the current step is not a loop step.
-  const boundLoopName = (repoKey: string): string | null => {
-    const load = loadFlowDefinitionLocalFirst(repoKey, flowGlobalDir);
-    if (!load.ok) return null;
-    // §27.15 — the §26 gate-decision executor is a §26-only write surface; the selector refuses an
-    // app-namespace step (the guard is at the operation), so a same-named operator §26 def is never fired
-    // for a §27 step.
-    return legacyLoopNameForStep(load.definition.steps[flow.state(repoKey).position - 1]);
-  };
-
-  // §26 D42a — advance the flow one step when a loop step's loop reaches a success terminal. Guarded on
+  // §27.9/§27.13 — advance the flow one step when a loop step's loop reaches a success terminal. Guarded on
   // in_progress (advance throws otherwise, e.g. a flow the operator terminated while the gate resolved) and
   // run inside inTransition so the next step's entry actions fire in transition context, matching the manual
   // advance handler. A no-op guard, never a throw: a raced non-in_progress flow is left untouched.
-  const autoAdvanceFlow = (repoKey: string): void => {
+  const autoAdvanceFlow = (repoKey: string, inputs?: Record<string, string>): void => {
     const pre = flow.state(repoKey);
-    if (pre.status !== 'in_progress') return;
-    const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey));
-    audit.recordTransition(repoKey, 'advance', pre, view);
+    if (pre.status !== 'in_progress' || reviewerRecovery.hold(repoKey) !== null) return;
+    const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey, inputs));
+    recordFlowTransition(repoKey, 'advance', pre, view);
+    if (inputs) audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
   };
 
-  // §26.6 / L5 / D52 — execute the human's gate decision in-app (NOT an injected `/agent-loop-*` command,
-  // retired §26.12): resolve the bound LoopDef + the gate at the current status, guard the option against
-  // the gate's human_options, then run that option's action list (state write, gh side-effects out of
-  // band, human note) and advance/re-iterate/stop. Best-effort: an unresolved gate or an unoffered option
-  // is ignored (the loop stays where it is).
-  const runGateDecision = (repoKey: string, option: GateOption, note: string): void => {
-    const loopName = boundLoopName(repoKey);
-    const s = parseAgentLoopState(repoKey);
-    const def = loopName ? parseLoopDef(repoKey, loopName) : null;
-    if (!loopName || !s || !def) return;
-    const gate = gateForStatus(def, s.status);
-    if (!gate || !gate.humanOptions.includes(option)) return; // not at a gate offering this option
-    const outcome = decideGateOutcome(gate, option);
-    const reiterPhase = def.phases.find((p) => p.entryStatus === outcome.nextStatus)?.id ?? def.phases[0]?.id;
-    // Until the §19.4 feedback composer supplies the reason (a later slice), default an empty note to the
-    // decision itself so the gate's `append-human-note` action always leaves an observable artifact.
-    const noteText = note.trim().length > 0 ? note : `human ${option}`;
-    // §26.6/D48 — a failed state write leaves the loop where it is (onWriteFailed); the flow must NOT
-    // auto-advance over an unpersisted transition, so track the failure and gate the advance on it.
-    let gateWriteFailed = false;
-    void executeGateOutcome(
-      outcome,
+  // §28.4.2 — the human back-to-red gate control's flow half. A BACKWARD re-entry, so it borrows `undo`'s
+  // transition identity — its §25 diff (a step.entered back at RED) is the only observable, and no distinct kind
+  // is (lifecycleEvents is kind-agnostic past `start`), so a new TransitionKind would be untestable vocabulary.
+  // The view push is the caller's onViewChanged, not this.
+  const reopenSliceFlow = (repoKey: string, reopened: () => void): boolean =>
+    reopenSliceTransition(
       {
-        repoDir: repoKey,
-        boundLoop: loopName,
-        iteration: s.iteration,
-        pr: s.pr,
-        branch: s.branch,
-        linkedIssues: s.linkedIssues,
-        note: noteText,
-        // §26.9 — skip epic-promote if this run already created its sub-issues (idempotent re-entry).
-        epicAlreadyPromoted: readLoopExtension(repoKey).epic.subIssues.length > 0,
-        // §26.6 — exec runs only for an operator-authored def (CWE-829), minus the repo's loops_deny_exec.
-        execAllowed: loopExecAllowed(def, repoKey, loopName),
+        state: () => flow.state(repoKey),
+        reopen: () => inTransition(repoKey, appLoopEntryFor('undo'), () => flow.reopenSlice(repoKey)),
+        sliceStartStep: () => flow.sliceStartStep(repoKey),
+        record: (pre, view) => recordFlowTransition(repoKey, 'undo', pre, view),
       },
-      {
-        github: createRealGateGitHub(repoKey),
-        // §26.6 — resolve an exec action's `{{artifact.<id>}}` against the bound LoopDef; run it out of band.
-        resolveArtifact: (id) => artifactPath(def, repoKey, id),
-        runExec: createRealGateExec(repoKey),
-        writeState: (state) => writeLoopState(repoKey, state),
-        writeHumanNote: (iteration, text) => writeHumanNote(repoKey, iteration, text),
-        // §26.9 / L8 — the epic classification the work-agent wrote into plan.md gates epic-promote.
-        readEpicPlan: () => readEpicPlan(repoKey),
-        // §26.6 — request-changes re-runs the phase's work turn in a fresh context (the next iteration is
-        // already persisted by executeGateOutcome, so the work prompt reads the incremented count).
-        reiterate: () => {
-          if (reiterPhase) {
-            startWorkTurn(repoKey, loopName, reiterPhase, CLEAR_PREAMBLE);
-          }
-        },
-        // §26.6/D48 — a gate transition that could not be persisted is never silent: surface the reason in
-        // the blocking error dialog and record it, so the loop can never sit stranded with no trace.
-        onWriteFailed: (reason) => {
-          gateWriteFailed = true;
-          audit.recordCommand(repoKey, 'gate', `gate ${option} write failed: ${reason}`, 1);
-          send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason: `could not persist gate transition: ${reason}` });
-        },
-      },
-    ).then(() => {
-      audit.recordCommand(repoKey, 'gate', `gate ${option}`, 0);
-      // §26 D42a — a SUCCESS terminal (approve terminating the loop) means this flow's loop step is done,
-      // so auto-advance the flow to its next step. Impasse/error terminals are human-owned and never
-      // advance; a failed state write leaves the loop unmoved, so never advance over it.
-      if (!gateWriteFailed && shouldAdvanceFlowOnGate(option, outcome)) autoAdvanceFlow(repoKey);
-      pushFlowChanged();
-    });
-  };
-
-  // §27.9/§27.13 / N5 — composition root for the §27 gate decision; isolated from the §26 executor above (AC8).
-  // Returns the request-changes delivered/dropped result so the two-way flow:appRequestChanges caller can hold
-  // the composer open on a drop (approve goes through the one-way channel and ignores the result).
-  const runAppGateDecision = (repoKey: string, step: string, turnKey: string, option: GateDecisionOption, note?: string): Promise<boolean> =>
-    runAppGateDecisionImpl(
-      repoKey,
-      step,
-      turnKey,
-      option,
-      {
-        readRunState: (repoDir) => readAppLoopState(repoDir),
-        resolveDef: (repoDir, name) => resolveLoopDefV2(name, appDefContext(repoDir)),
-        refs: (repoDir) => {
-          return resolveAppGateRefs(
-            flow.state(repoDir).refs,
-            trustedAppBootstraps.get(repoDir) ?? null,
-          );
-        },
-        runSideEffect: createRealAppGateGitHub(repoKey),
-        persistAccept: (repoDir, state) => writeAppLoopState(repoDir, state),
-        advanceFlow: (repoDir) => autoAdvanceFlow(repoDir),
-        audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'gate', cmd, exit),
-        emitError: (reason) => send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason }),
-        onViewChanged: () => pushFlowChanged(),
-        // §27.9/AC4 — the resume+done-watch preamble mirrors the flowAppRouteOut handler below; both drive a
-        // §27 engine that is idle for this repoDir after a relaunch (there is no launch-time §27 resume).
-        // TODO(dylanb): the resume-if-not-active leg is deferred coverage, not an untestability exemption — a
-        // cold-relaunch-then-request-changes @ownapp test (mirroring the §26 cd-resume e2e) closes it.
-        deliverFeedback: (repoDir, s, tk, feedback) => {
-          if (appEngine.activeRepoDir() !== repoDir) appEngine.resume(repoDir);
-          armAppTurnDoneWatch(repoDir);
-          return appEngine.requestChanges(repoDir, s, tk, feedback);
-        },
-        // §27.9/AC5 — redo re-enters the work turn; same resume+done-watch preamble as deliverFeedback so a
-        // §27 engine idle for this repoDir after a relaunch reconstructs the gate before the clean-slate re-entry.
-        deliverRedo: (repoDir, s, tk, instruction) => {
-          if (appEngine.activeRepoDir() !== repoDir) appEngine.resume(repoDir);
-          armAppTurnDoneWatch(repoDir);
-          return appEngine.redo(repoDir, s, tk, instruction);
-        },
-        // §27.9/AC6 — polish is app-owned loop state written to its own file (never the §26 surface).
-        enterPolish: (repoDir, step) => enterPolish(repoDir, step),
-        clearPolish: (repoDir) => clearPolish(repoDir),
-      },
-      note,
+      reopened,
     );
 
-  // Flow A (§4): every output byte goes to the renderer AND the shadow tee. Turn completion is detected
-  // via the .agent-loop/turn-done FILE only (§26.3/D47a; §26 D42a retired the echo-hazardous line scanner).
+  // §28.7
+  const epicPromotionCoordinator = createEpicPromotionCoordinator({
+    readSubTickets: (def) => readEpicSubTicketsAtGate(def),
+    // §28.7 — read the SAME store runEpicPromotion consults and derive "stale" from the SAME shared predicate, so
+    // the gate block and the op-level guard cannot diverge. `readEpicPromotion` never throws (§appLoopState).
+    promotionRecordBlock: (repoDir, epic, subTickets) => {
+      const rec = readEpicPromotion(repoDir, epic);
+      if (rec === 'corrupt') return 'corrupt';
+      if (rec !== null && promotionRecordStale(rec.created, subTickets)) return 'stale-split';
+      return null;
+    },
+    emitPreview: ({ repoDir, step, epic, pr, subTickets }) =>
+      send(CH.flowOnEpicPromotionPreview, { sessionId: SESSION_ID, repoKey: repoDir, step, epic, pr, subTickets }),
+    // §28.7 AC2/AC3 — create the sub-ticket chain + tracking issue through the real gh adapter, resumably: the
+    // promotion.yaml store makes a re-run create only what is missing (a corrupt record blocks).
+    runPromotion: (repoDir, request) =>
+      runEpicPromotion(createRealAppEpicPromotionGitHub(repoDir), request, {
+        read: (epic) => readEpicPromotion(repoDir, epic),
+        write: (state) => writeEpicPromotion(repoDir, state),
+      }),
+    persistAccept: (repoDir, loop, step, turnKey) => writeAppLoopState(repoDir, { loop, step, turnKey, status: 'accepted' }),
+    terminateFlow: (repoDir) => lifecycle.terminateUnattended(repoDir),
+    audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'gate', cmd, exit),
+    emitError: (_repoDir, reason) => loopMessages.post('error', reason),
+    onViewChanged: () => pushFlowChanged(),
+  });
+
+  // One deps factory for both deciders' approve (§27.9.1 N9b.5(c)): the gh and commit ports bind their worktree at
+  // construction, so each decision gets its own.
+  const approveDepsFor = (repoKey: string, inputs?: Record<string, string>): AppGateDecisionDeps => ({
+    ...(inputs !== undefined ? { validateEntryInputs: (repoDir: string, decision?: FlowDecision) => flow.validateEntryInputs(repoDir, 'approve', inputs, decision) } : {}),
+    readRunState: (repoDir) => readAppLoopState(repoDir),
+    resolveDef: (repoDir, name) => observedResolveDef(repoDir, name),
+    refs: (repoDir) => {
+      return resolveAppGateRefs(
+        flow.state(repoDir).refs,
+        trustedAppBootstraps.get(repoDir) ?? null,
+      );
+    },
+    runSideEffect: createRealAppGateGitHub(repoKey),
+    runCommitSideEffect: createRealAppGateCommit(repoKey),
+    runPushSideEffect: createRealAppGatePush(repoKey),
+    // §27.9.1 N9b.1
+    failureHoldsGate: (repoDir, step) => {
+      const load = resolveActiveDefinition(repoDir);
+      return !load.ok || load.definition.steps.find((st) => st.id === step)?.gateAuthority !== 'auto';
+    },
+    persistAccept: (repoDir, state) => writeAppLoopState(repoDir, state),
+    assembleReport: assembleFlowReport,
+    advanceFlow: stepScopedAdvance((repoDir) => flow.state(repoDir).stepName, (repoDir) => autoAdvanceFlow(repoDir, inputs)),
+    readStepDecision: (repoDir, step, def) => readFlowStepDecision(resolveActiveDefinition(repoDir), step, def),
+    recordDecision: recordOnFlow(flow),
+    auditDecision: (repoDir, step, value) => audit.recordDecision(repoDir, step, value),
+    // §28.4.1/§28.8.1/§28.5.3 — every approve whose def declares the `plan` output re-sources `slices`, the last
+    // one winning: the polished plan, then any RED that split its own slice. resolveInputs sets the input WITHOUT
+    // re-entering the step (re-entering a planning step here would restart its loop).
+    sourceSliceCount: (repoDir, def) => {
+      const planBinding = def.outputs.find((o) => o.id === 'plan');
+      if (planBinding === undefined) return;
+      let planText = '';
+      try {
+        planText = readFileSync(planBinding.path, 'utf8');
+      } catch {
+        planText = '';
+      }
+      const count = sliceCountToSource(planText, flow.currentSlice(repoDir));
+      if (count !== null) flow.resolveInputs(repoDir, { slices: String(count) });
+    },
+    // §28.4.2 — the human back-to-red control jumps the flow back to the slice's RED step (never advances).
+    reopenSlice: (repoDir, reopened) => reopenSliceFlow(repoDir, reopened),
+    // §28.4.2 — the brief is keyed to the slice being reopened, read back by the engine's sliceBrief below.
+    recordSliceBrief: (repoDir, fromStep, text) => writeSliceBrief(repoDir, { slice: flow.currentSlice(repoDir), fromStep, text }),
+    clearSliceBrief: (repoDir) => clearSliceBrief(repoDir),
+    reopenStep: (repoDir) => flow.sliceStartStep(repoDir),
+    audit: (repoDir, cmd, exit) => audit.recordCommand(repoDir, 'gate', cmd, exit),
+    emitError: (reason) => loopMessages.post('error', reason),
+    emitNotice: (reason) => loopMessages.post('notice', reason),
+    // §28.5.1 — the raw fail-loud store; the executor wraps this call best-effort (like its other side-effects).
+    recordBaseline: recordBaselineCommit,
+    onViewChanged: () => pushFlowChanged(),
+    // §27.9/AC4 — the resume+done-watch preamble mirrors the flowAppRouteOut handler below; both drive a
+    // §27 engine that is idle for this repoDir after a relaunch (there is no launch-time §27 resume).
+    deliverFeedback: (repoDir, s, tk, feedback) => {
+      if (appEngine.activeRepoDir() !== repoDir) appEngine.resume(repoDir);
+      armAppTurnDoneWatch(repoDir);
+      return appEngine.requestChanges(repoDir, s, tk, feedback);
+    },
+    // §27.9/AC5 — redo re-enters the work turn; same resume+done-watch preamble as deliverFeedback so a
+    // §27 engine idle for this repoDir after a relaunch reconstructs the gate before the clean-slate re-entry.
+    deliverRedo: (repoDir, s, tk, instruction) => {
+      if (appEngine.activeRepoDir() !== repoDir) appEngine.resume(repoDir);
+      armAppTurnDoneWatch(repoDir);
+      return appEngine.redo(repoDir, s, tk, instruction);
+    },
+    // §27.9/AC6 — polish is app-owned loop state written to its own file (§27.9).
+    enterPolish: (repoDir, step) => enterPolish(repoDir, step),
+    clearPolish: (repoDir) => clearPolish(repoDir),
+    // §28.7 — an epic plan intercepts before accept; the coordinator sources the epic issue from the flow's
+    // ticket ref (never re-derived — §6) and the loop name from the resolved def.
+    maybeBeginEpicPromotion: (repoDir, def, step, turnKey, decider) => {
+      const gateRefs = resolveAppGateRefs(flow.state(repoDir).refs, trustedAppBootstraps.get(repoDir) ?? null);
+      return epicPromotionCoordinator.maybeBegin(repoDir, def, def.name, step, turnKey, { epic: gateRefs.ticket, pr: gateRefs.pr }, decider);
+    },
+  });
+  // §27.9/§27.13 / N5 — the request-changes delivered/dropped result lets the two-way flow:appRequestChanges
+  // caller hold the composer open on a drop.
+  const runAppGateDecisionRaw = (repoKey: string, step: string, turnKey: string, option: GateDecisionOption, note?: string): Promise<boolean> =>
+    runAppGateDecisionImpl(repoKey, step, turnKey, option, approveDepsFor(repoKey), note);
+
+  // AC 4 — the gate-decision seam refuses a marked binding at the operation: a step that binds no
+  // surviving engine (loop_namespace: legacy) never reaches the outward-facing side effect, even if its run
+  // state already sits at a verdict. The binding is read from the loaded def by the step id the payload names
+  // (§6), never the flow's current position — a marked step the flow has advanced past must still be found.
+  const gateBindingOf = (repoKey: string, step: string): LoopBinding | null => {
+    const load = resolveActiveDefinition(repoKey);
+    return load.ok ? stepLoopBinding(load.definition.steps, step) : null;
+  };
+  const refuseGateDecision = (reason: string): void => loopMessages.post('error', reason);
+  const guardedGateDecision = createGuardedGateDecision({
+    bindingOf: gateBindingOf,
+    refuse: refuseGateDecision,
+    run: runAppGateDecisionRaw,
+  });
+  const runAppGateDecision: typeof guardedGateDecision = (repoKey, ...rest) => {
+    const held = pickupHoldRefusal(repoKey) ?? reviewerRecovery.hold(repoKey);
+    if (held === null) return guardedGateDecision(repoKey, ...rest);
+    refuseGateDecision(held);
+    return Promise.resolve(false);
+  };
+  autoGate.attachApprove(composeEngineApprove(approveDepsFor, gateBindingOf));
+  const approveGate = (repoKey: string, step: string, turnKey: string, inputs?: Record<string, string>) => runAppApprove(repoKey, step, turnKey, approveDepsFor(repoKey, inputs), HUMAN_DECIDER);
+  const humanApproveDeps = { pickupHold: pickupHoldRefusal, bindingOf: gateBindingOf, approve: approveGate };
+  const approveFromUi = composeHumanApprove(autoGate, { ...humanApproveDeps, onRefused: refuseGateDecision });
+  const humanRunners = composeHumanDecisionRunners(autoGate, {
+    decide: runAppGateDecision,
+    advance: (repoKey, inputs) => {
+      const pre = withDerived(repoKey, flow.state(repoKey));
+      const view = inTransition(repoKey, appLoopEntryFor('advance'), () => flow.advance(repoKey, inputs));
+      recordFlowTransition(repoKey, 'advance', pre, view);
+      if (inputs) audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
+      return view;
+    },
+    currentStep: (repoKey) => flow.state(repoKey).stepName,
+  });
+  const reviewerRecovery = createReviewerInstallationRecovery({
+    install: (repoKey) => {
+      const load = resolveActiveDefinition(repoKey);
+      if (!load.ok) throw new Error(load.error);
+      return reconcileRunReviewers(repoKey, flowReviewers(load.definition.steps, (loop) => observedResolveDef(repoKey, loop)));
+    },
+    remove: (repoKey) => removeRunReviewers(repoKey),
+    lock: worktreeLock,
+    currentView: (repoKey, notice) => trackLoop(repoKey, withNotice(withDerived(repoKey, flow.state(repoKey)), notice ?? null)),
+    terminate: (repoKey) => lifecycle.terminate(repoKey),
+  });
+  const installRunReviewers = (repoKey: string, retry?: 'start' | 'restart'): string | null => {
+    const running = identifiedAgent(tracker.summaries(), foregroundProgram());
+    return reviewerInstallNotice(reviewerRecovery.prepare(repoKey, running, retry), running);
+  };
+  const withNotice = (view: FlowStateView, notice: string | null): FlowStateView =>
+    notice === null ? view : { ...view, notice: view.notice === undefined ? notice : `${view.notice} ${notice}` };
+  const preparedRunStart = (repoKey: string, retry: 'start' | 'restart', transition: () => FlowStateView): FlowStateView => {
+    const notice = installRunReviewers(repoKey, retry);
+    if (reviewerRecovery.hold(repoKey) !== null) {
+      return trackLoop(repoKey, withDerived(repoKey, flow.state(repoKey)));
+    }
+    return beginRunHere(repoKey, () => trackLoop(repoKey, withNotice(withDerived(repoKey, transition()), notice)));
+  };
+  const flowStartTransition = composeStartTransition({
+    autoGate,
+    resolveForStart: (repoKey) => {
+      const r = resolveRun(repoKey);
+      return r.load.ok ? { definition: r.load.definition, binding: r.binding } : null;
+    },
+    start: (repoKey, opts) => inTransition(repoKey, appLoopEntryFor('start'), () => flow.start(repoKey, opts)),
+    now: () => Date.now(),
+    record: recordFlowTransition,
+  });
+
+  // Flow A (§4): every output byte goes to the renderer AND the shadow tee. §27 turn completion is detected
+  // via the §27 loop area's turn-done FILE only (§27.12); there is no echo-hazardous line scanner.
   ptyProcess.onData((data) => {
+    void recordHumanPrompts();
+    todoDelivery.recipientChanged();
     outputGate.send(data);
     shadow.write(data);
   });
   // The hosted shell IS the session (§5); a sub-grace exit is excepted (shellExit.ts).
+  let shellExited = false;
   ptyProcess.onExit(({ exitCode }) => {
+    shellExited = true;
     ptyIo.markExited(); // a kept-open window (§5) must not drive the dead shell — see ptyIo.ts
+    waitingDetector.dispose();
+    refreshControllerStatus();
     send(CH.ptyExit, { sessionId: SESSION_ID, code: exitCode });
     if (shouldTerminateOnShellExit(performance.now() - shellSpawnedAt, config.startupExitGraceMs) && !win.isDestroyed()) {
       win.close();
     }
   });
+  app.on('will-quit', holdQuitForShell(
+    {
+      exited: () => shellExited,
+      onExit: (run) => { ptyProcess.onExit(run); },
+      forceKill: () => killShell(() => ptyProcess.kill('SIGKILL')),
+    },
+    config.shellQuitGraceMs,
+    (ms, run) => { setTimeout(run, ms); },
+    () => app.quit(),
+  ));
+
+  const listFlowCatalog = (repoKey: string): FlowCatalogListResult =>
+    catalogListResult(() => listCatalog({ worktreeDir: repoKey, globalRoot: flowGlobalDir }, (choices) => heldRunRecovery.outcomes(repoKey, choices)));
+  const windowId = randomUUID();
+  const readRoundReport = createRoundReportReader((line) => console.error(line));
+  const latestRoundReport = (repoKey: string, view: FlowStateView): Promise<unknown> => readLatestRoundReport(repoKey, view, readRoundReport);
+  const mcpWindowSource = () => {
+    const repoKey = cwdTracker.repoKey() ?? resolveRepoKey(launchRoot);
+    const view = withDerived(repoKey, flow.state(repoKey));
+    const catalog = listFlowCatalog(repoKey);
+    refreshControllerStatus();
+    return {
+      windowId,
+      repoKey,
+      view,
+      loopMessage: currentWork?.loopMessage ?? null,
+      todos: todoStore.list(repoKey),
+      ...catalogView(catalog),
+    };
+  };
+  const readMcpWindowState = async (): Promise<McpWindowState> => {
+    const source = mcpWindowSource();
+    return readWindowState({ ...source, latestRoundReport: await latestRoundReport(source.repoKey, source.view) });
+  };
+  const inputTypeMap = (repoKey: string): Record<string, string> => {
+    const load = resolveActiveDefinition(repoKey);
+    return stepInputTypes(load.ok ? load.definition.steps.find(step => step.id === flow.state(repoKey).stepName) : undefined);
+  };
+  const startFlow = (repoKey: string, inputs?: Record<string, string>): FlowStateView => {
+        // §18.7.4 AC11 — serialized with the active-flow write; refused (with a visible reason) while a peer holds it.
+        const started = worktreeLock.withWorktreeLock(repoKey, () => preparedRunStart(repoKey, 'start', () => {
+          const started = flowStartTransition(repoKey, inputs);
+          if (inputs && started.status === 'in_progress') audit.recordInputs(repoKey, inputs, inputTypeMap(repoKey));
+          trustedAppBootstraps.delete(repoKey);
+          return started;
+        }));
+        if (started.ok) return started.value;
+        return trackLoop(repoKey, { ...withDerived(repoKey, flow.state(repoKey)), notice: started.reason });
+  };
+  const advanceFlow = (repoKey: string, step: string | undefined, inputs?: Record<string, string>): FlowStateView => {
+        if (flow.state(repoKey).status === 'in_progress') installRunReviewers(repoKey);
+        const pre = withDerived(repoKey, flow.state(repoKey));
+        const held = pickupHoldRefusal(repoKey) ?? reviewerRecovery.hold(repoKey);
+        if (held !== null) return trackLoop(repoKey, { ...pre, notice: held });
+        const awaits = flow.pendingDecision(repoKey);
+        if (awaits !== null) return trackLoop(repoKey, { ...pre, notice: undecidedAdvanceNotice(awaits) });
+        const ready = pre.loop ? pre.loop.ready : (pre.derived?.ready ?? true);
+        const view = humanRunners.advance(repoKey, step, inputs);
+        if (view === null) {
+          return trackLoop(repoKey, { ...pre, notice: 'Not advanced: the flow has moved past the step you advanced.' });
+        }
+        if (ready) return trackLoop(repoKey, view);
+        const notice = pre.loop
+          ? 'Advanced while the loop still needs you.'
+          : 'Advanced with todos still outstanding.';
+        return trackLoop(repoKey, { ...view, notice });
+  };
+  const chooseFlow = (repoKey: string, id: string) => {
+    const result = activeFlowGate.set(repoKey, id);
+    if (result.ok) pushFlowChanged();
+    return result;
+  };
+  const prepareAppTurnRoute = (repoKey: string): string | null => {
+    const held = pickupHoldRefusal(repoKey);
+    if (held !== null) { loopMessages.post('error', held); return held; }
+    if (appEngine.activeRepoDir() !== repoKey) appEngine.resume(repoKey);
+    armAppTurnDoneWatch(repoKey);
+    return null;
+  };
+  const routeAppTurn = (repoKey: string, step: string, turnKey: string, action: 'retry' | 'accept' | 'terminate'): void => {
+    if (prepareAppTurnRoute(repoKey) === null) appEngine.routeOut(repoKey, step, turnKey, action);
+  };
+  const entryStatus = (repoKey: string): McpOperationResult | null => {
+    if (pickupConfirmations.view(repoKey)) return { kind: 'waiting-on-dialog', message: 'Waiting on pickup confirmation at the machine.' };
+    if (pickupInFlight?.repoKey === repoKey) return { kind: 'taken', message: 'Pickup started.' };
+    return null;
+  };
+  const entryOutcome = (repoKey: string, view: FlowStateView, verb: string): McpOperationResult => {
+    pushFlowChanged();
+    if (view.pickupConfirm) return { kind: 'waiting-on-dialog', message: `${verb}; waiting on pickup confirmation at the machine.` };
+    if (pickupInFlight?.repoKey === repoKey) return { kind: 'taken', message: `${verb}; pickup started.` };
+    return { kind: 'taken', message: `${verb}.${view.notice ? ` ${view.notice}` : ''}` };
+  };
+  const todoOperations: typeof todoStore = {
+    list: (repo) => todoStore.list(repo),
+    add: (repo, text, source) => changeTodos(repo, () => todoStore.add(repo, text, source)),
+    update: (repo, id, text) => changeTodos(repo, () => todoStore.update(repo, id, text)),
+    reorder: (repo, ids) => changeTodos(repo, () => todoStore.reorder(repo, ids)),
+    setStatus: (repo, id, status) => changeTodos(repo, () => todoStore.setStatus(repo, id, status)),
+    delete: (repo, id) => changeTodos(repo, () => todoStore.delete(repo, id)),
+    clear: (repo) => changeTodos(repo, () => todoStore.clear(repo)),
+  };
+  function changeTodos(repo: string, change: () => ReturnType<typeof todoStore.list>) {
+    const before = todoSnapshot(repo);
+    const list = change();
+    audit.recordTodoChange(repo, before, list);
+    send(CH.todoChanged, { sessionId: SESSION_ID, repoKey: repo });
+    pushFlowChanged();
+    return list;
+  }
+  const captureReport = () => captureLastReport(SESSION_ID, store, scanner);
+  const todoDelivery = createMcpTodoDelivery({
+    sessions: sessionTurns,
+    destination: (pid, tmux) => {
+      const recipient = sessionRecipient(pid, ptyProcess.pid, tmux);
+      if (!recipient) return null;
+      if (tmux !== undefined) return recipient.pane === undefined ? null : { identity: recipient.identity, ...createPaneTransport(tmux, recipient.pane) };
+      return { identity: recipient.identity,
+        paste: data => ptyIo.io.write(wrapForPaste(data, shadow.isBracketedPaste())),
+        write: data => ptyIo.io.write(data),
+      };
+    },
+    markSent: (repo, todo) => { todoOperations.setStatus(repo, todo, 'in_progress'); },
+    deliveryObserver: () => audit.deliveryObserver(), noteInjection: () => suppressor.noteInjection(),
+    reportDrop: reason => console.error('MCP todo delivery dropped:', reason),
+  });
+  deliverMcpTodos = () => todoDelivery.flush(agentActivity === 'quiet');
+  const mcpActions = createMcpActions({
+    todos: todoOperations,
+    captureReport: () => {
+      const events = captureReport();
+      if (events.length) send(CH.captureChanged, { sessionId: SESSION_ID, events });
+      return events;
+    },
+    sendTodo: todoDelivery.send,
+    windowId,
+    readState: readMcpWindowState,
+    readActionState: () => readWindowState({ ...mcpWindowSource(), latestRoundReport: null }),
+    entryStatus,
+    gate: createMcpGateOperations({
+      ...humanApproveDeps, autoGate,
+      decide: (repoKey, step, turnKey, option, note) => runAppGateDecisionOutcome(repoKey, step, turnKey, option, approveDepsFor(repoKey), note),
+    }),
+    validateEntryInputs: (repoKey, action, values) => {
+      if (action === 'start') return flow.validateEntryInputs(repoKey, action, values);
+      const state = flow.state(repoKey);
+      const run = readAppLoopState(repoKey);
+      const def = run && run.step === state.stepName ? observedResolveDef(repoKey, run.loop) : null;
+      const decision = readFlowStepDecision(resolveActiveDefinition(repoKey), state.stepName, def?.ok ? def.def : null);
+      if (decision.kind === 'invalid') return { valid: false, reason: decisionProblemText(decision.problem) };
+      return flow.validateEntryInputs(repoKey, action, values, decision.kind === 'ok' ? decision.decision : undefined);
+    },
+    chooseFlow,
+    retry: (repoKey, step, turnKey) => {
+      const reason = prepareAppTurnRoute(repoKey);
+      return reason === null ? appEngine.retry(repoKey, step, turnKey) : { taken: false, reason };
+    },
+    dismissLoopMessage: (id) => loopMessages.dismiss(id),
+    start: (repoKey, inputs) => {
+      const view = startFlow(repoKey, inputs);
+      pushFlowChanged();
+      return startedAnswer(view, entryStatus(repoKey));
+    },
+    advance: (repoKey, step, inputs) => entryOutcome(repoKey, advanceFlow(repoKey, step, inputs), 'Advanced'),
+    terminate: (repoKey) => {
+      const result = lifecycle.terminate(repoKey);
+      pushFlowChanged();
+      return terminatedAnswer(result);
+    },
+  });
+  function recordHumanPrompts(): Promise<void> {
+    return sessionAudit.observe();
+  }
+  const callMcp = createMcpCallHandler({ repo: () => cwdTracker.repoKey() ?? resolveRepoKey(launchRoot), sessions: sessionTurns, audit, actions: mcpActions });
+  answerMcp = async (request, caller) => {
+    if (request.tool !== MCP_HOOK_REPORT) return callMcp(request, caller);
+    if (caller.session !== null) await sessionAudit.report(caller.session, request.args, caller.tmux);
+    deliverMcpTodos();
+    return null;
+  };
 
   const disposeIpc = registerIpcListeners(
     ipcMain,
@@ -1514,7 +1781,7 @@ async function createWindow(): Promise<void> {
         if (isValidCapture(m)) send(CH.monitorEvent, { sessionId: SESSION_ID, event: store.addCapture(m) });
       },
       // Dismiss removes from the store so a reloaded pane's replay won't resurrect it;
-      // removing a report cascades to its findings (§15.6 / v2.6).
+      // removing a report cascades to its findings (§15.6).
       [CH.monitorDismiss]: (_e, m) => {
         if (isValidDismiss(m)) store.remove(m.eventId);
       },
@@ -1532,20 +1799,6 @@ async function createWindow(): Promise<void> {
       [CH.agentInject]: (_e, m) => {
         if (isValidInject(m)) inject(m.text, { submit: m.submit });
       },
-      // §26.3/D47a(c) + D48 — the operator's "this turn is done" control: a manual advance for a live
-      // in-flight turn, or (on an `error` with the artifact present) accept-and-advance without re-running.
-      [CH.flowMarkTurnComplete]: (_e, m) => {
-        if (isValidFlowRequest(m)) markTurnComplete(m.repoKey);
-      },
-      // §26.6 / L5 — the human's data-driven gate decision, executed app-internally.
-      [CH.flowGateDecision]: (_e, m) => {
-        if (isValidFlowGateDecision(m)) runGateDecision(m.repoKey, m.option, m.note ?? '');
-      },
-      // §26.3/D48 — recover a loop stopped in `error`: re-drive the failed turn (e.g. after the operator
-      // starts Claude for a `no hosted agent` stop).
-      [CH.flowRetryTurn]: (_e, m) => {
-        if (isValidFlowRequest(m)) retryActiveTurn(m.repoKey);
-      },
       // §27.12c — the §27-only work-turn route-out (retry / accept-present-artifact / terminate), acting on
       // the step+turn identity the payload names (§6), never ambient state. After a relaunch the engine has
       // no live turn, so reconstruct the stopped turn from the persisted §27 run state first (never re-driven
@@ -1555,14 +1808,7 @@ async function createWindow(): Promise<void> {
       // without a completion signal — injector and completion signal must be armed together (§27.12).
       [CH.flowAppRouteOut]: (_e, m) => {
         if (!isValidFlowAppRouteOut(m)) return;
-        if (appEngine.activeRepoDir() !== m.repoKey) appEngine.resume(m.repoKey);
-        armAppTurnDoneWatch(m.repoKey);
-        appEngine.routeOut(m.repoKey, m.step, m.turnKey, m.action);
-      },
-      // §27.9/§27.13 / N5 / §6 / AC7 — approve (and other one-way options); the result is not observed here.
-      [CH.flowAppGateDecision]: (_e, m) => {
-        if (!isValidFlowAppGateDecision(m)) return;
-        void runAppGateDecision(m.repoKey, m.step, m.turnKey, m.option);
+        routeAppTurn(m.repoKey, m.step, m.turnKey, m.action);
       },
       // §27.9/AC9 — arm the §27 queued interrupt for the step the payload names (§6). Persisted independently
       // of the run-state document (armInterrupt), so it survives a relaunch and no turn-status write clobbers
@@ -1573,14 +1819,10 @@ async function createWindow(): Promise<void> {
         try {
           armInterrupt(m.repoKey, m.step);
         } catch (e) {
-          send(CH.flowOnLoopError, { sessionId: SESSION_ID, reason: `could not arm the interrupt: ${e instanceof Error ? e.message : String(e)}` });
+          loopMessages.post('error', `could not arm the interrupt: ${e instanceof Error ? e.message : String(e)}`);
           return;
         }
         pushFlowChanged();
-      },
-      // §26.9 — the operator's wipe/cancel answer to a bootstrap conflict.
-      [CH.flowResolveBootstrapConflict]: (_e, m) => {
-        if (isValidFlowResolveBootstrapConflict(m)) resolveBootstrapConflict(m.repoKey, m.wipe);
       },
       // §27.10 — the step and the destroyed resources are both named in the payload, so an answer cannot
       // be applied to a step, or a resource set, the operator was never shown.
@@ -1595,13 +1837,21 @@ async function createWindow(): Promise<void> {
           });
         }
       },
+      // §28.7 — the step is named in the payload, so an answer cannot be applied to a gate the operator was
+      // never shown (§6); the coordinator's held-key matches repoKey+step.
+      [CH.flowResolveEpicPromotion]: (_e, m) => {
+        if (isValidFlowResolveEpicPromotion(m)) void epicPromotionCoordinator.resolve(m.repoKey, m.step, m.confirm);
+      },
       // Clipboard is an OS resource owned by main (§7.7); the sandboxed preload can't reach it.
       [CH.clipboardWrite]: (_e, m) => {
         if (isValidClipboardWrite(m)) clipboard.writeText(m.text);
       },
       // Global UI prefs (§16.6) — no sessionId; persisted to userData.
       [CH.uiSetSettings]: (_e, m) => {
-        if (isValidSetSettings(m)) uiSettings.set(m.settings);
+        if (!isValidSetSettings(m)) return;
+        const wasShowing = uiSettings.get().showTokenCounts;
+        const showing = uiSettings.set(m.settings).showTokenCounts;
+        if (showing !== wasShowing) void tokenMeter.setShowing(showing);
       },
     },
     {
@@ -1617,113 +1867,113 @@ async function createWindow(): Promise<void> {
       // a duplicate rather than replace the single slot. Fail-closed to [], which the renderer reads as
       // "nothing captured, keep the prior report" (§6 live-session check).
       [CH.captureLast]: (_e, m) =>
-        isValidCaptureLast(m) ? captureLastReport(SESSION_ID, store, scanner) : [],
-      // §27.9/AC4 — request-changes is TWO-way (unlike approve): it returns whether the round started so the
+        isValidCaptureLast(m) ? captureReport() : [],
+      // §27.9/§27.13 / N5 / §6 / AC7 — approve, polish and back-to-red without a brief. The reply is whether the
+      // decision landed, sent once main has finished acting on it, so the gate's controls hold until then.
+      // Fail-closed to false.
+      [CH.flowAppGateDecision]: async (_e, m) => {
+        if (!isValidFlowAppGateDecision(m)) return false;
+        if (m.option !== 'approve') return humanRunners.decide(m.repoKey, m.step, m.turnKey, m.option);
+        return (await approveFromUi(m.repoKey, m.step, m.turnKey)).kind === 'advanced';
+      },
+      // §27.9/AC4 — request-changes is TWO-way: it returns whether the round started so the
       // feedback composer holds open on a drop and never loses the human's input. Fail-closed to false.
       [CH.flowAppRequestChanges]: (_e, m) =>
-        isValidFlowAppRequestChanges(m) ? runAppGateDecision(m.repoKey, m.step, m.turnKey, 'request-changes', m.feedback) : false,
+        isValidFlowAppRequestChanges(m) ? humanRunners.decide(m.repoKey, m.step, m.turnKey, 'request-changes', m.feedback) : false,
       // §27.9/AC5 — redo is TWO-way like request-changes: it returns whether the work turn re-entered so the redo
       // composer holds open on a drop and never loses the human's instruction. The instruction rides as `note`.
       // Fail-closed to false.
       [CH.flowAppRedo]: (_e, m) =>
-        isValidFlowAppRedo(m) ? runAppGateDecision(m.repoKey, m.step, m.turnKey, 'redo', m.instruction) : false,
+        isValidFlowAppRedo(m) ? humanRunners.decide(m.repoKey, m.step, m.turnKey, 'redo', m.instruction) : false,
+      // §28.4.2 — back-to-red with a brief is TWO-way like redo: it returns whether the flow is back at its return step so the
+      // composer holds open on a failed reopen and never loses the brief. Fail-closed to false.
+      [CH.flowAppBackToRed]: (_e, m) =>
+        isValidFlowAppBackToRed(m) ? humanRunners.decide(m.repoKey, m.step, m.turnKey, 'back-to-red', m.brief) : false,
       // Todo CRUD (§16.4): fail-closed to [] on a malformed payload, so a bad message can never mutate
       // another repo's list. A mutation that moves the n/m count (add/setStatus/delete) pushes
       // flow:onStateChanged so the strip's derived count follows (§24.2.2 S5).
       [CH.todoList]: (_e, m) => (isValidTodoList(m) ? todoStore.list(m.repoKey) : []),
-      [CH.todoAdd]: (_e, m) => {
-        if (!isValidTodoAdd(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.add(m.repoKey, m.text, m.source);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
-      [CH.todoUpdate]: (_e, m) => {
-        if (!isValidTodoUpdate(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.update(m.repoKey, m.id, m.text);
-        audit.recordTodoChange(m.repoKey, before, list);
-        return list;
-      },
-      [CH.todoReorder]: (_e, m) => (isValidTodoReorder(m) ? todoStore.reorder(m.repoKey, m.orderedIds) : []),
-      [CH.todoSetStatus]: (_e, m) => {
-        if (!isValidTodoSetStatus(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.setStatus(m.repoKey, m.id, m.status);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
-      [CH.todoDelete]: (_e, m) => {
-        if (!isValidTodoDelete(m)) return [];
-        const before = todoSnapshot(m.repoKey);
-        const list = todoStore.delete(m.repoKey, m.id);
-        audit.recordTodoChange(m.repoKey, before, list);
-        pushFlowChanged();
-        return list;
-      },
+      [CH.todoAdd]: (_e, m) => isValidTodoAdd(m) ? todoOperations.add(m.repoKey, m.text, m.source) : [],
+      [CH.todoUpdate]: (_e, m) => isValidTodoUpdate(m) ? todoOperations.update(m.repoKey, m.id, m.text) : [],
+      [CH.todoReorder]: (_e, m) => isValidTodoReorder(m) ? todoOperations.reorder(m.repoKey, m.orderedIds) : [],
+      [CH.todoSetStatus]: (_e, m) => isValidTodoSetStatus(m) ? todoOperations.setStatus(m.repoKey, m.id, m.status) : [],
+      [CH.todoDelete]: (_e, m) => isValidTodoDelete(m) ? todoOperations.delete(m.repoKey, m.id) : [],
       // Artifact viewer (§20.1/§20.2): discover/read against the live cwd (see viewerCwd). Read is
       // path-escape-guarded.
       [CH.viewerTree]: (_e, m) => (isValidViewerTree(m) ? discover(viewerCwd(), m.scope) : emptyTree(viewerCwd())),
       [CH.viewerRead]: (_e, m) => (isValidViewerRead(m) ? readArtifact(viewerCwd(), m.relPath) : null),
       // Flow lifecycle (§24.2.2). An illegal transition throws (machine invariant) → the invoke
       // rejects and the strip re-pulls; a malformed payload fails closed to a benign error view.
-      [CH.flowState]: (_e, m) =>
-        isValidFlowRequest(m) ? trackLoop(m.repoKey, withDerived(m.repoKey, flow.state(m.repoKey))) : flowRequestError(),
+      [CH.flowState]: (_e, m) => {
+        if (!isValidFlowRequest(m)) return flowRequestError();
+        const view = trackLoop(m.repoKey, withDerived(m.repoKey, flow.state(m.repoKey)));
+        // A coordinator-produced async notice (busy shell at hand-off) rides exactly
+        // ONE state response: attach it when this view carries none, and consume it so it is not re-sent.
+        if (view.notice !== undefined) return view;
+        const pending = pendingNotices.take(m.repoKey);
+        return pending === undefined ? view : { ...view, notice: pending };
+      },
       [CH.flowStart]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        return withoutTrustedBootstrap(m.repoKey, () =>
-          recordedTransition(m.repoKey, 'start', () => flow.start(m.repoKey)),
-        );
+        return startFlow(m.repoKey);
       },
       // Advancing while NOT ready is a human override (§19.2): warns via a one-shot notice but still
       // completes. Readiness is read from the PRE-advance state — loop readiness for a loop step, else
       // the todo gate (S5).
       [CH.flowAdvance]: (_e, m) => {
-        if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        const pre = withDerived(m.repoKey, flow.state(m.repoKey));
-        const ready = pre.loop ? pre.loop.ready : (pre.derived?.ready ?? true);
-        const view = inTransition(m.repoKey, appLoopEntryFor('advance'), () => flow.advance(m.repoKey));
-        audit.recordTransition(m.repoKey, 'advance', pre, view);
-        if (ready) return trackLoop(m.repoKey, view);
-        const notice = pre.loop
-          ? 'Advanced while the loop still needs you.'
-          : 'Advanced with todos still outstanding.';
-        return trackLoop(m.repoKey, { ...view, notice });
+        if (!isValidFlowAdvance(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
+        return advanceFlow(m.repoKey, m.step);
       },
       [CH.flowRestart]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        return withoutTrustedBootstrap(m.repoKey, () =>
-          recordedTransition(m.repoKey, 'restart', () => flow.restart(m.repoKey)),
-        );
+        const restarted = worktreeLock.withWorktreeLock(m.repoKey, () => preparedRunStart(m.repoKey, 'restart', () => {
+          if (flow.state(m.repoKey).status === 'done' && !trustedAppBootstraps.forgetIfRemovable(m.repoKey)) {
+            return { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: RESTART_KEEPS_PICKUP };
+          }
+          return recordedTransition(m.repoKey, 'restart', () => flow.restart(m.repoKey));
+        }));
+        if (restarted.ok) return restarted.value;
+        return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: restarted.reason });
       },
-      [CH.flowUndo]: (_e, m) =>
-        isValidFlowRequest(m) && knownRepoKeys.has(m.repoKey)
-          ? recordedTransition(m.repoKey, 'undo', () => flow.undo(m.repoKey))
-          : flowRequestError(),
-      // Terminate (#26): inert from not_started / load-error (the control is absent there, AC2) — guard
-      // on the pre-state so a malformed/raced request never clears on an error flow. The audit write is
-      // best-effort (§25.7) and never blocks the reset (AC5–AC7 hold unconditionally). Per AC9/AC10
-      // nothing here signals the terminal process or touches external agent-loop engine state.
+      [CH.flowUndo]: (_e, m) => {
+        if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
+        const held = reviewerRecovery.hold(m.repoKey) ?? pickupHoldRefusal(m.repoKey);
+        if (held !== null) return trackLoop(m.repoKey, { ...withDerived(m.repoKey, flow.state(m.repoKey)), notice: held });
+        return recordedTransition(m.repoKey, 'undo', () => flow.undo(m.repoKey));
+      },
+      // Terminate (#26, §18.7.2 AC6): the flow manager refuses it, writing nothing, unless the run has begun.
+      // The audit write is best-effort (§25.7) and never blocks the reset (AC5–AC7 hold unconditionally). Per
+      // AC9/AC10 nothing here signals the terminal process or touches external agent-loop engine state.
       [CH.flowTerminate]: (_e, m) => {
         if (!isValidFlowRequest(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
-        const before = flow.state(m.repoKey);
-        if (before.status !== 'in_progress' && before.status !== 'done') {
-          return trackLoop(m.repoKey, withDerived(m.repoKey, before));
-        }
-        return terminateFlowLifecycle(m.repoKey);
+        return reviewerRecovery.terminate(m.repoKey);
       },
       // Provide a step's typed input (§18.4 / §24.2.3 T3); the returned view's notice carries any §19.3
       // busy-shell refusal.
-      [CH.flowProvideInput]: (_e, m) => {
+      [CH.flowProvideInput]: async (_e, m) => {
         if (!isValidFlowProvideInput(m) || !knownRepoKeys.has(m.repoKey)) return flowRequestError();
+        const load = resolveActiveDefinition(m.repoKey);
+        const step = load.ok ? load.definition.steps[flow.state(m.repoKey).position - 1] : undefined;
+        const types = stepInputTypes(step);
+        const ticket = await submitTicketInputs(m.values, step, {
+          currentRepository: () => originGitHubRepository(m.repoKey),
+          entryToken: () => currentFlowEntryTokens.get(m.repoKey),
+        });
+        if (ticket.kind === 'stale') return trackLoop(m.repoKey, withDerived(m.repoKey, flow.state(m.repoKey)));
+        if (ticket.kind === 'refused') {
+          const now = flow.state(m.repoKey);
+          const reprompt = now.status === 'in_progress' && now.stepName === m.step ? { prompt: ticket.prompt } : {};
+          return trackLoop(m.repoKey, { ...withDerived(m.repoKey, now), notice: ticket.notice, ...reprompt });
+        }
+        const values = ticket.values;
         const current = flow.state(m.repoKey);
+        const held = pickupHoldRefusal(m.repoKey);
+        if (held !== null) return trackLoop(m.repoKey, { ...withDerived(m.repoKey, current), notice: held });
         if (current.status !== 'in_progress' || current.stepName !== m.step) {
           return trackLoop(m.repoKey, withDerived(m.repoKey, current));
         }
-        audit.recordInputs(m.repoKey, m.values, inputTypeMap(m.repoKey));
-        const view = inTransition(m.repoKey, 're-entry', () => flow.provideInput(m.repoKey, m.values));
+        audit.recordInputs(m.repoKey, values, types);
+        const view = inTransition(m.repoKey, 're-entry', () => flow.provideInput(m.repoKey, values));
         return trackLoop(m.repoKey, withDerived(m.repoKey, view));
       },
       [CH.flowSetTitle]: (_e, m) => {
@@ -1732,6 +1982,43 @@ async function createWindow(): Promise<void> {
         const view = flow.setTitle(m.repoKey, m.title);
         pushFlowChanged();
         return trackLoop(m.repoKey, withDerived(m.repoKey, view));
+      },
+      // §18.7.4 AC7/AC11 — the authoritative main-side write gate. A permitted write changes which flow
+      // resolves, so re-pull the strip to render it (§24.2.2).
+      [CH.flowSetActiveFlow]: (_e, m) => {
+        if (!isValidFlowSetActiveFlow(m) || !knownRepoKeys.has(m.repoKey)) {
+          return { ok: false, reason: 'invalid flow:setActiveFlow request' };
+        }
+        return chooseFlow(m.repoKey, m.id);
+      },
+      [CH.flowClearActiveFlow]: (_e, m) => {
+        if (!isValidFlowClearActiveFlow(m) || !knownRepoKeys.has(m.repoKey)) {
+          return { ok: false, reason: 'invalid flow:clearActiveFlow request' };
+        }
+        const result = activeFlowGate.clear(m.repoKey);
+        if (result.ok) pushFlowChanged();
+        return result;
+      },
+      [CH.flowListCatalog]: (_e, m): FlowCatalogListResult => {
+        if (!isValidFlowListCatalog(m) || !knownRepoKeys.has(m.repoKey)) {
+          return { ok: false, reason: 'invalid flow:listCatalog request' };
+        }
+        return listFlowCatalog(m.repoKey);
+      },
+      // §27.10 — the answer names its offer, so it can never pick for a start the operator was not shown.
+      [CH.flowResolveAdoptTicket]: (_e, m): ResolveAdoptTicketResult => {
+        if (!isValidFlowResolveAdoptTicket(m)) return { ok: false, reason: 'invalid flow:resolveAdoptTicket request' };
+        return appBootstrapCoordinator?.resolveTicket(m.repoKey, m.step, m.choiceId, m.answer) ?? { ok: false, reason: 'no pickup is waiting for a ticket choice' };
+      },
+      [CH.flowConfirmRunPickup]: (_e, m): Promise<ConfirmRunPickupResult> =>
+        isValidFlowConfirmRunPickup(m) && knownRepoKeys.has(m.repoKey)
+          ? pickupConfirmations.confirm(m.repoKey, m.run, m.pr, m.ticket)
+          : Promise.resolve({ ok: false, reason: 'invalid flow:confirmRunPickup request' }),
+      [CH.flowRebindHeldRun]: (_e, m): RebindResult => {
+        if (!isValidFlowRebindHeldRun(m) || !knownRepoKeys.has(m.repoKey)) {
+          return { ok: false, reason: 'invalid flow:rebindHeldRun request' };
+        }
+        return lifecycle.rebind(m.repoKey, m.choice, m.ifStepMissing);
       },
       // §24.2.3 T7 — resolve a ref's detail for the popout (best-effort; null degrades to bare number).
       [CH.flowGithubRef]: (_e, m): Promise<GithubRef | null> =>
@@ -1750,7 +2037,7 @@ async function createWindow(): Promise<void> {
       [CH.todoTemplateList]: (_e, m) => {
         if (!isValidTemplateList(m)) return { templates: [] };
         if (flow.state(m.repoKey).status !== 'in_progress') return { templates: [] };
-        const load = loadFlowDefinitionLocalFirst(m.repoKey, flowGlobalDir);
+        const load = resolveActiveDefinition(m.repoKey);
         const templates = load.ok ? listTodoTemplates(todoTemplatesDir(load.flowDir)) : [];
         const defaultRef = flow.state(m.repoKey).templateRef;
         return defaultRef ? { templates, defaultRef } : { templates };
@@ -1763,31 +2050,41 @@ async function createWindow(): Promise<void> {
         pushFlowChanged(); // instantiation can add todos → the strip's n/m total moves (§24.2.2 S5)
         return list;
       },
-      [CH.cliInstall]: (_e, m): CliInstallResult =>
-        handleCliInstall(m, () => ({
-          home: os.homedir(),
-          shell: resolveShellPath(process.env, os.userInfo().shell ?? undefined),
-          currentPath: process.env.PATH ?? '',
-          invocation: resolveLaunchInvocation(
-            process.execPath,
-            process.defaultApp === true,
-            process.argv[1],
-            process.cwd(),
-          ),
-        })),
-      // Install bundled examples (§18.1/§23.4/§26.5): bundles resolve build-aware (packaged resources vs
-      // the unpackaged app path); the flow lands in the GLOBAL flow home read back by
-      // loadFlowDefinitionLocalFirst, and the definitions, persona skills and commands land in the
-      // user-level Claude config directories that the engine and Claude Code discover from.
+      // Install bundled examples (§18.1/§23.4/§27.8): bundles resolve build-aware (packaged resources vs
+      // the unpackaged app path); the flow lands in the GLOBAL flow home read back as the global fallback by
+      // resolveActiveDefinition, and the app loop definitions and commands land in the user-level
+      // Claude config directories that the engine and Claude Code discover from.
       [CH.installExamplesPreview]: (_e, m) => installExamples.preview(m),
       [CH.installExamplesApply]: (_e, m) => installExamples.apply(m),
+      [CH.setupStatus]: (_e, m): Promise<SetupStatusReply> =>
+        isValidSetupStatus(m) && knownRepoKeys.has(m.repoKey)
+          ? setupStatus(m.repoKey)
+          : Promise.resolve({ ok: false, reason: 'invalid setup:status request' }),
+      [CH.setupDismiss]: (_e, m): SetupDismissReply =>
+        isValidSetupDismiss(m) && (m.dismissal.kind !== 'repo' || knownRepoKeys.has(m.dismissal.repoKey))
+          ? setupCheck.dismiss(m.dismissal)
+          : { ok: false, reason: 'invalid setup:dismiss request' },
+      [CH.setupAgentState]: (_e, m): HostedAgentState => (isValidSetupAgentState(m) ? hostedAgentState() : 'absent'),
     },
   );
+
+  let auditClose: Promise<void> | undefined;
+  let auditClosed = false;
+  win.on('close', event => {
+    if (auditClosed) return;
+    event.preventDefault();
+    auditClose ??= sessionAudit.close().finally(() => {
+      auditClosed = true;
+      win.close();
+    });
+  });
 
   win.on('closed', () => {
     // §5 grace-kept-open close: the shell may already have exited, so ptyProcess.kill() can throw
     // ESRCH — each step is isolated so one failure never strands the others (disposeAll).
     disposeAll([
+      unregisterController,
+      () => todoDelivery.close(),
       () => disposeIpc(),
       () => ptyProcess.kill(),
       () => scanner.dispose(),
@@ -1797,36 +2094,20 @@ async function createWindow(): Promise<void> {
       () => shadow.dispose(),
       () => stopViewerWatch(),
       () => {
-        for (const stop of loopWatchers.values()) stop();
-        loopWatchers.clear();
-      },
-      () => {
-        if (turnTimer) clearTimeout(turnTimer);
-      },
-      () => {
         if (appTurnTimer) clearTimeout(appTurnTimer);
+        if (agentWaitTimer) clearTimeout(agentWaitTimer);
       },
       () => disposeCostSampleTimers(),
-      () => unwatchTurnDone?.(),
       () => unwatchAppTurnDone?.(),
     ]);
   });
 
-  const target = resolveRendererTarget({
-    isPackaged: app.isPackaged,
-    rendererUrl: process.env.ELECTRON_RENDERER_URL,
-  });
-  if (target.kind === 'url') await win.loadURL(target.url);
-  else await win.loadFile(path.join(__dirname, '../renderer/index.html'));
-
-  outputGate.open();
-
-  // §26.11 / L8 — on launch, auto-resume an interrupted run in the launch-root repo (the §23.4 spawn cwd).
-  // Absent/complete/human-owned state is a no-op. The deferred turn injects once the hosted instance is
-  // injectable (§26.2). (The best-effort mid-session `cd`-into-repo resume trigger is a recorded v1 gap:
-  // once the hosted instance occupies the shell the cwd rarely changes, and injecting a resumed turn into a
-  // bare bash prompt before an agent is launched is the §26.11/B11 no-interlock risk — deferred.)
-  resumeLoop(launchRoot);
+  const rendererReady = (event: Electron.IpcMainEvent, message: { sessionId?: unknown }) => {
+    if (event.sender === win.webContents && message?.sessionId === SESSION_ID) outputGate.open();
+  };
+  ipcMain.on(CH.startupRendered, rendererReady);
+  win.once('closed', () => ipcMain.removeListener(CH.startupRendered, rendererReady));
+  releaseStartup();
 }
 
 app.whenReady().then(createWindow);

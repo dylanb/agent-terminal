@@ -1,7 +1,5 @@
-// The §27 loop-view provider — the READ meeting point of the coexistence seam (§27.15), engine-selected
-// on a flow step's `app` namespace. It resolves the bound app-def and owns the WHOLE loop view the strip
-// and panel render, reading no §26 loop state, so a §27-bound step renders with the §26 defs and §26 loop
-// state absent. Two shapes:
+// The §27 loop-view provider, selected by an `app` namespace or by its absence. It resolves the bound
+// app-def and owns the WHOLE loop view the strip and panel render. Two shapes:
 //   - a def that resolved before any round → a RUN-LESS view: its declared gate options, display-only
 //     (actionable false — the refusal guard is at the write operation, not the render), no iteration (no
 //     round has run — never a fabricated 0), not human-needed, advance gate false (§19.2 override is the
@@ -9,34 +7,41 @@
 //   - a def that failed to resolve / parse / confine → a FAILURE view carrying the reason (AC 6),
 //     human-needed so the cue and OS notifier surface it, with no round.
 
-import type { FlowLoopView } from '../shared/ipc';
+import { LOOP_STATUS_ERROR } from '../shared/loopGate';
+import type { FlowAutoGateView, FlowLoopView } from '../shared/ipc';
 import { isHumanNeededStatus } from '../shared/loopStatus';
-import { resolveLoopDefV2, type LoopDefV2Context } from './loopDefV2';
+import { readEpicSubTicketsAtGate } from './epicPromotion';
+import { resolveLoopDefV2, type LoopDefV2Context, type LoopDefV2, type LoopDefV2Result } from './loopDefV2';
 import { catalogPersonas } from './reviewTurn';
-import { readAppLoopState, isPolishActiveForStep } from './appLoopState';
+import { readAppLoopState, isPolishActiveForStep, readChangedTests } from './appLoopState';
 import type { AppLoopEngine, AppLoopLiveError } from './appLoopEngine';
 
 /** The run-less/failure status strings the §27 provider emits (§27-owned, mapped to a tone by the strip;
- *  never a §26 vocabulary term). `error` reuses the existing loop-error surface so the reason row renders. */
+ *  a closed vocabulary of its own). `error` reuses the existing loop-error surface so the reason row renders. */
 export const APP_LOOP_STATUS_RUN_LESS = 'not-started';
-export const APP_LOOP_STATUS_ERROR = 'error';
+export const APP_LOOP_STATUS_ERROR = LOOP_STATUS_ERROR;
 /** The live §27 work-turn statuses the provider mirrors from the persisted run state (§27.12). Equal to the
  *  `AppLoopRunState` status values (appLoopState.ts) — one vocabulary the writer and this reader share. */
 export const APP_LOOP_STATUS_WORKING = 'working';
 export const APP_LOOP_STATUS_COMPLETE = 'complete';
 
-export function deriveAppLoopView(
-  name: string,
-  ctx: LoopDefV2Context,
-  liveError?: AppLoopLiveError | null,
-  cost?: string | null,
-): FlowLoopView {
-  // §27.11/§27.15
-  const withCost = (view: FlowLoopView): FlowLoopView => (cost ? { ...view, cost } : view);
+// §28.7 — the gate preview reads the SAME source the promotion executor does (readEpicSubTicketsAtGate), so what
+// the operator is shown and what promotion creates cannot drift.
+function epicPreviewAtGate(def: LoopDefV2): FlowLoopView['epic'] {
+  const subs = readEpicSubTicketsAtGate(def);
+  return subs ? { subTickets: subs.map((t) => ({ index: t.index, title: t.title })) } : undefined;
+}
+
+export function deriveAppLoopView(name: string, ctx: LoopDefV2Context, liveError?: AppLoopLiveError | null, resolved?: LoopDefV2Result, cost?: string | null): FlowLoopView {
+  const view = deriveTurnView(name, ctx, liveError, resolved);
+  return cost ? { ...view, cost } : view;
+}
+
+function deriveTurnView(name: string, ctx: LoopDefV2Context, liveError?: AppLoopLiveError | null, resolved?: LoopDefV2Result): FlowLoopView {
   // §27.4/§27.6/AC5/AC8 — the def is resolved once and reused on every surfacing branch: the reviewer catalog
   // AND the gate options both come from it, so the terminal consolidator gate (a run-state view) can show the
   // verdict and the def's options together. Both are absent when the def does not resolve.
-  const r = resolveLoopDefV2(name, ctx);
+  const r = resolved ?? resolveLoopDefV2(name, ctx);
   const catalog = r.ok ? catalogPersonas(r.def) : undefined;
   const gateOptions = r.ok ? r.def.gate.map((g) => g.option) : [];
   // §27.12c — when the status:error write could not land (ENOSPC/EPERM/a planted symlink), the persisted
@@ -44,7 +49,7 @@ export function deriveAppLoopView(
   // identity) so the §27 route-out is never a dead-end. It is the freshest signal, so it wins over a stale
   // persisted status; a live error for a DIFFERENT loop is not this step's.
   if (liveError && liveError.loop === name) {
-    return withCost({
+    return {
       status: APP_LOOP_STATUS_ERROR,
       pr: null,
       branch: null,
@@ -53,9 +58,10 @@ export function deriveAppLoopView(
       humanNeeded: isHumanNeededStatus(APP_LOOP_STATUS_ERROR),
       appTurn: { step: liveError.step, turnKey: liveError.turnKey },
       errorReason: liveError.reason,
+      ...(liveError.stalled ? { stalled: true } : {}),
       ...(liveError.round !== undefined ? { iteration: liveError.round } : {}),
       ...(catalog ? { catalog } : {}),
-    });
+    };
   }
   // §27.12 — once a work turn has run, the persisted §27 run-state is the live view: mirror its status
   // (working/error/complete) and carry the turn identity the route-out acts on. `error` is classified
@@ -77,7 +83,14 @@ export function deriveAppLoopView(
     // tier is a supported authoring path), and narrowing that to approve-only yields an empty, actionable gate —
     // an unrecoverable dead end. Fail toward the def's full controls, never toward zero (CLAUDE.md / CWE-20).
     const shownOptions = inPolish && gateOptions.includes('approve') ? gateOptions.filter((o) => o === 'approve') : gateOptions;
-    return withCost({
+    // §28.5.3/§28.8.3 — the changed-test flag (a GREEN turn's or a refactor round's, recorded in its own file),
+    // surfaced when it is for THIS run's step and names at least one file. Step-keyed by design, matching
+    // readChangedTests (the flag never crosses a phase boundary); an empty record does not show. Read fresh each
+    // pull, like the polish flag.
+    const changedRec = readChangedTests(ctx.repoDir);
+    const changedTests = changedRec && changedRec.step === run.step && changedRec.paths.length > 0 ? changedRec.paths : null;
+    const epic = atGate && r.ok ? epicPreviewAtGate(r.def) : undefined;
+    return {
       status: run.status,
       pr: null,
       branch: null,
@@ -95,13 +108,15 @@ export function deriveAppLoopView(
       ...(catalog ? { catalog } : {}),
       ...(atGate ? { gateOptions: shownOptions } : {}),
       ...(inPolish ? { polish: true } : {}),
+      ...(changedTests ? { changedTests } : {}),
       ...(run.chosenRoster ? { chosenRoster: run.chosenRoster } : {}),
       ...(run.verdict ? { verdict: run.verdict } : {}),
       ...(run.verdictReason ? { verdictReason: run.verdictReason } : {}),
-    });
+      ...(epic ? { epic } : {}),
+    };
   }
   if (!r.ok) {
-    return withCost({
+    return {
       status: APP_LOOP_STATUS_ERROR,
       pr: null,
       branch: null,
@@ -109,9 +124,9 @@ export function deriveAppLoopView(
       actionable: false,
       humanNeeded: true,
       errorReason: r.reason,
-    });
+    };
   }
-  return withCost({
+  return {
     status: APP_LOOP_STATUS_RUN_LESS,
     pr: null,
     branch: null,
@@ -119,8 +134,11 @@ export function deriveAppLoopView(
     actionable: false,
     humanNeeded: false,
     ...(gateOptions.length > 0 ? { gateOptions } : {}),
-  });
+  };
 }
+
+/** §27.9.1 */
+export type AutoGateViewFor = (repoKey: string, step: string, turnKey: string) => FlowAutoGateView | undefined;
 
 /** The flow manager's §27 loop-view provider: reconstruct a relaunch-stranded turn to routable BEFORE the
  *  live error is read, then derive the view from it + the resolved def (§27.12/§27.15). Without this a
@@ -131,8 +149,42 @@ export function provideAppLoopView(
   engine: Pick<AppLoopEngine, 'activeRepoDir' | 'resume' | 'liveErrorFor'>,
   name: string,
   ctx: LoopDefV2Context,
+  autoGateViewFor?: AutoGateViewFor,
+  resolveDef?: (name: string) => LoopDefV2Result,
   cost?: string | null,
 ): FlowLoopView {
   if (engine.activeRepoDir() !== ctx.repoDir) engine.resume(ctx.repoDir);
-  return deriveAppLoopView(name, ctx, engine.liveErrorFor(ctx.repoDir), cost);
+  return observeAppLoopView(engine, name, ctx, autoGateViewFor, resolveDef, cost);
+}
+
+export function observeAppLoopView(
+  engine: Pick<AppLoopEngine, 'liveErrorFor'>,
+  name: string,
+  ctx: LoopDefV2Context,
+  autoGateViewFor?: AutoGateViewFor,
+  resolveDef?: (name: string) => LoopDefV2Result,
+  cost?: string | null,
+): FlowLoopView {
+  const view = deriveAppLoopView(name, ctx, engine.liveErrorFor(ctx.repoDir), resolveDef?.(name), cost);
+  const autoGate = view.appTurn ? autoGateViewFor?.(ctx.repoDir, view.appTurn.step, view.appTurn.turnKey) : haltAtForeignRunState(ctx.repoDir, autoGateViewFor);
+  if (!autoGate) return view;
+  return { ...view, autoGate, humanNeeded: autoGateHumanNeeded(view, autoGate) };
+}
+
+/** §27.9.1 N9b.6(l) — an engine halt over a run-state naming another loop is still shown at its gate. */
+function haltAtForeignRunState(repoDir: string, autoGateViewFor?: AutoGateViewFor): FlowAutoGateView | undefined {
+  const run = autoGateViewFor && readAppLoopState(repoDir);
+  if (!run) return undefined;
+  const shown = autoGateViewFor(repoDir, run.step, run.turnKey);
+  return shown && shown.haltReasons.length > 0 ? shown : undefined;
+}
+
+/** §27.9.1 N9b.5(e) — the one human-needed derivation for a view carrying `autoGate`. */
+function autoGateHumanNeeded(view: FlowLoopView, autoGate: FlowAutoGateView): boolean {
+  return (
+    (view.actionable && !autoGate.deciding) ||
+    autoGate.hung ||
+    autoGate.haltReasons.length > 0 ||
+    isHumanNeededStatus(view.status)
+  );
 }

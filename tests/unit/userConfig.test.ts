@@ -4,14 +4,14 @@ import path from 'node:path';
 import {
   userConfigRoot,
   userConfigRootFrom,
+  userClaudeStateFileFrom,
   userConfigLoopsDir,
-  userConfigSkillsDir,
   userConfigCommandsDir,
 } from '../../src/main/userConfig';
 
-// The user-level Claude config root is ONE definition (§24.2.3): the engine's loop-config location, the
-// skills location and the commands location all hang off it, so a single CLAUDE_CONFIG_DIR redirect
-// covers every destination the installer writes.
+// The user-level Claude config root is ONE definition (§24.2.3): the engine's loop-config location and the
+// commands location all hang off it, so a single CLAUDE_CONFIG_DIR redirect covers every destination the
+// installer writes.
 
 const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
 afterEach(() => {
@@ -54,7 +54,6 @@ describe('userConfigRoot', () => {
       process.env.CLAUDE_CONFIG_DIR = v;
       expect(userConfigRoot()).toBeNull();
       expect(userConfigLoopsDir()).toBeNull();
-      expect(userConfigSkillsDir()).toBeNull();
       expect(userConfigCommandsDir()).toBeNull();
     },
   );
@@ -83,7 +82,6 @@ describe('userConfigRoot', () => {
     delete process.env.CLAUDE_CONFIG_DIR;
     for (const dir of [
       userConfigLoopsDir(configDir),
-      userConfigSkillsDir(configDir),
       userConfigCommandsDir(configDir),
     ]) {
       expect(dir).not.toBeNull();
@@ -92,19 +90,28 @@ describe('userConfigRoot', () => {
   });
 });
 
-describe('the three destination branches all derive from the one root', () => {
-  it('places loops, skills and commands directly under the root', () => {
+describe('the destination branches all derive from the one root', () => {
+  it('places loops and commands directly under the root', () => {
     const root = '/cfg';
     expect(userConfigLoopsDir(root)).toBe(path.join(root, 'loops'));
-    expect(userConfigSkillsDir(root)).toBe(path.join(root, 'skills'));
     expect(userConfigCommandsDir(root)).toBe(path.join(root, 'commands'));
   });
 
-  it('redirects all three together when CLAUDE_CONFIG_DIR moves', () => {
+  it('redirects both together when CLAUDE_CONFIG_DIR moves', () => {
     process.env.CLAUDE_CONFIG_DIR = '/redirected';
-    for (const dir of [userConfigLoopsDir(), userConfigSkillsDir(), userConfigCommandsDir()]) {
+    for (const dir of [userConfigLoopsDir(), userConfigCommandsDir()]) {
       expect(dir).not.toBeNull();
       expect((dir as string).startsWith('/redirected' + path.sep)).toBe(true);
     }
+  });
+});
+
+describe("Claude Code's state file", () => {
+  it('sits inside CLAUDE_CONFIG_DIR when set, else at <home>/.claude.json, and is refused for a relative override', () => {
+    expect({
+      override: userClaudeStateFileFrom({ CLAUDE_CONFIG_DIR: ' /cfg/claude ' }, '/home/op'),
+      home: userClaudeStateFileFrom({}, '/home/op'),
+      relative: userClaudeStateFileFrom({ CLAUDE_CONFIG_DIR: 'cfg' }, '/home/op'),
+    }).toEqual({ override: '/cfg/claude/.claude.json', home: '/home/op/.claude.json', relative: null });
   });
 });

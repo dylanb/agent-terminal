@@ -2,14 +2,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deriveAppLoopView } from '../../src/main/loopViewV2';
+import { deriveAppLoopView, provideAppLoopView, type AutoGateViewFor } from '../../src/main/loopViewV2';
+import type { FlowAutoGateView } from '../../src/shared/ipc';
 import type { LoopDefV2Tiers } from '../../src/main/loopDefV2';
-import { writeAppLoopState, enterPolish } from '../../src/main/appLoopState';
+import { writeAppLoopState, enterPolish, recordChangedTests } from '../../src/main/appLoopState';
+import { APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR } from '../../src/main/appLoopPaths';
+import { exampleEpicPlan } from '../../src/shared/epicPlan';
 
 // The §27 loop-view provider (the READ meeting point, engine-selected on the flow step's `app` namespace):
 // it resolves the bound app-def and produces the whole loop view the strip/panel render — a run-less view
 // (gate options display-only, no round has run) or a def-failure view carrying the reason (AC 6). It reads
-// no §26 loop state, so a §27 step renders with §26 defs and §26 loop state absent (AC "neither path").
+// no retired-engine loop state, so a §27 step renders with the retired engine's defs and loop state both absent (AC "neither path").
 
 const DEF = (opts: string[], reviewers: string[] = []): string => `version: v2
 name: plan-loop
@@ -33,7 +36,7 @@ pickup:
 let appDir: string;
 let repoDir: string;
 function tiers(): LoopDefV2Tiers {
-  return { operator: null, appBundled: join(appDir, 'loops-v2') };
+  return { operator: null, appBundled: join(appDir, 'loops-v2'), retired: null };
 }
 function plant(name: string, opts: string[], reviewers: string[] = []): void {
   const defDir = join(appDir, 'loops-v2', name);
@@ -338,6 +341,13 @@ describe('deriveAppLoopView — live-error fallback when the persisted state can
     expect(view.appTurn).toEqual({ step: 'plan', turnKey: 'review-plan' });
   });
 
+  it('says a stalled turn is stalled, so the panel can say how to get the agent going (§27.12)', () => {
+    plant('plan-loop', ['approve']);
+    const live = { kind: 'turn-error' as const, loop: 'plan-loop', step: 'plan', turnKey: 'work-plan', reason: 'stalled: no terminal activity' };
+    expect(deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir }, { ...live, stalled: true }).stalled).toBe(true);
+    expect(deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir }, live).stalled).toBeUndefined();
+  });
+
   it('ignores a live error belonging to a different loop (falls back to the run-less view)', () => {
     plant('plan-loop', ['approve']);
     const view = deriveAppLoopView(
@@ -347,5 +357,247 @@ describe('deriveAppLoopView — live-error fallback when the persisted state can
     );
     expect(view.status).toBe('not-started');
     expect(view.appTurn).toBeUndefined();
+  });
+});
+
+// §28.5.3/§28.8.3 — the changed-tests flag surfaces on the loop view when the machine detected a test-glob file
+// changed during a GREEN turn (recorded under the run's step). Non-blocking detect-and-escalate: it rides the
+// view for the review round + human gate to see. A step-mismatched or empty (clean-green) record does not show.
+describe('deriveAppLoopView — the changed-tests flag (§28.5.3)', () => {
+  const FIXED = (): Date => new Date('2026-07-17T12:00:00.000Z');
+  const seedRun = (step = 'plan'): void => {
+    plant('plan-loop', ['approve'], ['review-plan-principal']);
+    writeAppLoopState(
+      repoDir,
+      { loop: 'plan-loop', step, turnKey: 'consolidate-plan', status: 'complete', round: 2, verdict: 'clean' },
+      FIXED,
+    );
+  };
+
+  it('surfaces the changed-test flag naming the files recorded under the run step', () => {
+    seedRun('plan');
+    recordChangedTests(repoDir, 'plan', ['tests/a.test.ts', 'tests/b.test.ts']);
+    const view = deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir });
+    expect(view.changedTests).toEqual(['tests/a.test.ts', 'tests/b.test.ts']);
+  });
+
+  it('does NOT surface a flag recorded under a DIFFERENT step (step-match, §12)', () => {
+    seedRun('plan');
+    recordChangedTests(repoDir, 'some-other-step', ['tests/a.test.ts']);
+    const view = deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir });
+    expect(view.changedTests).toBeUndefined();
+  });
+
+  it('does NOT surface an empty-paths flag (a clean GREEN records [], which is not a flag to show)', () => {
+    seedRun('plan');
+    recordChangedTests(repoDir, 'plan', []);
+    const view = deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir });
+    expect(view.changedTests).toBeUndefined();
+  });
+
+  it('does NOT surface a flag when none was recorded', () => {
+    seedRun('plan');
+    const view = deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir });
+    expect(view.changedTests).toBeUndefined();
+  });
+});
+
+// §28.7 — the epic overlay: when an epic-capable loop (its approve gate declares a `promote` side-effect) reaches
+// its gate and its `plan` artifact is classified an epic, the view carries the parsed sub-ticket split so the
+// panel can show the operator what promotion will create BEFORE they approve (§27.10 "the plan gate is where a
+// human judges whether the split is right"). Derived main-side from the same epicPlan grammar promotion reads.
+describe('deriveAppLoopView — epic classification at the gate (§28.7)', () => {
+  const FIXED = (): Date => new Date('2026-07-17T12:00:00.000Z');
+  const EPIC_DEF = (name: string, promote: boolean): string => `version: v2
+name: ${name}
+work:
+  recipe: prompts/work.md
+  artifact: plan
+reviewers:
+  []
+consolidator:
+  recipe: prompts/consolidate.md
+boundaries: []
+report:
+  sections: [summary]
+gate:
+  - option: approve
+    side_effects:${promote ? '\n      - kind: promote\n        artifact: plan' : ' []'}
+outputs:
+  - id: plan
+    path: plan.md
+`;
+  function plantEpic(name: string, promote: boolean): void {
+    const defDir = join(appDir, 'loops-v2', name);
+    mkdirSync(join(defDir, 'prompts'), { recursive: true });
+    writeFileSync(join(defDir, 'prompts', 'work.md'), 'do work\n');
+    writeFileSync(join(defDir, 'prompts', 'consolidate.md'), 'judge\n');
+    writeFileSync(join(defDir, `${name}.yaml`), EPIC_DEF(name, promote));
+  }
+  function writePlanArtifact(text: string): void {
+    const dir = join(repoDir, ...APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'plan.md'), text);
+  }
+  function seedGate(name: string): void {
+    writeAppLoopState(
+      repoDir,
+      { loop: name, step: 'plan-bundle', turnKey: 'consolidate-plan-bundle', status: 'complete', round: 1, verdict: 'clean' },
+      FIXED,
+    );
+  }
+
+  it('surfaces the parsed sub-ticket split when the gate plan is classified an epic', () => {
+    plantEpic('plan-bundle-loop', true);
+    writePlanArtifact(exampleEpicPlan(3));
+    seedGate('plan-bundle-loop');
+    const view = deriveAppLoopView('plan-bundle-loop', { tiers: tiers(), repoDir });
+    expect(view.epic?.subTickets.map((t) => t.index)).toEqual([1, 2, 3]);
+    // a concrete title, so a regression mapping the wrong field (e.g. body) into `title` is caught
+    expect(view.epic?.subTickets[0].title).toBe('Slice 1 of the feature');
+  });
+
+  it('still renders the gate (no epic) when the plan artifact is absent — a momentary miss must not throw', () => {
+    plantEpic('plan-bundle-loop', true);
+    seedGate('plan-bundle-loop'); // no writePlanArtifact — the artifact does not exist
+    const ctx = { tiers: tiers(), repoDir };
+    expect(() => deriveAppLoopView('plan-bundle-loop', ctx)).not.toThrow();
+    expect(deriveAppLoopView('plan-bundle-loop', ctx).epic).toBeUndefined();
+  });
+
+  it('caps the plan read (CWE-400): an oversized plan artifact yields no epic and does not block/throw', () => {
+    plantEpic('plan-bundle-loop', true);
+    // a well-formed epic plan padded past the 2 MiB read cap
+    writePlanArtifact(`${exampleEpicPlan(2)}\n${'x'.repeat(3 * 1024 * 1024)}\n`);
+    seedGate('plan-bundle-loop');
+    const ctx = { tiers: tiers(), repoDir };
+    expect(() => deriveAppLoopView('plan-bundle-loop', ctx)).not.toThrow();
+    expect(deriveAppLoopView('plan-bundle-loop', ctx).epic).toBeUndefined();
+  });
+
+  it('carries no epic split when the gate plan is a plain single-ticket plan', () => {
+    plantEpic('plan-bundle-loop', true);
+    writePlanArtifact('# plan\n\na single-ticket plan\n');
+    seedGate('plan-bundle-loop');
+    const view = deriveAppLoopView('plan-bundle-loop', { tiers: tiers(), repoDir });
+    expect(view.epic).toBeUndefined();
+  });
+
+  it('carries no epic split when a NOT-well-formed epic plan would silently drop a slice (dup index)', () => {
+    // A plan classified an epic but malformed — a repeated sub-ticket index — must not raise a promotable
+    // preview: the executor keys on index, so promoting it would create fewer issues than the preview names
+    // (a silent loss of an approved slice on an irreversible action). The gate rejects it via epicPlanWellFormed.
+    plantEpic('plan-bundle-loop', true);
+    writePlanArtifact(['Classification: epic', '## Sub-tickets',
+      '### Sub-ticket 1 — Slice A', 'Acceptance criteria: a',
+      '### Sub-ticket 1 — Slice B', 'Acceptance criteria: b', ''].join('\n'));
+    seedGate('plan-bundle-loop');
+    expect(deriveAppLoopView('plan-bundle-loop', { tiers: tiers(), repoDir }).epic).toBeUndefined();
+  });
+
+  it('carries no epic split when a sub-ticket is missing its acceptance-criteria line (not well-formed)', () => {
+    plantEpic('plan-bundle-loop', true);
+    writePlanArtifact('Classification: epic\n\n## Sub-tickets\n\n### Sub-ticket 1 — No AC here\n\nsome plan text\n');
+    seedGate('plan-bundle-loop');
+    expect(deriveAppLoopView('plan-bundle-loop', { tiers: tiers(), repoDir }).epic).toBeUndefined();
+  });
+
+  it('carries no epic split for a loop whose gate declares no promote side-effect', () => {
+    plantEpic('plan-loop', false);
+    writePlanArtifact(exampleEpicPlan(2));
+    seedGate('plan-loop');
+    const view = deriveAppLoopView('plan-loop', { tiers: tiers(), repoDir });
+    expect(view.epic).toBeUndefined();
+  });
+
+  it('carries no epic split mid-work (no verdict reached — not yet at the gate)', () => {
+    plantEpic('plan-bundle-loop', true);
+    writePlanArtifact(exampleEpicPlan(2));
+    writeAppLoopState(repoDir, { loop: 'plan-bundle-loop', step: 'plan-bundle', turnKey: 'work-plan-bundle', status: 'working' }, FIXED);
+    const view = deriveAppLoopView('plan-bundle-loop', { tiers: tiers(), repoDir });
+    expect(view.epic).toBeUndefined();
+  });
+});
+
+// §27.9.1 N9b.5(e) — `humanNeeded` reads the gate controller's state through the injected `autoGateViewFor`
+// seam: a gate the engine is deciding is not human-needed, a hung accepted approve is, and a run the seam
+// reports nothing for keeps today's view with no `autoGate` field (AC7).
+describe('provideAppLoopView — per-step gate authority (§27.9.1)', () => {
+  const FIXED = (): Date => new Date('2026-07-17T12:00:00.000Z');
+  const idle: FlowAutoGateView = { deciding: false, hung: false, haltReasons: [] };
+  const engine = { activeRepoDir: () => repoDir, resume: () => {}, liveErrorFor: () => null };
+  const seamFor = (step: string, turnKey: string, view: FlowAutoGateView): AutoGateViewFor =>
+    (k, s, t) => (k === repoDir && s === step && t === turnKey ? view : undefined);
+
+  it('a clean gate the engine is deciding is not human-needed and carries the seam\'s autoGate', () => {
+    plant('plan-loop', ['approve', 'request-changes']);
+    writeAppLoopState(
+      repoDir,
+      { loop: 'plan-loop', step: 'plan', turnKey: 'consolidate-plan', status: 'complete', round: 1, verdict: 'clean' },
+      FIXED,
+    );
+    const deciding = { ...idle, deciding: true };
+    const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, seamFor('plan', 'consolidate-plan', deciding));
+    expect(view.humanNeeded).toBe(false);
+    expect(view.autoGate).toEqual(deciding);
+  });
+
+  it('an accepted run whose approve hung is human-needed', () => {
+    plant('plan-loop', ['approve', 'request-changes']);
+    writeAppLoopState(repoDir, { loop: 'plan-loop', step: 'plan', turnKey: 'consolidate-plan', status: 'accepted' }, FIXED);
+    const hung = { ...idle, hung: true };
+    const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, seamFor('plan', 'consolidate-plan', hung));
+    expect(view.humanNeeded).toBe(true);
+    expect(view.autoGate).toEqual(hung);
+  });
+
+  it('an accepted run whose engine approve is still running its effects is not human-needed (negative pair)', () => {
+    plant('plan-loop', ['approve', 'request-changes']);
+    writeAppLoopState(repoDir, { loop: 'plan-loop', step: 'plan', turnKey: 'consolidate-plan', status: 'accepted' }, FIXED);
+    const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, seamFor('plan', 'consolidate-plan', idle));
+    expect(view.humanNeeded).toBe(false);
+    expect(view.autoGate).toEqual(idle);
+  });
+
+  it('a run the seam reports nothing for carries no autoGate and keeps today\'s humanNeeded (AC7 pin)', () => {
+    plant('plan-loop', ['approve', 'request-changes']);
+    writeAppLoopState(
+      repoDir,
+      { loop: 'plan-loop', step: 'plan', turnKey: 'consolidate-plan', status: 'complete', round: 1, verdict: 'clean' },
+      FIXED,
+    );
+    const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, () => undefined);
+    expect(view).not.toHaveProperty('autoGate');
+    expect(view.humanNeeded).toBe(true);
+  });
+
+  describe('a run-state naming another loop (N9b.6(l))', () => {
+    const foreign = (): void =>
+      writeAppLoopState(
+        repoDir,
+        { loop: 'other-loop', step: 'plan', turnKey: 'consolidate-plan', status: 'complete', round: 1, verdict: 'clean' },
+        FIXED,
+      );
+
+    it('carries a halt the engine showed at that gate', () => {
+      plant('plan-loop', ['approve', 'request-changes']);
+      foreign();
+      const halted = { ...idle, haltReasons: [{ reason: 'approve-not-persisted' as const, detail: 'the run-state names loop other-loop' }] };
+      const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, seamFor('plan', 'consolidate-plan', halted));
+      expect(view.autoGate).toEqual(halted);
+      expect(view.humanNeeded).toBe(true);
+    });
+
+    it.each([
+      ['the engine is still deciding', { ...idle, deciding: true }],
+      ['the engine has shown no halt', idle],
+    ] as const)('carries no autoGate and keeps the view\'s humanNeeded when %s', (_label, seamView) => {
+      plant('plan-loop', ['approve', 'request-changes']);
+      foreign();
+      const without = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir });
+      const view = provideAppLoopView(engine, 'plan-loop', { tiers: tiers(), repoDir }, seamFor('plan', 'consolidate-plan', seamView));
+      expect(view).not.toHaveProperty('autoGate');
+      expect(view.humanNeeded).toBe(without.humanNeeded);
+    });
   });
 });

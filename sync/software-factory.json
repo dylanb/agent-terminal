@@ -1,0 +1,9 @@
+{
+  "remote": "software-factory",
+  "branch": "main",
+  "urlEnv": "SOFTWARE_FACTORY_URL",
+  "lastSync": {
+    "commit": "a7c55fda5d2c925def99e5ffbe844db4e089c8e7",
+    "syncedAt": "2026-11-13"
+  }
+}

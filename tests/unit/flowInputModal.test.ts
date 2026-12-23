@@ -24,6 +24,8 @@ afterEach(() => {
 
 const field = (name: string): HTMLElement | undefined =>
   [...host.querySelectorAll<HTMLElement>('.field')].find((f) => f.querySelector('.nm')?.textContent === name);
+const buttonNamed = (name: string): HTMLElement | null =>
+  [...host.querySelectorAll<HTMLElement>('button, [role="button"]')].find((b) => b.textContent?.trim() === name) ?? null;
 
 describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
   it('renders a labelled field per input with its catalog type and the bootstrap helper', () => {
@@ -32,10 +34,23 @@ describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
     expect(f).toBeTruthy();
     expect(f!.querySelector('.ty')?.textContent).toBe('github-ticket');
     expect(f!.querySelector('input')).toBeTruthy();
-    // The helper names the in-app bootstrap action that runs on entry (§26.9).
-    expect(host.querySelector('.flow-modal h3')?.textContent).toContain('plan');
+    // The helper names the bound def's OWN bootstrap contract that runs on entry (AC 10), scoped to the
+    // element aria-describedby resolves to — its accessible description — and cites no retired section (AC 9).
+    expect(host.querySelector('.flow-modal h3')?.textContent).toContain('Plan');
     expect(host.textContent).toContain('pickup');
-    expect(host.textContent).toContain('§26.9');
+    const helpId = f!.querySelector('input')!.getAttribute('aria-describedby')!;
+    const help = host.querySelector(`#${helpId}`)!;
+    expect(help.textContent).toContain("bound loop definition's own branch-and-draft-PR setup");
+    expect(help.textContent).not.toContain('§');
+  });
+
+  it('names the step in sentence case in its title and description', () => {
+    createFlowInputModal(host).render(prompt(), 'plan-approve', vi.fn());
+    const dialog = host.querySelector('.flow-modal')!;
+    for (const text of [dialog.querySelector('h3')?.textContent ?? '', dialog.querySelector('.ph')?.textContent ?? '']) {
+      expect(text).toContain('Plan approve');
+      expect(text).not.toContain('plan-approve');
+    }
   });
 
   it('Confirm collects the typed values and calls submit with the name→value map', () => {
@@ -46,12 +61,32 @@ describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
     expect(submit).toHaveBeenCalledWith({ ticket: '176' });
   });
 
+  it('shows a refusal inside the dialog as the refused field\'s error and keeps the typed values', () => {
+    createFlowInputModal(host).render(
+      prompt({
+        inputs: [{ name: 'ticket', type: 'github-ticket' }, { name: 'notes', type: 'free-text' }],
+        refusal: { input: 'ticket', notice: '"#43" is not an issue number.', values: { ticket: '#43', notes: 'keep me' } },
+      }),
+      'plan',
+      vi.fn(),
+    );
+    const ticket = field('ticket')!.querySelector('input') as HTMLInputElement;
+    expect(ticket.value).toBe('#43');
+    expect((field('notes')!.querySelector('input') as HTMLInputElement).value).toBe('keep me');
+    expect(ticket.getAttribute('aria-invalid')).toBe('true');
+    const described = (ticket.getAttribute('aria-describedby') ?? '').split(' ').map((id) => host.querySelector(`#${id}`)?.textContent ?? '');
+    expect(described).toContain('"#43" is not an issue number.');
+    expect(field('notes')!.querySelector('input')!.getAttribute('aria-invalid')).toBeNull();
+  });
+
   it('collects an input named __proto__ as own data without prototype pollution', () => {
     let submitted: Record<string, string> | undefined;
     createFlowInputModal(host).render(
       prompt({ inputs: [{ name: '__proto__', type: 'free-text' }] }),
       'plan',
-      (v) => (submitted = v),
+      (v) => {
+        submitted = v;
+      },
     );
     (field('__proto__')!.querySelector('input') as HTMLInputElement).value = 'PWNED';
     (host.querySelector('.flow-modal .confirm') as HTMLButtonElement).click();
@@ -74,6 +109,28 @@ describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
     expect(submit).toHaveBeenCalledWith({ ticket: '176', note: 'urgent' });
   });
 
+  it('ignores Confirm and Cancel while a submit is still being answered, and shows Confirm busy', async () => {
+    let answer!: () => void;
+    const submit = vi.fn(() => new Promise<void>((res) => (answer = res)));
+    createFlowInputModal(host).render(prompt(), 'plan', submit);
+    (field('ticket')!.querySelector('input') as HTMLInputElement).value = '176';
+    const confirm = buttonNamed('Confirm & bootstrap')!;
+
+    confirm.click();
+    confirm.click();
+    buttonNamed('Cancel')!.click();
+    host.querySelector('.flow-modal')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    host.querySelector<HTMLElement>('.flow-scrim')?.click();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(confirm.getAttribute('aria-busy')).toBe('true');
+
+    answer();
+    await vi.waitFor(() => expect(confirm.getAttribute('aria-busy')).toBeNull());
+    confirm.click();
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
   it('Cancel closes the modal without submitting', () => {
     const submit = vi.fn();
     createFlowInputModal(host).render(prompt(), 'plan', submit);
@@ -85,7 +142,7 @@ describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
   it('Escape closes the modal without submitting', () => {
     const submit = vi.fn();
     createFlowInputModal(host).render(prompt(), 'plan', submit);
-    host.querySelector('.flow-modal')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    host.querySelector('.flow-modal')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(submit).not.toHaveBeenCalled();
     expect(host.querySelector('.flow-modal')).toBeNull();
   });
@@ -233,7 +290,10 @@ describe('typed-input modal (§24.2.3 T3 / §18.4)', () => {
     const input = field('ticket')!.querySelector('input')!;
     const describedby = input.getAttribute('aria-describedby');
     expect(describedby).toBeTruthy();
-    expect(host.querySelector(`#${describedby}`)?.classList.contains('help')).toBe(true);
+    const help = host.querySelector(`#${describedby}`);
+    expect(help?.classList.contains('help')).toBe(true);
+    // The association carries the rewritten AC 10 description, so it cannot silently lapse as the text changes.
+    expect(help?.textContent).toContain("bound loop definition's own branch-and-draft-PR setup");
   });
 
   it('traps Tab focus within the dialog (WCAG 2.4.3): last wraps to first, first wraps to last', () => {

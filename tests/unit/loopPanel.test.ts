@@ -2,13 +2,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLoopPanel } from '../../src/renderer/src/loopPanel';
 import { assertRendersFromHostDocument } from './relocatable';
-import type { FlowLoopView, GithubRef, GithubRefKind } from '../../src/shared/ipc';
+import type { FlowAutoGateView, FlowLoopView, GithubRef, GithubRefKind } from '../../src/shared/ipc';
+import { autoHaltReasonLabel } from '../../src/shared/gateAuthority';
+import type { FlowTokensView } from '../../src/shared/ipc';
+import { KIND_HEADERS, RUN_TOTAL_ROW, panelTokenRegionIn, panelTokenTablesIn, tokenCellIn } from '../helpers/tokenCountsUi';
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
-// §24.2.3 T2 — the docked loop panel organism (UI-STANDARDS §1.2): the EXPANDED read-only state
-// mirror that the rail's compact Loop read-out opens. It renders the real v4 `state.yaml` vocabulary
-// (status / iteration / pr / branch) at 100% fidelity to design/shell/loop-flow.html's State section.
+// §24.2.3 T2 — the docked loop panel organism (UI-STANDARDS §1.2): the EXPANDED read-only loop
+// read-out that the rail's compact Loop read-out opens. It renders the engine-neutral `FlowLoopView`
+// vocabulary (status / iteration / pr / branch) at 100% fidelity to design/shell/loop-flow.html's State section.
 // (The gate decision section + LoopDef gate options are T5/T6.) It is placement-agnostic: it touches
 // only its host subtree and renders identically wherever it is mounted. Tests assert rendered DOM.
 
@@ -30,11 +33,38 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+type StepCounts = Extract<NonNullable<FlowTokensView['steps'][number]>, { state: 'counted' }>;
+const tokenKinds = (cacheRead: number, cacheWrite: number, input: number, output: number): StepCounts['kinds'] => ({
+  cacheRead: { reported: 'all', n: cacheRead },
+  cacheWrite: { reported: 'all', n: cacheWrite },
+  input: { reported: 'all', n: input },
+  output: { reported: 'all', n: output },
+});
+const counted = (cacheRead: number, cacheWrite: number, input: number, output: number): StepCounts => ({
+  state: 'counted',
+  billed: true,
+  kinds: tokenKinds(cacheRead, cacheWrite, input, output),
+});
+const PLAN_COUNTS = counted(512_340, 30_118, 2_006, 905);
+const BUILD_COUNTS = counted(2_010_003, 96_021, 8_004, 1_207);
+const runCounts = (cacheRead: number, cacheWrite: number, input: number, output: number): FlowTokensView['run'] => ({
+  state: 'counted',
+  someStepsUnavailable: false,
+  kinds: tokenKinds(cacheRead, cacheWrite, input, output),
+});
+/** Steps plan → build → ship at build: what the strip hands the panel while the counts are shown. */
+const PANEL_TOKENS = {
+  steps: ['plan', 'build', 'ship'],
+  tokens: { steps: [PLAN_COUNTS, BUILD_COUNTS, null], counting: 1, run: runCounts(2_522_343, 126_139, 10_010, 2_112) },
+};
+const tokenRow = (root: ParentNode, name: string): string[] =>
+  (Object.keys(KIND_HEADERS) as (keyof typeof KIND_HEADERS)[]).map((kind) => (tokenCellIn(root, name, kind).textContent ?? '').replace(/\s+/g, ' ').trim());
+
 const row = (key: string): HTMLElement | undefined =>
   [...host.querySelectorAll<HTMLElement>('.ldl .lrow')].find((r) => r.querySelector('.lk')?.textContent === key);
 
 describe('docked loop panel (§24.2.3 T2)', () => {
-  it('renders the v4 state mirror rows from the loop view', () => {
+  it('renders the loop-view rows from the loop view', () => {
     createLoopPanel(host).render(loop(), 'build');
     expect(row('status')?.querySelector('.lv')?.textContent).toBe('awaiting-human-pr-approval');
     expect(row('iteration')?.querySelector('.lv')?.textContent).toBe('9');
@@ -42,7 +72,7 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(row('branch')?.querySelector('.lv')?.textContent).toBe('agent-loop/issue-176');
   });
 
-  it('shows the D48 error reason so a stopped loop says WHY, not a bare "error" (§26.3)', () => {
+  it('shows the error reason so a stopped loop says WHY, not a bare "error" (§27.12)', () => {
     createLoopPanel(host).render(loop({ status: 'error', errorReason: 'no Claude at the prompt' }), 'build');
     expect(row('status')?.querySelector('.lv')?.textContent).toBe('error');
     expect(row('reason')?.querySelector('.lv')?.textContent).toBe('no Claude at the prompt');
@@ -98,55 +128,24 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(b.querySelectorAll('[data-loop-close]').length).toBe(1);
   });
 
-  it('renders a "mark turn complete" control on a loop step that invokes the injected service (§26.3/D47a c)', () => {
-    const markTurnComplete = vi.fn();
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      markTurnComplete,
-    });
-    panel.render(loop({ status: 'plan-draft' }), 'plan');
-    const btn = host.querySelector<HTMLButtonElement>('[data-loop-mark-complete]');
-    expect(btn).not.toBeNull();
-    btn!.click();
-    expect(markTurnComplete).toHaveBeenCalledTimes(1);
-  });
-
-  it('renders a "Retry" control on an errored loop that invokes the injected retry service (§26.3/D48)', () => {
-    const retryTurn = vi.fn();
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      retryTurn,
-    });
-    panel.render(loop({ status: 'error', errorReason: 'no Claude at the prompt' }), 'plan');
-    const btn = host.querySelector<HTMLButtonElement>('[data-loop-retry]');
-    expect(btn).not.toBeNull();
-    btn!.click();
-    expect(retryTurn).toHaveBeenCalledTimes(1);
-  });
-
   // WCAG 2.1 SC 4.1.3 (Status Messages). Assistive tech does not announce content that already exists when
   // a live region is registered. Rebuilding `.ldl` to enter `error` therefore produces SILENCE at exactly
   // the moment the turn failed. The region must survive, so the reason row is announced as an addition.
-  it('keeps the live region alive when the loop enters error, and adds the reason + Retry into it', () => {
-    const retryTurn = vi.fn();
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, retryTurn });
+  it('keeps the live region alive when the loop enters error, and adds the reason into it', () => {
+    const panel = createLoopPanel(host);
 
     panel.render(loop({ status: 'impl-draft' }), 'impl');
     const ldlBefore = host.querySelector('.ldl')!;
-    expect(host.querySelector('[data-loop-retry]')).toBeNull();
+    expect(row('reason')).toBeUndefined();
 
     panel.render(loop({ status: 'error', errorReason: 'no Claude at the prompt' }), 'impl');
 
     expect(host.querySelector('.ldl')).toBe(ldlBefore); // same live region → the addition is announced
     expect(row('reason')?.querySelector('.lv')?.textContent).toBe('no Claude at the prompt');
-    expect(host.querySelector('[data-loop-retry]')).not.toBeNull();
   });
 
-  it('removes the reason row and the Retry control when the loop recovers out of error', () => {
-    const retryTurn = vi.fn();
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, retryTurn });
+  it('removes the reason row when the loop recovers out of error', () => {
+    const panel = createLoopPanel(host);
 
     panel.render(loop({ status: 'error', errorReason: 'no Claude at the prompt' }), 'impl');
     const ldlBefore = host.querySelector('.ldl')!;
@@ -155,12 +154,10 @@ describe('docked loop panel (§24.2.3 T2)', () => {
 
     expect(host.querySelector('.ldl')).toBe(ldlBefore);
     expect(row('reason')).toBeUndefined();
-    expect(host.querySelector('[data-loop-retry]')).toBeNull();
   });
 
   it('updates a changed reason without replacing the live region', () => {
-    const retryTurn = vi.fn();
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, retryTurn });
+    const panel = createLoopPanel(host);
 
     panel.render(loop({ status: 'error', errorReason: 'first reason' }), 'impl');
     const ldlBefore = host.querySelector('.ldl')!;
@@ -171,48 +168,42 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(row('reason')?.querySelector('.lv')?.textContent).toBe('second reason');
   });
 
-  it('renders NO Retry control when the loop is not in error (recovery is error-only, WCAG 4.1.2)', () => {
-    const retryTurn = vi.fn();
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      retryTurn,
-    });
-    panel.render(loop({ status: 'plan-draft' }), 'plan');
-    expect(host.querySelector('[data-loop-retry]')).toBeNull();
-  });
-
-  it('renders a gate-decision button per gate option that invokes the injected service (§26.6 / L5)', () => {
-    const gateDecision = vi.fn();
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      gateDecision,
-    });
-    panel.render(loop({ status: 'awaiting-human-plan-approval', gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
-    const buttons = [...host.querySelectorAll<HTMLButtonElement>('[data-gate-option]')];
-    expect(buttons.map((b) => b.dataset.gateOption)).toEqual(['approve', 'request-changes', 'impasse']);
-    buttons.find((b) => b.dataset.gateOption === 'request-changes')!.click();
-    expect(gateDecision).toHaveBeenCalledTimes(1);
-    expect(gateDecision).toHaveBeenCalledWith('request-changes');
-  });
-
   it('focuses its own gate decision on request, so the shell need not know the gate markup (WCAG 2.4.3)', () => {
     // The alert routes the human ONTO the decision; the panel owns which control that is, rather than a
-    // sibling reaching into its DOM for [data-gate-option] (UI-STANDARDS §2.2 rule 4).
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, gateDecision: () => {} });
-    panel.render(loop({ status: 'awaiting-human-plan-approval', gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
+    // sibling reaching into its DOM for [data-gate-option] (UI-STANDARDS §2.2 rule 4). A §27 gate view
+    // (carrying appTurn + appGateDecision) is the only shape that renders clickable gate controls.
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {} });
+    panel.render(loop({ status: 'complete', actionable: true, gateOptions: ['approve', 'request-changes', 'impasse'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2 }), 'plan');
     expect(panel.focusDecision()).toBe(true);
     expect(document.activeElement).toBe(host.querySelector('[data-gate-option="approve"]'));
   });
 
-  it('falls back to the recovery action when the human-needed state is an error, not a gate (WCAG 2.4.3)', () => {
-    // `error` is human-needed but shows a Retry control, not gate options. The blocked human must still
-    // land on the panel's actionable control, not be left on the alert button.
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, retryTurn: () => {} });
-    panel.render(loop({ status: 'error' }), 'plan');
+  it('falls back to the work-turn route-out when the human-needed state is an error, not a gate (WCAG 2.4.3)', () => {
+    // `error` is human-needed but shows the §27 route-out group, not gate options. The blocked human must
+    // still land on the panel's actionable control, not be left on the alert button. syncRetry is gone, so
+    // the route-out group's first button is the surviving focus target on a §27 error view carrying a turn.
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appRouteOut: () => {} });
+    panel.render(loop({ status: 'error', errorReason: 'stalled', iteration: undefined, appTurn: { step: 'plan', turnKey: 'work-plan' } }), 'plan');
     expect(panel.focusDecision()).toBe(true);
-    expect(document.activeElement).toBe(host.querySelector('[data-loop-retry]'));
+    expect(document.activeElement).toBe(host.querySelector('[data-app-route-out]'));
+  });
+
+  // WCAG 2.4.3 / 2.1.1 (AC 9): the two retired controls that used to render on an ERROR view carrying a
+  // round — the mark-complete button (the panel's last tab stop) and syncRetry's recovery Retry — are BOTH
+  // gone. The delta is per branch (two here), the case a single flat tab-stop number would miss: the
+  // surviving keyboard-reachable controls are exactly the §27 work-turn route-out group and the Close entry.
+  it('leaves no retired mark-complete or recovery-Retry tab stop on an error-with-round view (WCAG 2.4.3, AC 9)', () => {
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appRouteOut: () => {} });
+    panel.render(loop({ status: 'error', errorReason: 'stalled', iteration: 2, appTurn: { step: 'plan', turnKey: 'work-plan' } }), 'plan');
+    expect(host.querySelector('[data-loop-retry]')).toBeNull(); // syncRetry's recovery Retry is gone
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('button')];
+    expect(buttons.some((b) => /mark\s+(turn\s+)?complete/i.test(b.textContent ?? ''))).toBe(false); // mark-complete gone
+    // the surviving tab stops are exactly the §27 route-out controls + the stable Close entry — nothing retired
+    const routeOut = [...host.querySelectorAll('[data-app-route-out]')];
+    const close = host.querySelector('[data-loop-close]');
+    expect(routeOut.length).toBeGreaterThan(0);
+    expect(close).not.toBeNull();
+    expect(buttons.length).toBe(routeOut.length + 1);
   });
 
   it('falls back to the panel close control when a human-needed state has no decision metadata', () => {
@@ -222,25 +213,23 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(document.activeElement).toBe(host.querySelector('[data-loop-close]'));
   });
 
+  // §27.9/N5 — the ACTIONABLE §27 terminal gate: a view carrying appTurn (the step+turn identity) + declared
+  // gateOptions + actionable renders clickable controls that route to the identity-carrying appGateDecision
+  // and carry the step+turn identity onto the service (AC7). It is the ONLY shape that renders gate controls.
+  const appGate = (over: Partial<FlowLoopView> = {}): FlowLoopView =>
+    loop({ status: 'complete', actionable: true, gateOptions: ['approve'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2, verdict: 'clean', ...over });
+
   it('groups the gate-decision buttons in a labelled group so AT announces their purpose (WCAG 4.1.2)', () => {
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      gateDecision: () => {},
-    });
-    panel.render(loop({ status: 'awaiting-human-plan-approval', gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {}, composeFeedback: () => {} });
+    panel.render(appGate({ gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
     const group = host.querySelector<HTMLElement>('.gatebar');
     expect(group?.getAttribute('role')).toBe('group');
     expect((group?.getAttribute('aria-label') ?? '').length).toBeGreaterThan(0);
   });
 
   it('gives the abbreviated "changes" button an unabbreviated accessible name (WCAG 2.4.6 / 2.5.3)', () => {
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      gateDecision: () => {},
-    });
-    panel.render(loop({ status: 'awaiting-human-plan-approval', gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {}, composeFeedback: () => {} });
+    panel.render(appGate({ gateOptions: ['approve', 'request-changes', 'impasse'] }), 'plan');
     const btn = host.querySelector<HTMLButtonElement>('[data-gate-option="request-changes"]')!;
     expect(btn.textContent).toBe('changes'); // visible label stays compact
     const name = btn.getAttribute('aria-label') ?? '';
@@ -248,56 +237,74 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(name).toContain('request'); // …and is not the bare abbreviation
   });
 
-  it('omits the "mark turn complete" control when no markTurnComplete service is injected (inert-affordance, WCAG 4.1.2)', () => {
-    // The control does nothing without deps.markTurnComplete; rendering an operable-looking button that
-    // is inert on activation misleads every user, AT included. Gate it on the service like the gate bar.
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
+  it('ignores the gate while an approve is still being answered, shows Approve busy, and takes a decision again after', async () => {
+    const answers: Array<(landed: boolean) => void> = [];
+    const appGateDecision = vi.fn((_step: string, _turnKey: string, _option: string) => new Promise<boolean>((r) => answers.push(r)));
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision });
+    panel.render(appGate({ gateOptions: ['approve', 'polish'] }), 'plan');
+    const approve = host.querySelector<HTMLButtonElement>('[data-gate-option="approve"]')!;
+    const polish = host.querySelector<HTMLButtonElement>('[data-gate-option="polish"]')!;
+
+    approve.click();
+    approve.click();
+    polish.click();
+    expect({ decisions: appGateDecision.mock.calls.map((c) => c[2]), busy: approve.getAttribute('aria-busy') }).toEqual({
+      decisions: ['approve'],
+      busy: 'true',
     });
-    panel.render(loop({ status: 'plan-draft' }), 'plan');
-    expect(host.querySelector('[data-loop-mark-complete]')).toBeNull();
+
+    answers[0](false);
+    await vi.waitFor(() => expect(approve.getAttribute('aria-busy')).toBeNull());
+    polish.click();
+    expect(appGateDecision.mock.calls.map((c) => c[2])).toEqual(['approve', 'polish']);
+  });
+
+  it('holds only the gate whose approve is still being answered: another worktree\'s gate takes a decision meanwhile', async () => {
+    const answers: Array<(landed: boolean) => void> = [];
+    const appGateDecision = vi.fn((_step: string, _turnKey: string, _option: string) => new Promise<boolean>((r) => answers.push(r)));
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision });
+    const gateA = appGate({ branch: 'feature-a', gateOptions: ['approve', 'polish'] });
+    const gateB = appGate({ branch: 'feature-b', gateOptions: ['approve', 'polish'], appTurn: { step: 'green', turnKey: 'consolidate-green' } });
+    const approve = () => host.querySelector<HTMLButtonElement>('[data-gate-option="approve"]')!;
+
+    panel.render(gateA, 'plan');
+    approve().click();
+    panel.render(gateB, 'green');
+    approve().click();
+    panel.render(gateA, 'plan');
+    approve().click();
+    expect({
+      decisions: appGateDecision.mock.calls.map((c) => [c[0], c[2]]),
+      gateABusy: approve().getAttribute('aria-busy'),
+    }).toEqual({ decisions: [['plan', 'approve'], ['green', 'approve']], gateABusy: 'true' });
+
+    answers.forEach((answer) => answer(true));
+    await vi.waitFor(() => expect(approve().getAttribute('aria-busy')).toBeNull());
   });
 
   it('renders NO gate-decision buttons when the gate offers no options (mid-work / terminal)', () => {
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      gateDecision: () => {},
-    });
-    panel.render(loop({ status: 'plan-draft' }), 'plan'); // no gateOptions
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {} });
+    panel.render(appGate({ gateOptions: [] }), 'plan'); // an appTurn view but no options to offer
     expect(host.querySelector('[data-gate-option]')).toBeNull();
   });
 
   it('renders a §27 run-less def\'s gate options display-only: the read-only row, but NO decision buttons (AC 1)', () => {
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      gateDecision: () => {},
-    });
-    // A §27 run-less view: gate options present but not actionable, no round has run.
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {} });
+    // A §27 run-less view: gate options present but not actionable, no round has run, no appTurn.
     panel.render(loop({ status: 'not-started', actionable: false, gateOptions: ['approve', 'request-changes'], iteration: undefined }), 'plan');
     expect(row('gate options')?.querySelector('.lv')?.textContent).toBe('approve · changes');
     expect(host.querySelector('[data-gate-option]')).toBeNull();
   });
 
-  // §27.9/N5 — the ACTIONABLE §27 terminal gate: a view carrying appTurn (the step+turn identity) + declared
-  // gateOptions + actionable renders clickable controls that route to the identity-carrying appGateDecision,
-  // NEVER the §26 gateDecision (AC8), and carry the step+turn identity onto the service (AC7).
-  const appGate = (over: Partial<FlowLoopView> = {}): FlowLoopView =>
-    loop({ status: 'complete', actionable: true, gateOptions: ['approve'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2, verdict: 'clean', ...over });
-
-  it('routes a §27 gate decision to appGateDecision with the step+turn identity, never §26 gateDecision (AC7/AC8)', () => {
+  it('routes a §27 gate decision to appGateDecision with the step+turn identity (AC7/AC8)', () => {
     const appGateDecision = vi.fn();
-    const gateDecision = vi.fn();
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision, gateDecision });
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision });
     panel.render(appGate(), 'plan');
     const btn = host.querySelector<HTMLButtonElement>('[data-gate-option="approve"]');
     expect(btn).not.toBeNull();
     btn!.click();
     expect(appGateDecision).toHaveBeenCalledTimes(1);
     expect(appGateDecision).toHaveBeenCalledWith('plan', 'consolidate-plan', 'approve');
-    expect(gateDecision).not.toHaveBeenCalled(); // the §26 executor is never fired for a §27 gate (AC8)
   });
 
   it('routes a §27 request-changes to the feedback composer, not straight to appGateDecision (§27.9/AC4)', () => {
@@ -324,6 +331,44 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     host.querySelector<HTMLButtonElement>('[data-gate-option="approve"]')!.click();
     expect(appGateDecision).toHaveBeenCalledWith('plan', 'consolidate-plan', 'approve');
     expect(composeFeedback).not.toHaveBeenCalled();
+  });
+
+  // §28.4.2 — back-to-red is a one-way control (no operator note): like approve/polish it dispatches STRAIGHT to
+  // appGateDecision carrying the step+turn identity, with no composer detour. Its visible label reads "Back to RED".
+  it('renders a §28.4.2 back-to-red control that dispatches straight to appGateDecision (one-way, no composer)', () => {
+    const appGateDecision = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision });
+    panel.render(appGate({ gateOptions: ['approve', 'back-to-red'], appTurn: { step: 'green', turnKey: 'consolidate-green' } }), 'green');
+    const btn = host.querySelector<HTMLButtonElement>('[data-gate-option="back-to-red"]');
+    expect(btn).not.toBeNull();
+    expect(btn!.textContent).toBe('Back to RED'); // a readable label, not the raw kebab option
+    btn!.click();
+    expect(appGateDecision).toHaveBeenCalledTimes(1);
+    expect(appGateDecision).toHaveBeenCalledWith('green', 'consolidate-green', 'back-to-red');
+  });
+
+  // §28.4.2 — with the back-to-red composer wired, Back to RED opens it (the brief rides its submit) instead of
+  // dispatching straight to appGateDecision.
+  it('opens the back-to-red composer when one is wired, carrying the step+turn identity', () => {
+    const appGateDecision = vi.fn();
+    const composeBackToRed = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision, composeBackToRed });
+    panel.render(appGate({ gateOptions: ['approve', 'back-to-red'], appTurn: { step: 'green', turnKey: 'consolidate-green' } }), 'green');
+    host.querySelector<HTMLButtonElement>('[data-gate-option="back-to-red"]')!.click();
+    expect(composeBackToRed).toHaveBeenCalledWith('green', 'consolidate-green', 'RED');
+    expect(appGateDecision).not.toHaveBeenCalled();
+  });
+
+  it('names the back-to-red control after the step it returns to, and hands that step to the composer', () => {
+    const composeBackToRed = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: vi.fn(), composeBackToRed });
+    panel.render(appGate({ gateOptions: ['approve', 'back-to-red'], reopenStep: 'dev', appTurn: { step: 'integration', turnKey: 'k' } }), 'integration');
+    const btn = host.querySelector<HTMLButtonElement>('[data-gate-option="back-to-red"]')!;
+    expect(btn.textContent).toBe('Back to Dev');
+    expect(btn.getAttribute('aria-label')).toBe('Back to Dev');
+    expect(row('gate options')?.querySelector('.lv')?.textContent).toBe('approve · Back to Dev');
+    btn.click();
+    expect(composeBackToRed).toHaveBeenCalledWith('integration', 'k', 'dev');
   });
 
   it('renders NO §27 request-changes button when no composer is wired — it is a composer-only affordance (WCAG 4.1.2)', () => {
@@ -382,11 +427,10 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(host.querySelector('[data-gate-option="request-changes"]')).toBeNull();
   });
 
-  it('renders NO §27 gate buttons when appGateDecision is not injected, even if §26 gateDecision is (inert-affordance, WCAG 4.1.2)', () => {
-    const gateDecision = vi.fn();
-    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, gateDecision });
+  it('renders NO §27 gate buttons when appGateDecision is not injected (inert-affordance, WCAG 4.1.2)', () => {
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {} });
     panel.render(appGate(), 'plan');
-    // The read-only gate-options row still shows, but no clickable control routes to the wrong (§26) service.
+    // The read-only gate-options row still shows, but with no decision service wired no clickable control renders.
     expect(row('gate options')).not.toBeUndefined();
     expect(host.querySelector('[data-gate-option]')).toBeNull();
   });
@@ -400,19 +444,6 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     createLoopPanel(host).render(loop({ status: 'error', errorReason: 'no §27 def named plan-loop in any tier', iteration: undefined }), 'plan');
     expect(row('reason')?.querySelector('.lv')?.textContent).toBe('no §27 def named plan-loop in any tier');
     expect(row('iteration')).toBeUndefined();
-  });
-
-  it('renders NO Retry on a run-less §27 failure (no turn to re-drive), but does on a §26 turn error (WCAG 4.1.2)', () => {
-    const deps = { githubRef: () => Promise.resolve(null), openExternal: () => {}, retryTurn: () => {} };
-    // §27 resolution failure: error and retryTurn wired, but no round has run — Retry (re-drive the
-    // turn) is inert here, so only the iteration guard keeps it from rendering an inert affordance.
-    createLoopPanel(host, deps).render(loop({ status: 'error', errorReason: 'no §27 def named plan-loop', iteration: undefined }), 'plan');
-    expect(host.querySelector('[data-loop-retry]')).toBeNull();
-    // §26 turn error: a round ran, so re-driving it is meaningful — Retry renders.
-    document.body.innerHTML = '<aside id="loop-panel"></aside>';
-    const host2 = document.getElementById('loop-panel')!;
-    createLoopPanel(host2, deps).render(loop({ status: 'error', errorReason: 'no Claude at the prompt', iteration: 3 }), 'plan');
-    expect(host2.querySelector('[data-loop-retry]')).not.toBeNull();
   });
 
   // §27.12c — a §27 work turn that stopped in `error` (no round has run, so `appTurn` carries the identity
@@ -434,9 +465,7 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(host.querySelector('[data-app-route-out="terminate"]')).not.toBeNull();
     expect(
       host.querySelector('[data-app-route-out="terminate"]')?.getAttribute('aria-label'),
-    ).toBe('Terminate flow from the plan work turn');
-    // The §26 turn-error Retry is NOT rendered for a §27 error (no iteration): the §27 route-out replaces it.
-    expect(host.querySelector('[data-loop-retry]')).toBeNull();
+    ).toBe('Terminate flow from the Plan work turn');
   });
 
   it('each §27 route-out button fires the injected service with its step+turn identity (§6)', () => {
@@ -463,10 +492,10 @@ describe('docked loop panel (§24.2.3 T2)', () => {
 
   it('removes the §27 route-out group IN PLACE when a live turn recovers error → working (structuralSig omits status)', () => {
     // A §27 error and working view share one structural signature (structuralSig excludes loop.status and
-    // keys only on iteration PRESENCE, absent for both), so a Retry re-pull goes through patchInPlace →
+    // keys only on iteration PRESENCE, absent for both), so a re-pull goes through patchInPlace →
     // syncAppRouteOut, exercising the in-place removal. If that regressed, stale retry/accept/terminate
-    // controls would sit over a now-running turn and route-out against a live turn. Mirrors §26's
-    // "removes the reason row in place when the status recovers from error".
+    // controls would sit over a now-running turn and route-out against a live turn — the same in-place
+    // removal the reason row gets when the status recovers from error.
     const { deps } = appRouteOutDeps();
     const panel = createLoopPanel(host, deps);
     panel.render(loop({ status: 'error', errorReason: 'stalled: no terminal activity', iteration: undefined, appTurn: { step: 'plan', turnKey: 'work-plan' } }), 'plan');
@@ -491,16 +520,6 @@ describe('docked loop panel (§24.2.3 T2)', () => {
       'plan',
     );
     expect(host.querySelector('[data-app-route-out="retry"]')).toBeNull();
-  });
-
-  it('shows no "mark turn complete" control when there is no loop step (refs-only panel)', () => {
-    const panel = createLoopPanel(host, {
-      githubRef: () => Promise.resolve(null),
-      openExternal: () => {},
-      markTurnComplete: () => {},
-    });
-    panel.render(null, 'plan', { ticket: 176 }); // ticket/PR popout, no loop mirror
-    expect(host.querySelector('[data-loop-mark-complete]')).toBeNull();
   });
 
   it('does not rebuild the DOM when re-rendered with unchanged content (no flicker on a no-op push)', () => {
@@ -652,16 +671,23 @@ describe('docked loop panel (§24.2.3 T2)', () => {
     expect(host.childElementCount).toBe(0);
   });
 
-  it('relocates unchanged: identical render in two different hosts (UI-STANDARDS organism rule)', () => {
+  it('relocates unchanged: identical render in two different hosts, its token table included (UI-STANDARDS organism rule)', () => {
     const a = document.createElement('aside');
     const b = document.createElement('aside');
-    createLoopPanel(a).render(loop(), 'build');
-    createLoopPanel(b).render(loop(), 'build');
-    expect(a.innerHTML).toBe(b.innerHTML);
+    createLoopPanel(a).render(loop(), 'build', undefined, PANEL_TOKENS);
+    createLoopPanel(b).render(loop(), 'build', undefined, PANEL_TOKENS);
+    expect({ same: a.innerHTML === b.innerHTML, a: tokenRow(a, 'build'), b: tokenRow(b, 'build') }).toEqual({
+      same: true,
+      a: ['2,010,003 counting', '96,021 counting', '8,004 counting', '1,207 counting'],
+      b: ['2,010,003 counting', '96,021 counting', '8,004 counting', '1,207 counting'],
+    });
   });
 
-  it('builds from host.ownerDocument, not the global document (UI-STANDARDS §3.3)', async () => {
-    await assertRendersFromHostDocument((h) => createLoopPanel(h).render(loop(), 'build'));
+  it('builds from host.ownerDocument, not the global document, its token table included (UI-STANDARDS §3.3)', async () => {
+    await assertRendersFromHostDocument((h) => {
+      createLoopPanel(h).render(loop(), 'build', undefined, PANEL_TOKENS);
+      expect(tokenRow(h, 'build')).toEqual(['2,010,003 counting', '96,021 counting', '8,004 counting', '1,207 counting']);
+    });
   });
 });
 
@@ -734,6 +760,15 @@ describe('docked loop panel — the §27 consolidator surface (AC5, AC8, AC9)', 
     expect(name).toContain((btn!.textContent ?? '').toLowerCase()); // 2.5.3: accessible name contains the visible text
   });
 
+  it('the arm-interrupt accessible name shows the step in sentence case', () => {
+    const { deps } = armDeps();
+    createLoopPanel(host, deps).render(
+      loop({ status: 'working', iteration: 2, appTurn: { step: 'plan-approve', turnKey: 'review-plan' } }),
+      'plan-approve',
+    );
+    expect(host.querySelector<HTMLElement>('[data-arm-interrupt]')?.getAttribute('aria-label')).toContain('the Plan approve loop');
+  });
+
   it('offers NO arm-interrupt control when not iterating — at the gate (complete) or in error (AC9)', () => {
     const { deps } = armDeps();
     const panel = createLoopPanel(host, deps);
@@ -786,6 +821,26 @@ describe('docked loop panel — ticket/PR refs (§24.2.3 T7)', () => {
     expect(link.getAttribute('href')).toBe('https://github.com/o/r/issues/25');
     link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     expect(openExternal).toHaveBeenCalledWith('https://github.com/o/r/issues/25');
+  });
+
+  it('ignores the ref link while the browser is still being opened for it, shows it busy, and never navigates the app', async () => {
+    let opened!: () => void;
+    const openExternal = vi.fn(() => new Promise<void>((res) => (opened = res)));
+    const githubRef = vi.fn(async (kind: GithubRefKind) => (kind === 'issue' ? ref() : null));
+    createLoopPanel(host, { githubRef, openExternal }).render(loop({ pr: null, branch: null }), 'plan', { ticket: 25 });
+    await flush();
+    const link = refRow('Ticket')!.querySelector<HTMLAnchorElement>('a[href]')!;
+    const press = (): boolean => link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+
+    expect(press()).toBe(false);
+    expect(press()).toBe(false);
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    expect(link.getAttribute('aria-busy')).toBe('true');
+
+    opened();
+    await vi.waitFor(() => expect(link.getAttribute('aria-busy')).toBeNull());
+    press();
+    expect(openExternal).toHaveBeenCalledTimes(2);
   });
 
   it('renders a short body verbatim with no ellipsis (truncateBody pass-through branch)', async () => {
@@ -877,5 +932,538 @@ describe('docked loop panel — ticket/PR refs (§24.2.3 T7)', () => {
     await flush();
     expect(refRow('Ticket')?.textContent).toContain('#25');
     expect(refRow('Ticket')?.querySelector('a.reflink')).toBeNull();
+  });
+});
+
+// The N8 sweep's split of this organism: the surviving State section is relabelled off the retired
+// file, the five repo-authored display sinks are stripped (CWE-117 / CWE-1007), the gate row is affirmative
+// on both conjuncts (appTurn present AND appGateDecision injected), and focus routes to the surviving
+// control. AC 3's behavior-preserving rule does not cover the labels an operator reads (AC 9).
+describe('docked loop panel — the sweep split', () => {
+  const BIDI = '‮'; // right-to-left override — a DISPLAY_UNSAFE byte that reorders an accessible name
+
+  const appGate = (over: Partial<FlowLoopView> = {}): FlowLoopView =>
+    loop({ status: 'complete', actionable: true, gateOptions: ['approve'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2, ...over });
+
+  it('labels the surviving state section "State", naming the run state — not the retired file path (AC 9)', () => {
+    createLoopPanel(host).render(loop(), 'build');
+    const segH = host.querySelector<HTMLElement>('.lbody .seg-h');
+    // positive: the section is still labelled (the .ldl live region's SC 1.3.1 heading survives)…
+    expect(segH?.textContent).toBe('State');
+    // …negative: and it no longer names the retired .agent-loop/state.yaml file.
+    expect(host.textContent).not.toContain('.agent-loop/state.yaml');
+  });
+
+  it('strips a bidi override from the error reason on BOTH the create and the patch path (CWE-117)', () => {
+    const panel = createLoopPanel(host);
+    // create path — first render of an error view builds the reason row
+    panel.render(loop({ status: 'error', errorReason: `no Claude${BIDI} at the prompt` }), 'build');
+    expect(row('reason')?.querySelector('.lv')?.textContent).not.toContain(BIDI);
+    // patch path — structuralSig excludes errorReason, so a changed reason patches the SAME node
+    panel.render(loop({ status: 'error', errorReason: `still${BIDI} no Claude` }), 'build');
+    expect(row('reason')?.querySelector('.lv')?.textContent).not.toContain(BIDI);
+  });
+
+  it('strips a bidi override from the verdict reason across create and patch (syncNamedRow, CWE-117)', () => {
+    const panel = createLoopPanel(host);
+    panel.render(appGate({ verdict: 'stop for a human', verdictReason: `they${BIDI} disagree` }), 'plan');
+    expect(row('verdict reason')?.querySelector('.lv')?.textContent).not.toContain(BIDI);
+    panel.render(appGate({ verdict: 'stop for a human', verdictReason: `still${BIDI} disagree` }), 'plan');
+    expect(row('verdict reason')?.querySelector('.lv')?.textContent).not.toContain(BIDI);
+  });
+
+  it('strips a bidi override planted in a gate option: visible "changes", accessible name clean and still reading "request" (WCAG 2.5.3)', () => {
+    const appGateDecision = vi.fn();
+    const composeFeedback = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision, composeFeedback });
+    panel.render(appGate({ gateOptions: ['approve', `request-changes${BIDI}`] }), 'plan');
+    // the trailing override trims off, so the option still abbreviates to the compact visible label…
+    const btn = [...host.querySelectorAll<HTMLButtonElement>('[data-gate-option]')].find((b) => b.textContent === 'changes');
+    expect(btn).toBeDefined();
+    const name = btn!.getAttribute('aria-label') ?? '';
+    expect(name).not.toContain(BIDI); // …no override reaches the accessible name…
+    expect(name).toContain('request'); // …which is still the unabbreviated form (label-in-name)
+  });
+
+  it('strips a bidi override planted in the return step from the back-to-red label, its accessible name and the composer target (CWE-117)', () => {
+    const composeBackToRed = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: vi.fn(), composeBackToRed });
+    panel.render(appGate({ gateOptions: ['approve', 'back-to-red'], reopenStep: `dev${BIDI}`, appTurn: { step: 'integration', turnKey: 'k' } }), 'integration');
+    const btn = host.querySelector<HTMLButtonElement>('[data-gate-option="back-to-red"]')!;
+    expect(btn.textContent).toBe('Back to Dev');
+    expect(btn.getAttribute('aria-label')).toBe('Back to Dev');
+    btn.click();
+    expect(composeBackToRed).toHaveBeenCalledWith('integration', 'k', 'dev');
+  });
+
+  it('names the back-to-red control after RED when the return step is nothing but control characters', () => {
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: vi.fn(), composeBackToRed: vi.fn() });
+    panel.render(appGate({ gateOptions: ['approve', 'back-to-red'], reopenStep: BIDI, appTurn: { step: 'integration', turnKey: 'k' } }), 'integration');
+    expect(host.querySelector('[data-gate-option="back-to-red"]')?.textContent).toBe('Back to RED');
+  });
+
+  it('strips a bidi override from the step in the arm-interrupt aria-label, but dispatches the RAW step identity (§6, CWE-117)', () => {
+    const armInterrupt = vi.fn();
+    const step = `plan${BIDI}`;
+    createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, armInterrupt }).render(
+      loop({ status: 'working', iteration: 2, appTurn: { step, turnKey: 'review-plan' } }),
+      'plan',
+    );
+    const btn = host.querySelector<HTMLElement>('[data-arm-interrupt]')!;
+    expect(btn.getAttribute('aria-label')).not.toContain(BIDI); // the announced name is stripped…
+    btn.click();
+    expect(armInterrupt).toHaveBeenCalledWith(step); // …but the dispatched identity is the RAW planted id (§6)
+  });
+
+  it('strips a bidi override from the step in the route-out aria-labels, dispatching the RAW step (§6)', () => {
+    const appRouteOut = vi.fn();
+    const step = `plan${BIDI}`;
+    createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appRouteOut }).render(
+      loop({ status: 'error', errorReason: 'x', iteration: undefined, appTurn: { step, turnKey: 'work-plan' } }),
+      'plan',
+    );
+    for (const el of host.querySelectorAll<HTMLElement>('[data-app-route-out]')) {
+      expect(el.getAttribute('aria-label')).not.toContain(BIDI);
+    }
+    host.querySelector<HTMLElement>('[data-app-route-out="accept"]')!.click();
+    expect(appRouteOut).toHaveBeenCalledWith(step, 'work-plan', 'accept');
+  });
+
+  it('renders NO gate buttons on a view carrying gateOptions but NO appTurn, even with appGateDecision wired (affirmative gate, WCAG 4.1.2)', () => {
+    // The negation-collapse bug: dropping the appTurn conjunct would render buttons whose click reaches
+    // appGateDecision(appTurn.step, …) with no turn identity — an inert control at a destructive gate.
+    const appGateDecision = vi.fn();
+    createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision }).render(
+      loop({ status: 'awaiting-human-plan-approval', gateOptions: ['approve', 'request-changes'] }), // no appTurn
+      'plan',
+    );
+    expect(row('gate options')).toBeDefined(); // the read-only preview still renders…
+    expect(host.querySelector('[data-gate-option]')).toBeNull(); // …but no clickable control without a turn
+  });
+
+  it('focusDecision lands on the route-out on a §27 error view carrying a turn (the surviving control, WCAG 2.4.3)', () => {
+    const appRouteOut = vi.fn();
+    const panel = createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appRouteOut });
+    panel.render(loop({ status: 'error', errorReason: 'stalled', iteration: undefined, appTurn: { step: 'plan', turnKey: 'work-plan' } }), 'plan');
+    expect(panel.focusDecision()).toBe(true);
+    expect(document.activeElement).toBe(host.querySelector('[data-app-route-out]')); // the first route-out button
+  });
+});
+
+// §28.5.3/§28.8.3 — the changed-tests flag: when the machine detected a test-glob file changed since the RED
+// baseline (a GREEN turn OR a refactor round), the panel surfaces a NON-blocking notice naming the files (for the
+// regression-guard persona + human at the gate). Modeled on the polish-standdown notice — a role="status"
+// live-region paragraph, present only when the view carries `changedTests`.
+describe('docked loop panel — the changed-tests flag (§28.5.3)', () => {
+  it('surfaces a notice naming the changed test files when the view carries the flag', () => {
+    createLoopPanel(host).render(loop({ changedTests: ['tests/a.test.ts', 'tests/b.test.ts'] }), 'plan');
+    const notice = host.querySelector('[data-changed-tests]');
+    expect(notice).not.toBeNull();
+    expect(notice?.getAttribute('role')).toBe('status'); // a live region so it is announced
+    expect(notice?.textContent).toContain('tests/a.test.ts');
+    expect(notice?.textContent).toContain('tests/b.test.ts');
+  });
+
+  it('phrases the notice phase-neutrally (§28.5.3 — the same flag is raised by GREEN and by a refactor round)', () => {
+    // The flag is raised by the GREEN work turn AND by a refactor review round (§28.5.3); the notice text must
+    // not hard-code one phase, or a refactor-round flag would read wrong. It still names the persona + the files.
+    createLoopPanel(host).render(loop({ changedTests: ['tests/a.test.ts'] }), 'plan');
+    const notice = host.querySelector('[data-changed-tests]');
+    expect(notice?.textContent).not.toContain('during GREEN');
+    expect(notice?.textContent).toContain('regression-guard'); // still routes to the persona
+    expect(notice?.textContent).toContain('tests/a.test.ts'); // still names the files
+  });
+
+  it('omits the changed-tests notice when the view carries no flag', () => {
+    createLoopPanel(host).render(loop({}), 'plan');
+    expect(host.querySelector('[data-changed-tests]')).toBeNull();
+  });
+
+  it('drops the changed-tests notice on a re-render once the flag clears (structural transition)', () => {
+    const panel = createLoopPanel(host);
+    panel.render(loop({ changedTests: ['tests/a.test.ts'] }), 'plan');
+    expect(host.querySelector('[data-changed-tests]')).not.toBeNull();
+    panel.render(loop({}), 'plan'); // the flag is gone → the notice must not linger
+    expect(host.querySelector('[data-changed-tests]')).toBeNull();
+  });
+});
+
+// §28.7 — the epic preview: at the gate, when the plan is classified an epic, the panel names every sub-ticket
+// promotion will create, so the operator judges the split before approving (§27.10). Modeled on the catalog
+// list — a section with one navigable node per sub-ticket (WCAG 1.3.1 — never a bare count).
+describe('docked loop panel — the epic preview (§28.7)', () => {
+  const EPIC = { subTickets: [{ index: 1, title: 'Wire the widget' }, { index: 2, title: 'Remove the widget' }] };
+
+  it('names every sub-ticket when the view carries an epic split', () => {
+    createLoopPanel(host).render(loop({ epic: EPIC }), 'plan');
+    const section = host.querySelector('[data-epic-preview]');
+    expect(section).not.toBeNull();
+    expect(section?.getAttribute('role')).toBe('status'); // announced on appearance (WCAG 4.1.3)
+    expect(section?.textContent).toContain('Epic — 2 sub-tickets'); // plural header
+    const items = [...host.querySelectorAll<HTMLElement>('[data-epic-subticket]')].map((el) => el.textContent ?? '');
+    expect(items).toHaveLength(2);
+    expect(items.some((t) => t.includes('Wire the widget'))).toBe(true);
+    expect(items.some((t) => t.includes('Remove the widget'))).toBe(true);
+  });
+
+  it('phrases the header singular for a one-sub-ticket epic', () => {
+    createLoopPanel(host).render(loop({ epic: { subTickets: [{ index: 1, title: 'Only slice' }] } }), 'plan');
+    expect(host.querySelector('[data-epic-preview]')?.textContent).toContain('Epic — 1 sub-ticket');
+    expect(host.querySelector('[data-epic-preview]')?.textContent).not.toContain('1 sub-tickets');
+  });
+
+  it('associates the sub-ticket list with its "Epic" heading (WCAG 1.3.1 — not a bare "list, N items")', () => {
+    createLoopPanel(host).render(loop({ epic: EPIC }), 'plan');
+    const list = host.querySelector('[data-epic-preview] ul');
+    const labelId = list?.getAttribute('aria-labelledby');
+    expect(labelId).toBeTruthy();
+    const label = labelId ? host.querySelector(`#${labelId}`) : null;
+    expect(label?.textContent).toContain('Epic');
+  });
+
+  it('strips display-unsafe bytes from a repo-sourced sub-ticket title (CWE-117)', () => {
+    createLoopPanel(host).render(loop({ epic: { subTickets: [{ index: 1, title: 'Wire\u0007the\u0007widget' }] } }), 'plan');
+    const item = host.querySelector('[data-epic-subticket]');
+    expect(item?.textContent).not.toContain('\u0007');
+    expect(item?.textContent).toContain('Wire');
+    expect(item?.textContent).toContain('widget');
+  });
+
+  it('omits the epic preview when the view carries no epic split', () => {
+    createLoopPanel(host).render(loop({}), 'plan');
+    expect(host.querySelector('[data-epic-preview]')).toBeNull();
+  });
+
+  it('drops the epic preview on a re-render once the split clears (structural transition)', () => {
+    const panel = createLoopPanel(host);
+    panel.render(loop({ epic: EPIC }), 'plan');
+    expect(host.querySelector('[data-epic-preview]')).not.toBeNull();
+    panel.render(loop({}), 'plan');
+    expect(host.querySelector('[data-epic-preview]')).toBeNull();
+  });
+});
+
+// §27.9.1 N9b.5(e) — the status row's act tone reads `humanNeeded` when the view carries `autoGate`; a view with
+// no `autoGate` keeps today's status-only tone (AC7).
+describe('docked loop panel — the status tone under per-step gate authority (§27.9.1)', () => {
+  const idle: FlowAutoGateView = { deciding: false, hung: false, haltReasons: [] };
+  const statusIsAct = (): boolean | undefined => row('status')?.querySelector('.lv')?.classList.contains('bad');
+
+  it('a halted gate (complete, humanNeeded, a halt reason) shows the act tone', () => {
+    createLoopPanel(host).render(
+      loop({ status: 'complete', humanNeeded: true, autoGate: { ...idle, haltReasons: [{ reason: 'stop-for-a-human' }] } }),
+      'build',
+    );
+    expect(statusIsAct()).toBe(true);
+  });
+
+  it('a gate the engine is deciding (complete, not humanNeeded) shows no act tone (negative pair)', () => {
+    createLoopPanel(host).render(loop({ status: 'complete', humanNeeded: false, autoGate: { ...idle, deciding: true } }), 'build');
+    expect(statusIsAct()).toBe(false);
+  });
+
+  it('an accepted approve that hung (accepted, humanNeeded, hung) shows the act tone', () => {
+    createLoopPanel(host).render(loop({ status: 'accepted', humanNeeded: true, autoGate: { ...idle, hung: true } }), 'build');
+    expect(statusIsAct()).toBe(true);
+  });
+
+  it('a gate whose view carries no autoGate keeps today\'s settled tone even when humanNeeded (AC7 pin)', () => {
+    createLoopPanel(host).render(loop({ status: 'complete', humanNeeded: true }), 'build');
+    expect(statusIsAct()).toBe(false);
+  });
+
+  it('a deciding gate that halts on the same mounted panel shows the act tone', () => {
+    const panel = createLoopPanel(host);
+    panel.render(loop({ status: 'complete', humanNeeded: false, autoGate: { ...idle, deciding: true } }), 'build');
+    panel.render(
+      loop({ status: 'complete', humanNeeded: true, autoGate: { ...idle, haltReasons: [{ reason: 'stop-for-a-human' }] } }),
+      'build',
+    );
+    expect(statusIsAct()).toBe(true);
+  });
+
+  it('an accepted approve that hangs on the same mounted panel shows the act tone', () => {
+    const panel = createLoopPanel(host);
+    panel.render(loop({ status: 'accepted', humanNeeded: false, autoGate: idle }), 'build');
+    panel.render(loop({ status: 'accepted', humanNeeded: true, autoGate: { ...idle, hung: true } }), 'build');
+    expect(statusIsAct()).toBe(true);
+  });
+
+  it('a halted gate the engine goes back to deciding on the same mounted panel drops the act tone (negative pair)', () => {
+    const panel = createLoopPanel(host);
+    panel.render(
+      loop({ status: 'complete', humanNeeded: true, autoGate: { ...idle, haltReasons: [{ reason: 'stop-for-a-human' }] } }),
+      'build',
+    );
+    panel.render(loop({ status: 'complete', humanNeeded: false, autoGate: { ...idle, deciding: true } }), 'build');
+    expect(statusIsAct()).toBe(false);
+  });
+});
+
+// §27.9.1 N9b.5(e) / N9b.6 — the S1 auto-gate elements the panel renders from `autoGate`.
+describe('docked loop panel — the S1 auto-gate rows (§27.9.1)', () => {
+  const idle: FlowAutoGateView = { deciding: false, hung: false, haltReasons: [] };
+  const autoGateView = (autoGate: FlowAutoGateView, humanNeeded = true): FlowLoopView =>
+    loop({ status: 'complete', actionable: true, gateOptions: ['approve', 'request-changes'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2, verdict: 'clean', humanNeeded, autoGate });
+  const mount = () => createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {}, composeFeedback: () => {} });
+  const reasonRows = (): string[] => [...host.querySelectorAll<HTMLElement>('[data-auto-halt-reason]')].map((r) => r.getAttribute('data-auto-halt-reason') ?? '');
+
+  it('a gate the engine is deciding shows `[data-auto-deciding]` with the gate buttons still present', () => {
+    mount().render(autoGateView({ ...idle, deciding: true }, false), 'plan');
+    expect(host.querySelector('[data-auto-deciding]')).not.toBeNull();
+    expect(host.querySelector('[data-gate-option="approve"]')).not.toBeNull();
+  });
+
+  it('a gate the engine is not deciding shows no `[data-auto-deciding]` (negative pair)', () => {
+    mount().render(autoGateView(idle), 'plan');
+    expect(host.querySelector('[data-auto-deciding]')).toBeNull();
+  });
+
+  it('an approve-outcome halt (l) shows its letter row with the refusal reason, beside the other letters (N9b.6)', () => {
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason: 'interrupt-armed' }, { reason: 'approve-not-persisted', detail: 'the run-state no longer matches the gate' }] }), 'plan');
+    expect(reasonRows()).toEqual(['interrupt-armed', 'approve-not-persisted']);
+    expect(host.querySelector('[data-auto-halt-reason="approve-not-persisted"]')?.textContent).toContain('the run-state no longer matches the gate');
+  });
+
+  it.each(['stop-for-a-human', 'interrupt-armed', 'frozen-check-unavailable'] as const)('a halt on `%s` shows one labelled `[data-auto-halt-reason]` row for it', (reason) => {
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason }] }), 'plan');
+    const rows = [...host.querySelectorAll<HTMLElement>(`[data-auto-halt-reason="${reason}"]`)];
+    expect(rows).toHaveLength(1);
+    const label = autoHaltReasonLabel(reason);
+    expect(label.trim()).not.toBe('');
+    expect(rows[0].textContent).toContain(label);
+  });
+
+  it('the halt reasons sit inside a live region, so the hand-off to the human is announced (WCAG 4.1.3)', () => {
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason: 'interrupt-armed' }] }), 'plan');
+    const row = host.querySelector<HTMLElement>('[data-auto-halt-reason="interrupt-armed"]');
+    expect(row?.closest('[role="status"], [aria-live="polite"], [aria-live="assertive"]')).not.toBeNull();
+  });
+
+  it('each lettered halt row shows its N9b.6 letter beside its label; the `stop for a human` verdict carries none', () => {
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason: 'stop-for-a-human' }, { reason: 'interrupt-armed' }, { reason: 'approve-not-persisted', detail: 'refused' }] }), 'plan');
+    const text = (r: string): string => host.querySelector<HTMLElement>(`[data-auto-halt-reason="${r}"]`)?.textContent ?? '';
+    expect(text('interrupt-armed')).toBe(`(c) ${autoHaltReasonLabel('interrupt-armed')}`);
+    expect(text('approve-not-persisted')).toBe(`(l) ${autoHaltReasonLabel('approve-not-persisted')}: refused`);
+    expect(text('stop-for-a-human')).toBe(autoHaltReasonLabel('stop-for-a-human'));
+    expect(text('interrupt-armed')).toBe('(c) interrupt armed');
+    expect(text('approve-not-persisted')).toBe('(l) approve did not persist: refused');
+  });
+
+  it('a gate that halts on the same mounted panel adds its reasons inside the live region that already announced the deciding notice, and keeps focus on the gate (WCAG 4.1.3, 2.4.3)', () => {
+    const panel = mount();
+    panel.render(autoGateView({ ...idle, deciding: true }, false), 'plan');
+    const region = host.querySelector<HTMLElement>('[data-auto-deciding]')?.closest('[role="status"]');
+    expect(region).not.toBeNull();
+    host.querySelector<HTMLElement>('[data-gate-option="approve"]')!.focus();
+    panel.render(autoGateView({ ...idle, haltReasons: [{ reason: 'interrupt-armed' }] }), 'plan');
+    expect(host.querySelector('[data-auto-deciding]')).toBeNull();
+    expect(host.querySelector<HTMLElement>('[data-auto-halt-reason="interrupt-armed"]')?.closest('[role="status"]')).toBe(region);
+    expect(region!.isConnected).toBe(true);
+    expect(host.ownerDocument.activeElement?.getAttribute('data-gate-option')).toBe('approve');
+  });
+
+  it('a failed-effect marker that appears on the same mounted panel lands inside the existing live region', () => {
+    const panel = mount();
+    panel.render(autoGateView({ ...idle, deciding: true }, false), 'plan');
+    const region = host.querySelector<HTMLElement>('[data-auto-deciding]')?.closest('[role="status"]');
+    panel.render(autoGateView({ ...idle, hung: true, failedEffect: { state: 'set', detail: 'gh exited 1' } }), 'plan');
+    expect(host.querySelector<HTMLElement>('[data-failed-effect]')?.closest('[role="status"]')).toBe(region);
+  });
+
+  it('the three reasons S1 renders carry three distinct shared labels', () => {
+    expect(new Set((['stop-for-a-human', 'interrupt-armed', 'frozen-check-unavailable'] as const).map(autoHaltReasonLabel)).size).toBe(3);
+  });
+
+  it('rebuilds the reason rows in place when the reason set changes on the same mounted panel', () => {
+    const panel = mount();
+    panel.render(autoGateView({ ...idle, haltReasons: [{ reason: 'interrupt-armed' }] }), 'plan');
+    expect(reasonRows()).toEqual(['interrupt-armed']);
+    panel.render(autoGateView({ ...idle, haltReasons: [{ reason: 'frozen-check-unavailable' }] }), 'plan');
+    expect(reasonRows()).toEqual(['frozen-check-unavailable']);
+  });
+
+  it('a view with no halt reasons shows no `[data-auto-halt-reason]` row (negative pair)', () => {
+    mount().render(autoGateView({ ...idle, deciding: true }, false), 'plan');
+    expect(reasonRows()).toEqual([]);
+  });
+});
+
+// §27.9.1 N9b.5(d) / N9b.6 — the S2 auto-gate elements: the (a), (b), (h), (i) rows with their detail, and the
+// failed-effect marker (#137 S2).
+describe('docked loop panel — the S2 auto-gate rows (§27.9.1)', () => {
+  const idle: FlowAutoGateView = { deciding: false, hung: false, haltReasons: [] };
+  const autoGateView = (autoGate: FlowAutoGateView): FlowLoopView =>
+    loop({ status: 'complete', actionable: true, gateOptions: ['approve', 'request-changes'], appTurn: { step: 'plan', turnKey: 'consolidate-plan' }, iteration: 2, verdict: 'clean', humanNeeded: true, autoGate });
+  const mount = () => createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {}, composeFeedback: () => {} });
+  const marker = (): HTMLElement | null => host.querySelector<HTMLElement>('[data-failed-effect]');
+
+  it.each(['needs-a-human', 'loop-error', 'engine-input-missing', 'failed-effect'] as const)('a halt on `%s` shows one labelled `[data-auto-halt-reason]` row carrying its detail', (reason) => {
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason, detail: 'the engine saw this' }] }), 'plan');
+    const rows = [...host.querySelectorAll<HTMLElement>(`[data-auto-halt-reason="${reason}"]`)];
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain(autoHaltReasonLabel(reason));
+    expect(rows[0].textContent).toContain('the engine saw this');
+  });
+
+  it('a halt naming every S2 letter at once shows one row per letter', () => {
+    mount().render(autoGateView({ ...idle, haltReasons: (['needs-a-human', 'loop-error', 'engine-input-missing', 'failed-effect'] as const).map((reason) => ({ reason })) }), 'plan');
+    expect([...host.querySelectorAll<HTMLElement>('[data-auto-halt-reason]')].map((r) => r.getAttribute('data-auto-halt-reason'))).toEqual(['needs-a-human', 'loop-error', 'engine-input-missing', 'failed-effect']);
+  });
+
+  it.each([
+    ['set', 'A gate side-effect failed earlier in this run: gh update-issue-body exited 1'],
+    ['unknown', 'A gate side-effect may have failed earlier in this run: gh update-issue-body exited 1'],
+  ] as const)('a `%s` failed-effect marker shows `[data-failed-effect]` with its state and its own wording, beside the gate buttons', (state, text) => {
+    mount().render(autoGateView({ ...idle, failedEffect: { state, detail: 'gh update-issue-body exited 1' } }), 'plan');
+    const el = marker();
+    expect(el).not.toBeNull();
+    expect(el!.getAttribute('data-failed-effect')).toBe(state);
+    expect(el!.textContent).toBe(text);
+    expect(host.querySelector('[data-gate-option="approve"]')).not.toBeNull();
+  });
+
+  it('a view with no failed-effect marker shows no `[data-failed-effect]` (negative pair)', () => {
+    mount().render(autoGateView(idle), 'plan');
+    expect(marker()).toBeNull();
+  });
+
+  it('the marker appears and goes away in place on the same mounted panel as the view changes', () => {
+    const panel = mount();
+    panel.render(autoGateView(idle), 'plan');
+    expect(marker()).toBeNull();
+    panel.render(autoGateView({ ...idle, failedEffect: { state: 'set', detail: 'first failure' } }), 'plan');
+    expect(marker()).not.toBeNull();
+    expect(marker()!.textContent).toContain('first failure');
+    panel.render(autoGateView({ ...idle, failedEffect: { state: 'unknown', detail: 'second failure' } }), 'plan');
+    expect(marker()?.getAttribute('data-failed-effect')).toBe('unknown');
+    expect(marker()?.textContent).toContain('second failure');
+    panel.render(autoGateView(idle), 'plan');
+    expect(marker()).toBeNull();
+  });
+
+  it('a halt detail and a marker detail carrying markup and control characters render as literal, stripped text (CWE-79)', () => {
+    const hostile = '<img src=x onerror=alert(1)>\u001b[31m';
+    mount().render(autoGateView({ ...idle, haltReasons: [{ reason: 'loop-error', detail: hostile }], failedEffect: { state: 'set', detail: hostile } }), 'plan');
+    expect(host.querySelector('img')).toBeNull();
+    const row = host.querySelector<HTMLElement>('[data-auto-halt-reason="loop-error"]')!;
+    expect(row.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(row.textContent).not.toContain('\u001b');
+    expect(marker()).not.toBeNull();
+    expect(marker()!.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(marker()!.textContent).not.toContain('\u001b');
+  });
+});
+
+// §27.12 — a stalled turn is often an agent waiting on the operator. The panel says how to get it
+// going again without restarting anything, one of the ways being to have the agent write its turn-done file.
+describe('docked loop panel — getting a stalled agent going again (§27.12)', () => {
+  const stalled = (over: Partial<FlowLoopView> = {}): FlowLoopView =>
+    loop({ status: 'error', errorReason: 'stalled: no terminal activity', iteration: undefined, appTurn: { step: 'green', turnKey: 'work-green' }, stalled: true, ...over });
+
+  it('tells the operator to answer the agent, or to prompt it to carry on or write its turn-done file', () => {
+    createLoopPanel(host).render(stalled(), 'green');
+    const help = host.querySelector('[data-stall-help]');
+    expect(help).not.toBeNull();
+    expect(help?.textContent).toMatch(/answer it in the terminal/i);
+    const prompts = [...host.querySelectorAll('[data-stall-prompt]')].map((p) => p.textContent);
+    expect(prompts).toContain('Carry on with your instructions.');
+    expect(prompts).toContain('If you have finished, write the turn-done file now.');
+    expect(help?.textContent).toMatch(/carries on by itself once the agent writes its turn-done file/i);
+  });
+
+  it('says nothing about a stall on an error that is not one', () => {
+    createLoopPanel(host).render(stalled({ stalled: undefined, errorReason: 'done-signal received but the plan is missing' }), 'green');
+    expect(host.querySelector('[data-stall-help]')).toBeNull();
+  });
+
+  it('drops the help in place once the turn is running again', () => {
+    const panel = createLoopPanel(host);
+    panel.render(stalled(), 'green');
+    panel.render(loop({ status: 'working', iteration: undefined, appTurn: { step: 'green', turnKey: 'work-green' } }), 'green');
+    expect(host.querySelector('[data-stall-help]')).toBeNull();
+  });
+});
+
+// #29 — the "Tokens by step" table, shown while the strip hands the panel counts.
+describe('docked loop panel — the token table', () => {
+  const gateLoop = (): FlowLoopView =>
+    loop({ status: 'complete', actionable: true, gateOptions: ['approve', 'impasse'], appTurn: { step: 'build', turnKey: 'consolidate-build' }, iteration: 2 });
+  const gatePanel = () => createLoopPanel(host, { githubRef: () => Promise.resolve(null), openExternal: () => {}, appGateDecision: () => {} });
+  const approveButton = (): HTMLElement => [...host.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent === 'approve')!;
+  const LATER = {
+    steps: PANEL_TOKENS.steps,
+    tokens: { steps: [PLAN_COUNTS, counted(2_400_017, 99_013, 8_311, 1_502), null], counting: 1, run: runCounts(2_912_357, 129_131, 10_317, 2_407) },
+  };
+
+  it('shows each step\'s counts, the open step marked counting, a dash row for a step not entered, and the run total', () => {
+    gatePanel().render(gateLoop(), 'build', undefined, PANEL_TOKENS);
+    expect({
+      plan: tokenRow(host, 'plan'),
+      build: tokenRow(host, 'build'),
+      ship: tokenRow(host, 'ship'),
+      run: tokenRow(host, RUN_TOTAL_ROW),
+    }).toEqual({
+      plan: ['512,340', '30,118', '2,006', '905'],
+      build: ['2,010,003 counting', '96,021 counting', '8,004 counting', '1,207 counting'],
+      ship: ['—', '—', '—', '—'],
+      run: ['2,522,343', '126,139', '10,010', '2,112'],
+    });
+  });
+
+  it('puts the table in a named scroll region a keyboard user can reach, since it is wider than the panel', () => {
+    gatePanel().render(gateLoop(), 'build', undefined, PANEL_TOKENS);
+    const region = panelTokenRegionIn(host);
+    expect({ focusable: region.tabIndex, holdsTable: panelTokenTablesIn(host).every((t) => region.contains(t)) }).toEqual({ focusable: 0, holdsTable: true });
+  });
+
+  it('shows no table when the panel is handed no counts', () => {
+    gatePanel().render(gateLoop(), 'build');
+    expect(panelTokenTablesIn(host)).toHaveLength(0);
+  });
+
+  it('shows the table on a step with only a ticket to show, and none once the counts are turned off', () => {
+    const panel = createLoopPanel(host);
+    panel.render(null, 'verify', { ticket: 25 }, PANEL_TOKENS);
+    const shown = tokenRow(host, 'plan');
+    panel.render(null, 'verify', { ticket: 25 });
+    expect({ shown, after: panelTokenTablesIn(host).length }).toEqual({ shown: ['512,340', '30,118', '2,006', '905'], after: 0 });
+  });
+
+  it('shows nothing at all when there is no loop and no ticket or PR, counts or not (the panel\'s open rules are unchanged)', () => {
+    const panel = createLoopPanel(host);
+    panel.render(loop(), 'build', undefined, PANEL_TOKENS);
+    panel.render(null, '', undefined, PANEL_TOKENS);
+    expect(host.childElementCount).toBe(0);
+  });
+
+  it('a render that changes only the counts updates the cells in place, keeping focus on the gate control', () => {
+    const panel = gatePanel();
+    panel.render(gateLoop(), 'build', undefined, PANEL_TOKENS);
+    const approve = approveButton();
+    approve.focus();
+    const cell = tokenCellIn(host, 'build', 'cacheRead');
+
+    panel.render(gateLoop(), 'build', undefined, LATER);
+
+    expect({
+      build: tokenRow(host, 'build'),
+      run: tokenRow(host, RUN_TOTAL_ROW),
+      sameCell: tokenCellIn(host, 'build', 'cacheRead') === cell,
+      focusKept: document.activeElement === approve && approve.isConnected,
+    }).toEqual({
+      build: ['2,400,017 counting', '99,013 counting', '8,311 counting', '1,502 counting'],
+      run: ['2,912,357', '129,131', '10,317', '2,407'],
+      sameCell: true,
+      focusKept: true,
+    });
+  });
+
+  it('keeps every count out of the panel\'s announcing live regions', () => {
+    createLoopPanel(host).render(gateLoop(), 'build', { ticket: 25 }, PANEL_TOKENS);
+    const kinds = Object.keys(KIND_HEADERS) as (keyof typeof KIND_HEADERS)[];
+    const cells = ['plan', 'build', 'ship', RUN_TOTAL_ROW].flatMap((name) => kinds.map((kind) => tokenCellIn(host, name, kind)));
+    const announcing = '[aria-live="polite"], [aria-live="assertive"], [role="status"], [role="alert"], [role="log"]';
+    expect(cells.filter((c) => c.closest(announcing) !== null)).toHaveLength(0);
   });
 });

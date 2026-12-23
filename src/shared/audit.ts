@@ -3,9 +3,15 @@
 // tests, and a future viewer so the format and its meaning cannot drift (CLAUDE.md src/shared rule).
 
 import yaml from 'js-yaml';
-import type { FlowStatus, TodoStatus } from './ipc';
+import type { TurnOrigin } from './turnOrigin';
+import { GATE_DECISION_OPTIONS, type FlowStatus, type GateDecisionOption, type TodoStatus } from './ipc';
+import { AUTO_HALT_REASONS, autoHaltLetter, autoHaltReasonLabel, type AutoHaltReason } from './gateAuthority';
 import { stripStatusControlChars } from './loopStatus';
 import type { CostResult } from './pricing';
+import { isRepositoryName } from './appBootstrap';
+import { isStepTokens, runTokens, type RunTokens, type StepTokens } from './tokenCounts';
+import { isAgentKind, type AgentKind } from './agentKind';
+import { isIssueNumber } from './issueNumber';
 
 export interface AuditHeader {
   flow: string;
@@ -20,7 +26,21 @@ export interface AuditHeader {
  *  view (which is a benign malformed-request view, not a recorded run state). */
 export type AuditFlowStatus = Exclude<FlowStatus, 'error'>;
 
-export type AuditEvent =
+export interface McpAuditCall {
+  callId: string;
+  tool: string;
+  outcome: string;
+  origin: TurnOrigin;
+  promptId?: string;
+  reason?: string;
+}
+
+export type AuditEvent = AuditEventBody & { mcp?: McpAuditCall };
+
+type AuditEventBody =
+  | { ts: string; type: 'mcp.prompt'; id: string; text: string }
+  | { ts: string; type: 'mcp.call'; mcp: McpAuditCall }
+  | { ts: string; type: 'mcp.delivery'; sendId: string; outcome: 'submitted' | 'dropped'; reason?: string }
   | { ts: string; type: 'flow.started'; step: string }
   | { ts: string; type: 'flow.status'; from: AuditFlowStatus; to: AuditFlowStatus }
   | { ts: string; type: 'step.entered'; step: string }
@@ -32,24 +52,27 @@ export type AuditEvent =
   | { ts: string; type: 'todo.deleted'; id: string }
   // Phase 2 — loop integration (§25.5).
   | { ts: string; type: 'input.resolved'; name: string; value: string }
-  | { ts: string; type: 'ticket.assoc'; ticket: number }
+  | { ts: string; type: 'ticket.assoc'; ticket: number; repo?: string }
   | { ts: string; type: 'pr.assoc'; pr: number }
   | { ts: string; type: 'loop.status'; from: string; to: string }
   | { ts: string; type: 'loop.iteration'; n: number }
   | { ts: string; type: 'command'; source: string; cmd: string; exit: number | null }
   | { ts: string; type: 'outputs.snapshot'; pr: number | null; files: AuditOutputFile[] }
-  // §26.10 — the per-iteration cost meter: the priced dollars + any unpriced model ids, tagged by iteration.
+  // The per-iteration cost meter: the priced dollars + any unpriced model ids, tagged by iteration.
   | { ts: string; type: 'loop.cost'; iteration: number; usd: number; unpriced: string[] }
   // §27.11 — the §27 whole-run cost meter: the run's priced dollars + any unpriced model ids. Carries no
   // iteration, because the figure is the RUN's rather than any one round's — a fabricated round identity is
   // exactly what §27.15 forbids a §27 action from writing into the §26 series.
   | { ts: string; type: 'app.cost'; usd: number; unpriced: string[] }
-  // §26.7 — the per-iteration CI snapshot (run-don't-block): the check counts read at review time, tagged
+  // The per-iteration CI snapshot (run-don't-block): the check counts read at review time, tagged
   // by iteration. Display-only — recorded best-effort, never gates the loop.
   | { ts: string; type: 'loop.ci'; iteration: number; total: number; passed: number; failed: number; pending: number }
   // §24.2.3 T4 — the OS refused to deliver a raised attention notification. Not folded into the
   // RunTimeline's state: a rejected raise is an event about the delivery surface, not about the run.
-  | { ts: string; type: 'notify.failed'; reason: string };
+  | { ts: string; type: 'notify.failed'; reason: string }
+  | { ts: string; type: 'decision'; step: string; value: string }
+  | { ts: string; type: 'step.tokens'; step: string; counts: StepTokens }
+  | { ts: string; type: 'agent.hosted'; agent: AgentKind };
 
 /** One file captured in an `outputs.snapshot` (§25.5): a `.agent-loop/`-relative path and its size. */
 export interface AuditOutputFile {
@@ -79,14 +102,22 @@ export interface LoopLike {
   pr: number | null;
 }
 
-export type TransitionKind = 'start' | 'advance' | 'restart' | 'undo';
+export type TransitionKind = 'start' | 'advance' | 'restart' | 'undo' | 'rollback';
 
+/** The header's `started`: a run is matched by comparing it as a string, so it keeps its second-precision form. */
 export function auditTimestamp(date: Date): string {
   return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+/** An event's `ts` keeps milliseconds: agent logs do, and a call in the same second as a step change must land in
+ *  the right step's window. */
+export function auditEventTimestamp(date: Date): string {
+  return date.toISOString();
+}
+
+/** §25.2 — the file stamp keeps milliseconds, so two Starts of one flow in the same second get separate files. */
 export function auditFileStamp(date: Date): string {
-  return auditTimestamp(date).replace(/:/g, '-');
+  return date.toISOString().replace(/:/g, '-');
 }
 
 /** One complete YAML document, framed as a `---`-delimited block ready to append (§25.3). */
@@ -94,9 +125,65 @@ export function serializeDoc(doc: AuditHeader | AuditEvent): string {
   return `---\n${yaml.dump(doc)}`;
 }
 
+type FieldCheck = (value: unknown) => boolean;
+const textField: FieldCheck = (value) => typeof value === 'string';
+const numberField: FieldCheck = (value) => typeof value === 'number' && Number.isFinite(value);
+const nullableNumber: FieldCheck = (value) => value === null || numberField(value);
+const todoStatus: FieldCheck = (value) => value === 'active' || value === 'in_progress' || value === 'done';
+const flowStatus: FieldCheck = (value) => value === 'not_started' || value === 'in_progress' || value === 'done';
+
+// Each event's required fields are checked here before replay, including syntactically valid partial appends.
+const eventFields: {
+  [K in AuditEvent['type']]: Record<Exclude<keyof Extract<AuditEvent, { type: K }>, 'ts' | 'type' | 'mcp'>, FieldCheck>
+} = {
+  'mcp.prompt': { id: textField, text: textField },
+  'mcp.call': {},
+  'mcp.delivery': { sendId: textField, outcome: value => value === 'submitted' || value === 'dropped', reason: value => value === undefined || textField(value) },
+  'flow.started': { step: textField },
+  'flow.status': { from: flowStatus, to: flowStatus },
+  'step.entered': { step: textField },
+  'flow.completed': { step: textField },
+  'flow.terminated': {},
+  'todo.created': { id: textField, text: textField },
+  'todo.status': { id: textField, from: todoStatus, to: todoStatus },
+  'todo.text': { id: textField, text: textField },
+  'todo.deleted': { id: textField },
+  'input.resolved': { name: textField, value: textField },
+  'ticket.assoc': { ticket: numberField, repo: (value) => value === undefined || isRepositoryName(value) },
+  'pr.assoc': { pr: numberField },
+  'loop.status': { from: textField, to: textField },
+  'loop.iteration': { n: numberField },
+  'command': { source: textField, cmd: textField, exit: nullableNumber },
+  'outputs.snapshot': { pr: nullableNumber, files: (value) => Array.isArray(value) && value.every((file: unknown) =>
+    file !== null && typeof file === 'object' && 'path' in file && textField(file.path) && 'bytes' in file && numberField(file.bytes)) },
+  'loop.cost': { iteration: numberField, usd: numberField, unpriced: (value) => Array.isArray(value) && value.every(textField) },
+  'app.cost': { usd: numberField, unpriced: (value) => Array.isArray(value) && value.every(textField) },
+  'loop.ci': { iteration: numberField, total: numberField, passed: numberField, failed: numberField, pending: numberField },
+  'notify.failed': { reason: textField },
+  'decision': { step: textField, value: textField },
+  'step.tokens': { step: textField, counts: isStepTokens },
+  'agent.hosted': { agent: isAgentKind },
+};
+
+function isAuditEvent(value: unknown): value is AuditEvent {
+  if (!value || typeof value !== 'object') return false;
+  const doc = value as Record<string, unknown>;
+  if (!textField(doc.ts) || typeof doc.type !== 'string' || !Object.hasOwn(eventFields, doc.type)) return false;
+  if (doc.type === 'mcp.call' || doc.mcp !== undefined) {
+    if (!doc.mcp || typeof doc.mcp !== 'object') return false;
+    const call = doc.mcp as Record<string, unknown>;
+    if (![call.callId, call.tool, call.outcome].every(textField)
+      || typeof call.origin !== 'string' || !['human', 'not-human', 'undetermined'].includes(call.origin)
+      || (call.promptId !== undefined && !textField(call.promptId))
+      || (call.reason !== undefined && !textField(call.reason))) return false;
+  }
+  if (doc.type === 'mcp.delivery' && doc.outcome === 'dropped' && !textField(doc.reason)) return false;
+  return Object.entries(eventFields[doc.type as AuditEvent['type']]).every(([field, check]) => check(doc[field]));
+}
+
 /** Read a run's append-only stream into its header + ordered events, discarding a trailing partial
  *  document (a crash mid-append) by stopping at the first document that fails to parse (§25.3). */
-export function parseAuditStream(text: string): { header: AuditHeader | null; events: AuditEvent[] } {
+export function parseAuditStream(text: string): { header: AuditHeader | null; events: AuditEvent[]; incomplete: boolean } {
   const docs: string[] = [];
   let cur: string[] | null = null;
   for (const line of text.split('\n')) {
@@ -109,6 +196,7 @@ export function parseAuditStream(text: string): { header: AuditHeader | null; ev
   }
   if (cur) docs.push(cur.join('\n'));
 
+  let incomplete = false;
   let header: AuditHeader | null = null;
   const events: AuditEvent[] = [];
   for (let i = 0; i < docs.length; i++) {
@@ -116,16 +204,17 @@ export function parseAuditStream(text: string): { header: AuditHeader | null; ev
     try {
       parsed = yaml.load(docs[i]);
     } catch {
+      incomplete = true;
       break; // trailing partial / tail corruption — append-only means it can only be at the end
     }
     if (i === 0) {
       if (parsed && typeof parsed === 'object' && 'flow' in parsed) header = parsed as AuditHeader;
       continue;
     }
-    if (!parsed || typeof parsed !== 'object' || typeof (parsed as { type?: unknown }).type !== 'string') break;
-    events.push(parsed as AuditEvent);
+    if (!isAuditEvent(parsed)) { incomplete = true; break; }
+    events.push(parsed);
   }
-  return { header, events };
+  return { header, events, incomplete };
 }
 
 /** The events a flow transition produces, from the before/after view diff (§25.4/§25.5). `start`
@@ -145,6 +234,30 @@ export function lifecycleEvents(kind: TransitionKind, before: FlowLike, after: F
     events.push({ ts, type: 'flow.completed', step: after.stepName });
   }
   return events;
+}
+
+/** The step each event (re)enters, per what `lifecycleEvents` writes; `null` for a non-entering event. A
+ *  `flow.status` to `in_progress` directly followed by a `step.entered` is one Restart that enters that
+ *  `step.entered`'s step, not the step the run had stopped on. */
+function enteredSteps(events: AuditEvent[]): (string | null)[] {
+  let current: string | null = null;
+  return events.map((e, i) => {
+    if (e.type === 'flow.started' || e.type === 'step.entered') return (current = e.step);
+    if (e.type === 'flow.status' && e.to === 'in_progress' && events[i + 1]?.type !== 'step.entered') return current;
+    return null;
+  });
+}
+
+/** The events of `step`'s last (re)entry window: after the last event that (re)enters `step`, up to the next
+ *  event that enters another step. Throws when nothing enters `step`, so an empty read is never mistaken for
+ *  "the step ran and recorded none". */
+export function stepWindowEvents(events: AuditEvent[], step: string): AuditEvent[] {
+  const entered = enteredSteps(events);
+  const start = entered.lastIndexOf(step);
+  if (start === -1) throw new Error(`no audit event enters step "${step}"`);
+  const rest = entered.slice(start + 1);
+  const end = rest.findIndex((s) => s !== null && s !== step);
+  return events.slice(start + 1, end === -1 ? undefined : start + 1 + end);
 }
 
 /** The single event a flow Terminate produces (#26 / §25): a timestamped `flow.terminated`, distinct
@@ -172,7 +285,7 @@ export function todoEvents(before: TodoLike[], after: TodoLike[], ts: string): A
   return events;
 }
 
-/** The events an agent-loop state.yaml observation produces, from the before/after diff (§25.5).
+/** The events a loop-view observation produces, from the before/after diff (§25.5).
  *  First observation (`before` null) records the initial status + iteration (and PR if present); a
  *  later observation records only what changed. An absent `after` (left the loop step) yields nothing. */
 export function loopEvents(before: LoopLike | null, after: LoopLike | null, ts: string): AuditEvent[] {
@@ -223,17 +336,21 @@ export function appCostEvent(cost: CostResult, ts: string): AuditEvent {
   return { ts, type: 'app.cost', usd: bounded.usd, unpriced: bounded.unpricedModels };
 }
 
-/** The §26 per-iteration cost as one append-only §25 event. Both engines' cost records reach this file
- *  carrying model ids from one decoder over the same private log format, so both bound them through
- *  `auditCost` rather than either spelling the rule itself. */
-export function loopCostEvent(cost: CostResult, iteration: number, ts: string): AuditEvent {
-  const bounded = auditCost(cost);
-  return { ts, type: 'loop.cost', iteration, usd: bounded.usd, unpriced: bounded.unpricedModels };
-}
 
 /** A run replayed from its append-only stream (§25.6): the ordered events plus the folded final
  *  state they reconstruct — proof that a complete timeline is recoverable from the record alone. */
+export interface AuditVisit {
+  step: string;
+  entered: string;
+  exited: string | null;
+  elapsedMs: number | null;
+  completedTodoCount: number;
+  unfinishedTodos: (TodoLike & { deleted: boolean })[];
+}
+
 export interface RunTimeline {
+  coverage: 'complete' | 'incomplete' | 'unavailable';
+  visits: AuditVisit[];
   header: AuditHeader | null;
   events: AuditEvent[];
   flow: { status: FlowStatus; step: string };
@@ -244,20 +361,45 @@ export interface RunTimeline {
   todos: TodoLike[];
   commands: { source: string; cmd: string; exit: number | null }[];
   snapshots: { pr: number | null; files: AuditOutputFile[] }[];
-  /** The §26.10 per-iteration cost events, in order — priced dollars + any unpriced model ids per iteration. */
+  /** The per-iteration cost events, in order — priced dollars + any unpriced model ids per iteration. */
   costs: { iteration: number; usd: number; unpriced: string[] }[];
   /** The §27.11 whole-run cost: the LAST `app.cost` entry, never a sum of the series — each entry restates
    *  the run's total, so summing them reports several times what the run spent. Null when none was recorded. */
   appCost: { usd: number; unpriced: string[] } | null;
-  /** The §26.7 per-iteration CI snapshot events, in order — the check counts read at review time. */
+  /** The per-iteration CI snapshot events, in order — the check counts read at review time. */
   ci: { iteration: number; total: number; passed: number; failed: number; pending: number }[];
+  /** The agents that ran in the run, each once, in the order first recorded. */
+  agents: AgentKind[];
+  /** `null` for a record with no `step.tokens` entry. */
+  tokens: { steps: { step: string; counts: StepTokens }[]; run: RunTokens | null } | null;
+}
+
+function closedStepTokens(visits: AuditVisit[], events: AuditEvent[]): RunTimeline['tokens'] {
+  const entries = events.flatMap((e) => (e.type === 'step.tokens' ? [e] : []));
+  if (entries.length === 0) return null;
+  const steps = [...new Set(visits.map((v) => v.step))].flatMap((step) => {
+    const lastClose = visits.filter((v) => v.step === step && v.exited !== null).at(-1)?.exited;
+    if (lastClose === undefined) return [];
+    const entry = entries.filter((e) => e.step === step && e.ts === lastClose).at(-1);
+    const counts: StepTokens = entry === undefined ? { state: 'unavailable' } : entry.counts;
+    return [{ step, counts }];
+  });
+  return { steps, run: runTokens(steps.map((s) => s.counts)) };
 }
 
 /** Replay a run's stream into its ordered timeline and folded final state (§25.6), tolerating a
  *  trailing partial document (parseAuditStream stops at the first unparseable doc). */
-export function reconstructTimeline(text: string): RunTimeline {
-  const { header, events } = parseAuditStream(text);
+export function reconstructTimeline(text: string, run?: Pick<AuditHeader, 'repoPath' | 'flow' | 'started'>): RunTimeline {
+  const parsed = parseAuditStream(text);
+  let { header, events } = parsed;
+  const { incomplete } = parsed;
+  if (!header || (run && (header.repoPath !== run.repoPath || header.flow !== run.flow || header.started !== run.started))) {
+    header = null;
+    events = [];
+  }
   const tl: RunTimeline = {
+    coverage: header === null ? 'unavailable' : incomplete ? 'incomplete' : 'complete',
+    visits: [],
     header,
     events,
     flow: { status: 'not_started', step: '' },
@@ -271,9 +413,52 @@ export function reconstructTimeline(text: string): RunTimeline {
     costs: [],
     appCost: null,
     ci: [],
+    agents: [],
+    tokens: null,
   };
-  const todoOf = (id: string): TodoLike | undefined => tl.todos.find((t) => t.id === id);
-  for (const e of events) {
+  const entered = enteredSteps(events);
+  let visit: AuditVisit | undefined;
+  const knownTodos = new Map<string, TodoLike & { deleted: boolean }>();
+  let visitTodos = new Map<string, TodoLike & { deleted: boolean }>();
+  const finishVisit = (exit?: string): void => {
+    if (!visit) return;
+    if (exit) {
+      visit.exited = exit;
+      const elapsed = Date.parse(exit) - Date.parse(visit.entered);
+      visit.elapsedMs = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
+    }
+    visit.completedTodoCount = [...visitTodos.values()].filter((t) => t.status === 'done').length;
+    visit.unfinishedTodos = [...visitTodos.values()].filter((t) => t.status !== 'done');
+  };
+  events.forEach((e, index) => {
+    const step = entered[index];
+    if (step !== null) {
+      finishVisit(e.ts);
+      visitTodos = new Map();
+      visit = { step, entered: e.ts, exited: null, elapsedMs: null, completedTodoCount: 0, unfinishedTodos: [] };
+      tl.visits.push(visit);
+    }
+    if (e.type === 'todo.created') {
+      const todo = { id: e.id, text: e.text, status: 'active' as const, deleted: false };
+      knownTodos.delete(e.id);
+      knownTodos.set(e.id, todo);
+      visitTodos.set(e.id, todo);
+    }
+    if (e.type === 'todo.status' || e.type === 'todo.text' || e.type === 'todo.deleted') {
+      const previous = knownTodos.get(e.id);
+      if (previous) {
+        const todo = { ...previous };
+        if (e.type === 'todo.status') todo.status = e.to;
+        if (e.type === 'todo.text') todo.text = e.text;
+        if (e.type === 'todo.deleted') todo.deleted = true;
+        knownTodos.set(e.id, todo);
+        visitTodos.set(e.id, todo);
+      }
+    }
+    if (e.type === 'flow.completed' || e.type === 'flow.terminated' || (e.type === 'flow.status' && e.to !== 'in_progress')) {
+      finishVisit(e.ts);
+      visit = undefined;
+    }
     switch (e.type) {
       case 'flow.started':
         tl.flow = { status: 'in_progress', step: e.step };
@@ -287,22 +472,6 @@ export function reconstructTimeline(text: string): RunTimeline {
         break;
       case 'flow.terminated':
         tl.flow = { status: 'not_started', step: '' };
-        break;
-      case 'todo.created':
-        tl.todos.push({ id: e.id, text: e.text, status: 'active' });
-        break;
-      case 'todo.status': {
-        const t = todoOf(e.id);
-        if (t) t.status = e.to;
-        break;
-      }
-      case 'todo.text': {
-        const t = todoOf(e.id);
-        if (t) t.text = e.text;
-        break;
-      }
-      case 'todo.deleted':
-        tl.todos = tl.todos.filter((t) => t.id !== e.id);
         break;
       case 'input.resolved':
         tl.inputs[e.name] = e.value;
@@ -334,8 +503,16 @@ export function reconstructTimeline(text: string): RunTimeline {
       case 'loop.ci':
         tl.ci.push({ iteration: e.iteration, total: e.total, passed: e.passed, failed: e.failed, pending: e.pending });
         break;
+      case 'agent.hosted':
+        if (!tl.agents.includes(e.agent)) tl.agents.push(e.agent);
+        break;
     }
-  }
+  });
+  finishVisit();
+  tl.tokens = closedStepTokens(tl.visits, events);
+  tl.todos = [...knownTodos.values()]
+    .filter((todo) => !todo.deleted)
+    .map(({ id, text, status }) => ({ id, text, status }));
   return tl;
 }
 
@@ -380,38 +557,157 @@ export function consolidateAuditCmd(kind: ConsolidateAuditKind, round: number, d
   }
 }
 
-/** The lifecycle points of a §27 human-gate decision the §25 audit records (§27.9/§27.13 / N5) — one
+/** The lifecycle points of a §27 human-gate decision the §25 audit records (§27.9/§27.13/§28.3 / N5) — one
  *  definition beside the round/consolidate vocabularies so the main-process writer and any future viewer
- *  share it, never re-spelled as ad-hoc strings. `decision` records the option the human took; `side-effect`
- *  and `side-effect-failed` record the approve GitHub call's outcome (a failure is recorded, never swallowed,
- *  yet never aborts the terminal accept — §27.13 / AC3). `accept-failed` records an unpersisted terminal
- *  accept, which — unlike a side-effect failure — DOES abort the decision so the flow never advances over it
- *  (§26 D48). `decision-dropped` records a request-changes the engine could not start (the runner was mid-turn
- *  or the gate raced out), distinct from `decision` so the audit never claims a round that never ran (AC4).
- *  `clear-polish-failed` records an approve whose best-effort polish-stand-down cleanup threw AFTER the accept
- *  persisted — recorded (never swallowed) yet never aborting the terminal accept, since a residual stand-down
- *  file is harmless once the gate has been accepted (§27.9 / AC6). */
-export type GateDecisionAuditKind = 'decision' | 'decision-dropped' | 'side-effect' | 'side-effect-failed' | 'accept-failed' | 'clear-polish-failed';
+ *  share it, never re-spelled as ad-hoc strings. `decision` records the option the human took; `side-effect`,
+ *  `side-effect-skipped`, and `side-effect-failed` record an approve side-effect's outcome — a `gh` call
+ *  (§27.13) or a local `commit` (§28.3). `side-effect-skipped` is a benign no-op (e.g. a `commit` with nothing
+ *  to commit): surfaced distinctly at exit 0 so a reader never mistakes it for a failure. `side-effect-failed`
+ *  records a genuine failure — recorded, never swallowed, yet never aborts the terminal accept (§27.13 / AC3).
+ *  `accept-failed` records an unpersisted terminal accept, which — unlike a side-effect failure — DOES abort
+ *  the decision so the flow never advances over it. `decision-dropped` records a request-changes the engine
+ *  could not start (the runner was mid-turn or the gate raced out), distinct from `decision` so the audit
+ *  never claims a round that never ran (AC4). `clear-polish-failed` records an approve whose best-effort
+ *  polish-stand-down cleanup threw AFTER the accept persisted — recorded (never swallowed) yet never aborting
+ *  the terminal accept, since a residual stand-down file is harmless once the gate has been accepted (§27.9 / AC6).
+ *  `baseline-record-failed` records an approve whose best-effort §28.5.1 baseline-commit recording threw AFTER the
+ *  phase commit LANDED — recorded distinctly (never re-attributed to `side-effect-failed`, which would falsely
+ *  imply the commit itself failed) and never aborting the accept, since the downstream frozen check safely
+ *  refuses on the absent baseline (fail toward firing, §28.5.1).
+ *  `source-slices-failed` records an approve whose best-effort §28.4.1 impl-slice-count sourcing threw — recorded
+ *  distinctly and never aborting the advance, since the count safely degrades to 1 (a single-slice run). */
+export type GateDecisionAuditKind = 'decision' | 'decision-dropped' | 'side-effect' | 'side-effect-skipped' | 'side-effect-failed' | 'accept-failed' | 'clear-polish-failed' | 'baseline-record-failed' | 'source-slices-failed' | 'clear-brief-failed' | 'epic-promotion-preview';
 
-export function gateDecisionAuditCmd(kind: GateDecisionAuditKind, option: string, detail?: string): string {
+const GATE_DETAIL_MAX = 200;
+
+export type GateDecider = 'human' | 'engine';
+
+const ENGINE_MARK = ' (engine-decided)';
+
+const GATE_KIND_SHAPE: Record<GateDecisionAuditKind, { section: '§27' | '§28'; tail: string; detail: boolean }> = {
+  'decision': { section: '§27', tail: '', detail: false },
+  'decision-dropped': { section: '§27', tail: ' dropped: ', detail: true },
+  'side-effect': { section: '§27', tail: ' side-effect: ', detail: true },
+  'side-effect-skipped': { section: '§27', tail: ' side-effect skipped: ', detail: true },
+  'side-effect-failed': { section: '§27', tail: ' side-effect failed: ', detail: true },
+  'accept-failed': { section: '§27', tail: ' accept failed: ', detail: true },
+  'clear-polish-failed': { section: '§27', tail: ' clear-polish failed: ', detail: true },
+  'baseline-record-failed': { section: '§27', tail: ' baseline-record failed: ', detail: true },
+  'source-slices-failed': { section: '§28', tail: ' source-slices failed: ', detail: true },
+  'clear-brief-failed': { section: '§28', tail: ' clear-brief failed: ', detail: true },
+  'epic-promotion-preview': { section: '§28', tail: ' epic-promotion preview raised', detail: false },
+};
+
+export function gateDecisionAuditCmd(kind: GateDecisionAuditKind, option: GateDecisionOption, detail: string | undefined, decider: GateDecider): string {
+  // The detail can carry untrusted content (a def-supplied side-effect action / commit phase label), so it
+  // is neutralized before it lands in the append-only §25 stream — the same CWE-117 treatment loopStatus
+  // mandates for every human-facing sink and notifyFailedEvent already applies.
+  const d = detail === undefined ? '' : stripStatusControlChars(detail).slice(0, GATE_DETAIL_MAX);
+  const head = (section: '§27' | '§28'): string => `${section} gate ${option}${decider === 'engine' ? ENGINE_MARK : ''}`;
+  const shape = GATE_KIND_SHAPE[kind];
+  return `${head(shape.section)}${shape.tail}${shape.detail ? d : ''}`;
+}
+
+/** §28.7 — the epic coordinator's own gate entries. Only a human click writes a confirm or a decline. */
+export type EpicPromotionAuditKind = 'blocked' | 'declined' | 'confirm' | 'terminate-failed';
+
+export type GateDecisionClass =
+  | { family: 'gate'; kind: GateDecisionAuditKind | 'auto-halt'; option?: GateDecisionOption }
+  | { family: 'epic-promotion'; kind: EpicPromotionAuditKind };
+
+const EPIC_PREFIX = '§28 epic-promotion';
+
+export function epicPromotionAuditCmd(kind: 'confirm' | 'declined', detail: undefined, decider: 'human'): string;
+export function epicPromotionAuditCmd(kind: 'blocked' | 'terminate-failed', detail: string, decider: GateDecider): string;
+export function epicPromotionAuditCmd(kind: EpicPromotionAuditKind, detail: string | undefined, decider: GateDecider): string {
+  const head = `${EPIC_PREFIX}${decider === 'engine' ? ENGINE_MARK : ''}`;
   switch (kind) {
-    case 'decision':
-      return `§27 gate ${option}`;
-    case 'decision-dropped':
-      return `§27 gate ${option} dropped: ${detail ?? ''}`;
-    case 'side-effect':
-      return `§27 gate ${option} side-effect: ${detail ?? ''}`;
-    case 'side-effect-failed':
-      return `§27 gate ${option} side-effect failed: ${detail ?? ''}`;
-    case 'accept-failed':
-      return `§27 gate ${option} accept failed: ${detail ?? ''}`;
-    case 'clear-polish-failed':
-      return `§27 gate ${option} clear-polish failed: ${detail ?? ''}`;
+    case 'blocked':
+      return `${head} blocked — ${detail ?? ''}`;
+    case 'declined':
+      return `${head} declined`;
+    case 'confirm':
+      return head;
+    case 'terminate-failed':
+      return `${head} terminate failed: ${detail ?? ''}`;
   }
 }
 
-// TODO(dylan): Preserve each unresolved chained input's tri-state in the shared audit vocabulary.
-// TODO(dylan): Bind chained inputs to run-scoped upstream artifact provenance.
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const OPTION_ALT = GATE_DECISION_OPTIONS.map(escapeRe).join('|');
+// §25.5 — anchored by position: the option (or none, for a halt) then the optional mark, never a substring search.
+const OPTION_RE = new RegExp(`^(?:${OPTION_ALT})(?= |$)`);
+const GATE_PREFIX_RE = /^(§2[78]) gate /;
+const EPIC_HEAD_RE = /^§28 epic-promotion( \(engine-decided\))?(?= |$)/;
+
+const HALT_SLOT = ' halted: ';
+
+function gateHead(cmd: string): { section: string; option?: GateDecisionOption; engine: boolean; rest: string } | null {
+  const m = GATE_PREFIX_RE.exec(cmd);
+  if (m === null) return null;
+  let rest = cmd.slice(m[0].length);
+  const om = OPTION_RE.exec(rest);
+  const option = om === null ? undefined : (om[0] as GateDecisionOption);
+  if (om !== null) rest = rest.slice(om[0].length);
+  const mark = option === undefined ? ENGINE_MARK.trimStart() : ENGINE_MARK;
+  const engine = rest.startsWith(mark);
+  if (engine) rest = rest.slice(mark.length);
+  return { section: m[1], option, engine, rest };
+}
+
+/** Who decided a §25 gate entry (§27.9.1 N9b.9): `null` for a command that is not a gate entry. */
+export function gateDecisionDecider(cmd: string): GateDecider | null {
+  const epic = EPIC_HEAD_RE.exec(cmd);
+  if (epic !== null) return epic[1] !== undefined ? 'engine' : 'human';
+  const head = gateHead(cmd);
+  if (head === null) return null;
+  return head.engine && (head.rest === '' || head.rest.startsWith(' ')) ? 'engine' : 'human';
+}
+
+export function gateDecisionKind(cmd: string): GateDecisionClass | null {
+  const epic = EPIC_HEAD_RE.exec(cmd);
+  if (epic !== null) {
+    const rest = cmd.slice(epic[0].length);
+    if (rest === '') return { family: 'epic-promotion', kind: 'confirm' };
+    if (rest.startsWith(' blocked — ')) return { family: 'epic-promotion', kind: 'blocked' };
+    if (rest === ' declined') return { family: 'epic-promotion', kind: 'declined' };
+    if (rest.startsWith(' terminate failed: ')) return { family: 'epic-promotion', kind: 'terminate-failed' };
+    return null;
+  }
+  const head = gateHead(cmd);
+  if (head === null) return null;
+  if (head.option === undefined) return head.engine && head.section === '§27' && head.rest.startsWith(HALT_SLOT) ? { family: 'gate', kind: 'auto-halt' } : null;
+  const kind = (Object.keys(GATE_KIND_SHAPE) as GateDecisionAuditKind[]).find((k) => {
+    const shape = GATE_KIND_SHAPE[k];
+    return shape.section === head.section && (shape.detail ? head.rest.startsWith(shape.tail) : head.rest === shape.tail);
+  });
+  return kind === undefined ? null : { family: 'gate', kind, option: head.option };
+}
+
+const haltToken = (r: AutoHaltReason): string => autoHaltLetter(r) ?? r;
+
+/** §27.9.1 N9b.9 — one engine-decided entry naming every halt reason that holds. The letters are a closed set
+ *  and come first, never truncated; the untrusted details follow, neutralized and bounded (CWE-117). */
+export function autoHaltAuditCmd(reasons: { reason: AutoHaltReason; detail?: string }[]): string {
+  const held = AUTO_HALT_REASONS.filter((r) => reasons.some((x) => x.reason === r));
+  const tail = held
+    .map((r) => {
+      const detail = reasons.find((x) => x.reason === r && x.detail !== undefined)?.detail;
+      return detail === undefined ? autoHaltReasonLabel(r) : `${autoHaltReasonLabel(r)}: ${detail}`;
+    })
+    .join('; ');
+  return `§27 gate${ENGINE_MARK}${HALT_SLOT}${held.map(haltToken).join(', ')} — ${stripStatusControlChars(tail).slice(0, GATE_DETAIL_MAX)}`;
+}
+
+const HALT_RE = /^§27 gate \(engine-decided\) halted: ([a-z, -]*?) — /;
+
+export function parseAutoHaltReasons(cmd: string): AutoHaltReason[] | null {
+  const m = HALT_RE.exec(cmd);
+  if (m === null) return null;
+  const reasons = m[1].split(', ').map((t) => AUTO_HALT_REASONS.find((r) => haltToken(r) === t));
+  return reasons.every((r): r is AutoHaltReason => r !== undefined) ? reasons : null;
+}
+
 export function chainedTransitionAuditCmd(step: string, artifactIds: string[], unresolvedIds: string[] = []): string {
   const carried = `§27 chained transition into ${step}: ${artifactIds.length > 0 ? artifactIds.join(', ') : '(none)'}`;
   return unresolvedIds.length > 0 ? `${carried} (declared but unresolved: ${unresolvedIds.join(', ')})` : carried;
@@ -425,6 +721,7 @@ export type AppBootstrapAuditKind =
   | 'wipe'
   | 'decline'
   | 'rollback'
+  | 'rollback-failed'
   | 'stale';
 
 export function appBootstrapAuditExit(kind: AppBootstrapAuditKind): number | null {
@@ -435,6 +732,7 @@ export function appBootstrapAuditExit(kind: AppBootstrapAuditKind): number | nul
       return 0;
     case 'failure':
     case 'rollback':
+    case 'rollback-failed':
       return 1;
     case 'start':
     case 'conflict':
@@ -460,6 +758,8 @@ export function appBootstrapAuditCmd(kind: AppBootstrapAuditKind, step: string, 
       return `§27 bootstrap ${step} wipe declined${suffix}`;
     case 'rollback':
       return `§27 bootstrap ${step} rolled back${suffix}`;
+    case 'rollback-failed':
+      return `§27 bootstrap ${step} rollback failed${suffix}`;
     case 'stale':
       return `§27 bootstrap ${step} stale${suffix}`;
   }
@@ -478,8 +778,7 @@ export function inputEvents(
     const value = values[name];
     events.push({ ts, type: 'input.resolved', name, value });
     if (typeByName[name] === 'github-ticket') {
-      const ticket = Number(value);
-      if (Number.isInteger(ticket) && ticket > 0) events.push({ ts, type: 'ticket.assoc', ticket });
+      if (isIssueNumber(value)) events.push({ ts, type: 'ticket.assoc', ticket: Number(value) });
     }
   }
   return events;

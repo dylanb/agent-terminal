@@ -1,9 +1,8 @@
 // Runtime configuration seam (§15.7): env-overridable thresholds, no magic numbers downstream.
 
 import { MAX_TIMER_DELAY_MS } from './timerBounds';
-
-// TODO(dylan): a per-agent profile table (D10) is the intended future seam to
-// replace these env lookups without touching call sites.
+// §27.9.1 N9b.5(e)
+export const AUTO_GATE_DECISION_DEFAULT_MS = 300_000;
 
 const DEFAULTS = {
   quietMs: 1000,
@@ -15,10 +14,8 @@ const DEFAULTS = {
   // §16.5: must exceed the active→quiet gap of the agent's reply, or the reply gets suppressed too.
   selfInjectWindowMs: 30_000,
   maxDoneTodos: 50, // §16.4
-  // §26.3/D48: how long a turn's screen may stay frozen (no visible-content change) before the run stalls
-  // into a recoverable error. Deliberately long (~20 min) and activity-gated — NOT a wall-clock deadline
-  // on a working turn, which resets it via §8.3 activity. Env keeps the historical APP_TURN_TIMEOUT_MS name.
-  stallTimeoutMs: 1_200_000,
+  // §27.12/D48 — env keeps the historical APP_TURN_TIMEOUT_MS name.
+  stallTimeoutMs: 2_700_000,
   // §5: a shell that exits within this window of spawn is a startup failure — keep the window open
   // for the diagnostic rather than terminating the app.
   startupExitGraceMs: 1000,
@@ -26,6 +23,10 @@ const DEFAULTS = {
   costSampleMs: 2000,
   // §27.11
   sessionLogChunkBytes: 64 * 1024,
+  shellQuitGraceMs: 2000,
+  branchRefreshMs: 300_000,
+  waitingLookupTimeoutMs: 1000,
+  agentWaitMs: 60_000,
 } as const;
 
 /** Ceiling on `sessionLogChunkBytes`: every field-local check passes a value the `Buffer` allocator then
@@ -47,6 +48,13 @@ export interface RuntimeConfig {
   startupExitGraceMs: number;
   costSampleMs: number;
   sessionLogChunkBytes: number;
+  shellQuitGraceMs: number;
+  branchRefreshMs: number;
+  autoGateDecisionMs: number;
+  waitingLookupTimeoutMs: number;
+  agentWaitMs: number;
+  /** The program names that count as an agent at the terminal's prompt (§27.2). */
+  agentCommands: readonly string[];
 }
 
 /** Parse a positive integer env value; fall back on unset/garbage/non-positive (§15.7). */
@@ -60,6 +68,20 @@ function posInt(raw: string | undefined, fallback: number): number {
  *  than dropped to the default, so an operator who asked for more gets as much as the process can give. */
 function posIntCapped(raw: string | undefined, fallback: number, max: number): number {
   return Math.min(posInt(raw, fallback), max);
+}
+
+const DEFAULT_AGENT_COMMANDS: readonly string[] = ['claude', 'codex'];
+
+function nameList(raw: string | undefined, fallback: readonly string[]): readonly string[] {
+  const names = (raw ?? '').split(',').map((n) => n.trim()).filter((n) => n !== '');
+  return names.length > 0 ? names : fallback;
+}
+
+/** Parse a finite positive timer delay in ms: rounded up, clamped to the timer maximum (§27.9.1 N9b.5(e)). */
+function timerMs(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.ceil(n), MAX_TIMER_DELAY_MS) : fallback;
 }
 
 export function resolveRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
@@ -78,5 +100,11 @@ export function resolveRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     startupExitGraceMs: posInt(env.APP_STARTUP_EXIT_GRACE_MS, DEFAULTS.startupExitGraceMs),
     costSampleMs: posIntCapped(env.APP_COST_SAMPLE_MS, DEFAULTS.costSampleMs, MAX_TIMER_DELAY_MS),
     sessionLogChunkBytes: posIntCapped(env.APP_SESSION_LOG_CHUNK_BYTES, DEFAULTS.sessionLogChunkBytes, MAX_CHUNK_BYTES),
+    shellQuitGraceMs: timerMs(env.APP_SHELL_QUIT_GRACE_MS, DEFAULTS.shellQuitGraceMs),
+    branchRefreshMs: timerMs(env.APP_BRANCH_REFRESH_MS, DEFAULTS.branchRefreshMs),
+    autoGateDecisionMs: timerMs(env.APP_AUTO_GATE_DECISION_MS, AUTO_GATE_DECISION_DEFAULT_MS),
+    waitingLookupTimeoutMs: timerMs(env.APP_WAITING_LOOKUP_TIMEOUT_MS, DEFAULTS.waitingLookupTimeoutMs),
+    agentWaitMs: timerMs(env.APP_AGENT_WAIT_MS, DEFAULTS.agentWaitMs),
+    agentCommands: nameList(env.APP_AGENT_COMMANDS, DEFAULT_AGENT_COMMANDS),
   };
 }

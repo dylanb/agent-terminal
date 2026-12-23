@@ -18,12 +18,12 @@ interface Push {
 
 const APP_STEP = (id: string, loop: string): string =>
   `  - id: ${id}\n    kind: loop\n    loop: ${loop}\n    loop_namespace: app\n`;
-const LEGACY_STEP = (id: string, loop: string): string => `  - id: ${id}\n    kind: loop\n    loop: ${loop}\n`;
+const LEGACY_STEP = (id: string, loop: string): string => `  - id: ${id}\n    kind: loop\n    loop: ${loop}\n    loop_namespace: legacy\n`;
 const MANUAL_STEP = (id: string): string => `  - id: ${id}\n    kind: manual\n`;
 
 let dirs: string[] = [];
 let pushes: Push[] = [];
-let clock = 5_000;
+const clock = 5_000;
 
 function seedRepo(steps: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'flow-cost-window-'));
@@ -39,7 +39,6 @@ function manager(
 ): ReturnType<typeof createFlowManager> {
   return createFlowManager({
     globalDir: join(tmpdir(), 'flow-cost-window-global-does-not-exist'),
-    now: () => clock,
     // A §27 provider must exist or the flow renders no loop view; its content is irrelevant here.
     readAppLoopView: () => ({ status: 'not-started', pr: null, branch: null, ready: false, actionable: false, humanNeeded: false }),
     pushCostWindow: push,
@@ -49,7 +48,6 @@ function manager(
 beforeEach(() => {
   dirs = [];
   pushes = [];
-  clock = 5_000;
 });
 afterEach(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -62,7 +60,7 @@ describe('the window push the §27 meter is handed', () => {
     flow.state(repo);
     expect(pushes).toEqual([{ repoKey: repo, loop: null, startedAt: null }]);
 
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'plan-loop', startedAt: 5_000 });
 
     flow.terminate(repo);
@@ -73,28 +71,34 @@ describe('the window push the §27 meter is handed', () => {
   // push retires a completed run and it keeps sampling for as long as the app stays open. Were an advance
   // to `done` to retire the window the way terminate does, the run's total would blank off the strip and
   // its §25 record would stop at the moment the operator wants the figure.
+  it('meters a loop with the default namespace', () => {
+    const repo = seedRepo(APP_STEP('plan', 'plan-loop').replace('    loop_namespace: app', ''));
+    const flow = manager();
+    flow.start(repo, { startedAt: clock });
+    expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'plan-loop', startedAt: clock });
+  });
+
   it('keeps pushing the app loop after the flow advances to done', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     flow.advance(repo);
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'plan-loop', startedAt: 5_000 });
   });
 
-  it('pushes the new floor on restart', () => {
+  it('keeps the original floor on restart', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     flow.advance(repo); // the only step → done
-    clock = 9_000;
     flow.restart(repo);
-    expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'plan-loop', startedAt: 9_000 });
+    expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'plan-loop', startedAt: 5_000 });
   });
 
   it('clears the window when a step revert lands in not_started', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     flow.revertStep(repo, 'plan');
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: null, startedAt: null });
   });
@@ -105,7 +109,7 @@ describe('the window push the §27 meter is handed', () => {
   it('pushes when an advance flips engine selection with the floor unchanged', () => {
     const repo = seedRepo(MANUAL_STEP('spec') + APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: null, startedAt: 5_000 });
 
     flow.advance(repo);
@@ -115,7 +119,7 @@ describe('the window push the §27 meter is handed', () => {
   it('pushes a null loop when an advance leaves the app namespace for a legacy step', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop') + LEGACY_STEP('impl', 'impl-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     expect(pushes.at(-1)?.loop).toBe('plan-loop');
     flow.advance(repo);
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: null, startedAt: 5_000 });
@@ -126,7 +130,7 @@ describe('the window push the §27 meter is handed', () => {
   it('pushes the new loop name on a chain advance between two app steps', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop') + APP_STEP('impl', 'impl-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     flow.advance(repo);
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: 'impl-loop', startedAt: 5_000 });
   });
@@ -137,7 +141,7 @@ describe('the window push the §27 meter is handed', () => {
   it('forwards the same triple on every re-read rather than deduping it here', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     const live = { repoKey: repo, loop: 'plan-loop', startedAt: 5_000 };
     expect(pushes.at(-1)).toEqual(live);
     pushes = [];
@@ -149,7 +153,7 @@ describe('the window push the §27 meter is handed', () => {
   it('forwards the unchanged triple after an undo that moves neither the window nor the selection', () => {
     const repo = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     flow.advance(repo);
     pushes = [];
     flow.undo(repo);
@@ -165,9 +169,9 @@ describe('the window push the §27 meter is handed', () => {
     });
     expect(() => flow.state(repo)).not.toThrow();
     expect(flow.state(repo).status).toBe('not_started');
-    expect(flow.start(repo).status).toBe('in_progress');
+    expect(flow.start(repo, { startedAt: clock }).status).toBe('in_progress');
     expect(flow.advance(repo).stepName).toBe('impl');
-    expect(flow.terminate(repo).status).toBe('not_started');
+    expect(flow.terminate(repo).view.status).toBe('not_started');
   });
 
   // After a relaunch there is no prior pushed value to differ from: the hydrate's restore is what hands the
@@ -198,11 +202,14 @@ describe('the window push the §27 meter is handed', () => {
     const a = seedRepo(APP_STEP('plan', 'plan-loop'));
     const b = seedRepo(APP_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(a);
-    flow.start(b);
+    flow.start(a, { startedAt: clock });
+    flow.start(b, { startedAt: clock });
     pushes = [];
     flow.terminate(a);
-    expect(pushes).toEqual([{ repoKey: a, loop: null, startedAt: null }]);
+    expect(pushes.every((push) => push.repoKey === a)).toBe(true);
+    expect(pushes.at(-1)).toEqual({ repoKey: a, loop: null, startedAt: null });
+    flow.state(b);
+    expect(pushes.at(-1)).toEqual({ repoKey: b, loop: 'plan-loop', startedAt: clock });
   });
 
   // A `legacy`-bound flow pushes exactly as an `app`-bound one does — the flow manager is engine-neutral —
@@ -210,7 +217,7 @@ describe('the window push the §27 meter is handed', () => {
   it('pushes a null loop for a legacy-bound flow carrying a real floor', () => {
     const repo = seedRepo(LEGACY_STEP('plan', 'plan-loop'));
     const flow = manager();
-    flow.start(repo);
+    flow.start(repo, { startedAt: clock });
     expect(pushes.every((p) => p.loop === null)).toBe(true);
     expect(pushes.at(-1)).toEqual({ repoKey: repo, loop: null, startedAt: 5_000 });
   });

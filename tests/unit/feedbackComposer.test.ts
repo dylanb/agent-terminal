@@ -29,13 +29,20 @@ const TODOS = [
   { id: 't2', text: 'The plan and ticket disagree on the API shape' },
 ];
 const open = (over: Partial<{ step: string; todos: { id: string; text: string }[] }> = {}) => ({ step: 'plan', todos: TODOS, ...over });
+const buttonNamed = (name: string): HTMLElement => {
+  const found = [...host.querySelectorAll<HTMLElement>('button, [role="button"]')].filter(
+    (b) => (b.getAttribute('aria-label') ?? b.textContent ?? '').trim() === name,
+  );
+  expect(found).toHaveLength(1);
+  return found[0];
+};
 
 describe('feedback composer (§27.9 / AC4)', () => {
   it('opens a dialog naming the step, with a free-text feedback field', () => {
     createFeedbackComposer(host).render(open(), vi.fn());
     expect(host.querySelector('.flow-modal')).not.toBeNull();
     expect(textarea()).not.toBeNull();
-    expect(host.querySelector('.flow-modal h3')?.textContent).toContain('plan');
+    expect(host.querySelector('.flow-modal h3')?.textContent).toContain('Plan');
   });
 
   it('Submit carries the typed feedback back to the caller', () => {
@@ -134,6 +141,27 @@ describe('feedback composer (§27.9 / AC4)', () => {
     await flush();
   });
 
+  it('ignores Submit and Cancel while a delivery is being answered, shows Submit busy, and takes a press again after', async () => {
+    const answers: Array<(delivered: boolean) => void> = [];
+    const submit = vi.fn(() => new Promise<boolean>((r) => answers.push(r)));
+    createFeedbackComposer(host).render(open({ todos: [] }), submit);
+    textarea().value = 'once only';
+    textarea().dispatchEvent(new Event('input'));
+    const send = buttonNamed('Submit feedback');
+    send.click();
+    send.click();
+    buttonNamed('Cancel').click();
+    host.querySelector('.flow-modal')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    host.querySelector<HTMLElement>('.flow-scrim')?.click();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('.flow-modal')).not.toBeNull();
+    expect(send.getAttribute('aria-busy')).toBe('true');
+    answers[0](false);
+    await flush();
+    send.click();
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
   it('Cancel closes the dialog without submitting', () => {
     const submit = vi.fn();
     createFeedbackComposer(host).render(open(), submit);
@@ -145,7 +173,7 @@ describe('feedback composer (§27.9 / AC4)', () => {
   it('Escape closes the dialog without submitting', () => {
     const submit = vi.fn();
     createFeedbackComposer(host).render(open(), submit);
-    host.querySelector('.flow-modal')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    host.querySelector('.flow-modal')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(submit).not.toHaveBeenCalled();
     expect(host.querySelector('.flow-modal')).toBeNull();
   });
@@ -253,5 +281,51 @@ describe('feedback composer — compose-with-agent vs submit-as-is (§19.4 / AC4
     todoBoxes()[0].checked = true;
     submitBtn().click();
     expect(submit.mock.calls[0][0]).toContain(TODOS[0].text);
+  });
+});
+
+// §28.4.2 — the same composer opened for Back to RED: it names the slice redo, and the brief is OPTIONAL — an
+// empty submit dispatches a plain reopen instead of refusing. The two-way hold-open contract is unchanged.
+describe('feedback composer — the back-to-red variant (§28.4.2)', () => {
+  const backToRed = (over: Partial<{ step: string; todos: { id: string; text: string }[] }> = {}) => ({ ...open(over), purpose: 'back-to-red' as const });
+
+  it('names the step the reopen returns to and the gate it is sent from', () => {
+    createFeedbackComposer(host).render({ ...backToRed({ step: 'integration' }), target: 'dev' }, vi.fn());
+    const dialog = host.querySelector('.flow-modal')!;
+    expect(dialog.querySelector('h3')?.textContent).toContain('Send this back to Dev from');
+    expect(dialog.querySelector('h3')?.textContent).toContain('Integration');
+    expect(submitBtn().textContent).toBe('Back to Dev');
+  });
+
+  it('labels the brief field with the return step in sentence case', () => {
+    createFeedbackComposer(host).render({ ...backToRed({ step: 'integration' }), target: 'red-slice' }, vi.fn());
+    const label = textarea().getAttribute('aria-label') ?? '';
+    expect(label).toContain('Red slice');
+    expect(label).not.toContain('red-slice');
+  });
+
+  it('names RED when no return step is given', () => {
+    createFeedbackComposer(host).render(backToRed({ step: 'green' }), vi.fn());
+    expect(submitBtn().textContent).toBe('Back to RED');
+  });
+
+  it('submits an empty brief as a plain reopen rather than refusing', async () => {
+    const submit = vi.fn(() => Promise.resolve(true));
+    createFeedbackComposer(host).render(backToRed({ todos: [] }), submit);
+    submitBtn().click();
+    await flush();
+    expect(submit).toHaveBeenCalledWith('');
+    expect(host.querySelector('.flow-modal')).toBeNull(); // delivered → closed
+  });
+
+  it('carries the typed brief and keeps it on a drop', async () => {
+    const submit = vi.fn(() => Promise.resolve(false));
+    createFeedbackComposer(host).render(backToRed({ todos: [] }), submit);
+    textarea().value = 'Cover the empty-input case';
+    textarea().dispatchEvent(new Event('input'));
+    submitBtn().click();
+    await flush();
+    expect(submit).toHaveBeenCalledWith('Cover the empty-input case');
+    expect(textarea().value).toBe('Cover the empty-input case'); // held open with the brief intact
   });
 });

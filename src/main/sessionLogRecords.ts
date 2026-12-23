@@ -51,8 +51,7 @@ function str(v: unknown): string | null {
  *  cache_creation_input_tokens, cache_read_input_tokens, output_tokens}`, alongside a top-level `timestamp`
  *  and the `message.id`/`requestId` pair the turn is billed under. A missing or ill-typed field degrades (an
  *  absent usage/model → null → skipped; an absent identity → uncollapsible; an absent timestamp → NaN; an
- *  ill-typed count → 0). BOTH engines parse every line through this, so an admission rule added here moves
- *  §26's numbers (AC 10); every §27 one lives on `createRunTotals`'s fold instead. */
+ *  ill-typed count → 0). The run window is applied by createRunTotals. */
 function extractTurn(obj: unknown): SessionTurn | null {
   if (obj === null || typeof obj !== 'object') return null;
   const line = obj as { message?: unknown; timestamp?: unknown; requestId?: unknown };

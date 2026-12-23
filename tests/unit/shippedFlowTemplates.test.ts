@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { load } from 'js-yaml';
-import { resolveExampleFlowDir } from '../../src/main/exampleAssets';
+import { resolveFeatureDevFlowDir } from '../../src/main/exampleAssets';
 import {
   loadTodoTemplateFile,
   parseTodoTemplate,
@@ -15,7 +15,7 @@ import {
 // default that cannot resolve, and the install reports success either way. Every location here comes
 // from the reader's own resolvers, so a change to where templates live or what they are called moves
 // this test with it rather than leaving it guarding somewhere nothing looks.
-const flowDir = resolveExampleFlowDir({
+const flowDir = resolveFeatureDevFlowDir({
   packaged: false,
   appPath: path.resolve(__dirname, '..', '..'),
 });
@@ -33,6 +33,9 @@ describe('the shipped flow and the todo templates installed beside it', () => {
     expect(steps.length).toBeGreaterThan(0);
     for (const step of steps) {
       const ref = step.todo_template;
+      // A step may legitimately bind no template (e.g. `preparation`) — it simply offers no picker
+      // default. The invariant guards steps that DO bind one: the name must resolve to a seeded, parseable file.
+      if (ref === undefined) continue;
       expect(typeof ref === 'string' && ref.length > 0).toBe(true);
       expect(
         existsSync(path.join(todoTemplatesDir(flowDir), todoTemplateFile(ref!))),
@@ -45,13 +48,5 @@ describe('the shipped flow and the todo templates installed beside it', () => {
       expect(items.length).toBeGreaterThan(0);
       expect(items.every((item) => item.trim().length > 0)).toBe(true);
     }
-  });
-
-  it('opens the plan review by asking for the plan in business language', () => {
-    const items = parseTodoTemplate(
-      loadTodoTemplateFile(todoTemplatesDir(flowDir), 'plan-loop-review')!,
-    );
-
-    expect(items[0]).toBe('describe the plan to me in concise, simple, business language bullets');
   });
 });

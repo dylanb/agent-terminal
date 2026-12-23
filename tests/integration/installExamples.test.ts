@@ -1,3 +1,4 @@
+import { stepLibraryDir } from '../../src/main/stepLibrary';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   mkdtempSync,
@@ -19,9 +20,12 @@ import {
   exampleInstallDirs,
   createInstallExamplesCoordinator,
   type InstallDestination,
+  type InstallRoots,
   type InstallExamplesInspection,
 } from '../../src/main/installExamples';
-import { loadFlowDefinitionLocalFirst } from '../../src/main/flow';
+import { load as parseYaml } from 'js-yaml';
+import { flowCatalogDir, loadFlowDefinitionLocalFirst } from '../../src/main/flow';
+import { bundledLoopRel } from '../helpers/bundledLoops';
 import {
   isTodoTemplateFile,
   listTodoTemplates,
@@ -37,15 +41,14 @@ import {
   type InstallExamplesResult,
 } from '../../src/shared/ipc';
 
-// Drive the real installer with real fs against the ACTUAL bundled example trees (§18.1/§26.5).
+// Drive the real installer with real fs against the ACTUAL bundled example trees (§18.1).
 // Assertions are on the observable outcomes the ACs name — per-destination created/overwritten/skipped
 // sets, byte-for-byte preservation on decline, all-or-nothing on an unwritable container — never on how
 // the installer walks a tree. Every expected file set is enumerated FROM THE BUNDLE, never hard-coded:
 // a hard-coded list silently under-installs the next bundle refresh.
 
-const BUNDLE_FLOW = path.resolve('example', 'flow');
+const BUNDLE_FLOW = path.resolve('example', 'flows', 'feature-dev-v3');
 const BUNDLE_APP_LOOPS = path.resolve('example', 'loops-v2');
-const BUNDLE_LOOPS = path.resolve('example', 'loops');
 const BUNDLE_COMMANDS = path.resolve('example', 'commands');
 
 const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -65,26 +68,27 @@ const FLOW_SET = [
     .map((f) => path.join('todo-templates', f)),
 ];
 const APP_LOOPS_SET = walk(BUNDLE_APP_LOOPS);
-const LOOPS_SET = walk(BUNDLE_LOOPS);
 const COMMANDS_SET = walk(BUNDLE_COMMANDS);
-const LOOP_NAMES = readdirSync(BUNDLE_LOOPS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
-// Skills fan in: `<loop>/skills/<skill>/…` from EVERY bundled loop lands under one shared skills root.
-const SKILLS_SET = LOOP_NAMES.flatMap((loop) => walk(path.join(BUNDLE_LOOPS, loop, 'skills')));
+const APP_LOOP_NAMES = readdirSync(BUNDLE_APP_LOOPS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
 
 let home: string;
 let configRoot: string;
 let dirs: InstallDestination[];
 
 const flowRel = 'flow.yaml';
-const templateRel = path.join('todo-templates', 'ticket-grooming.md');
-const planDefRel = path.join('plan-loop', 'plan-loop.yaml');
-const skillRel = path.join('review-intent', 'SKILL.md');
+const templateRel = path.join('todo-templates', 'polish.md');
+const planLoopRel = bundledLoopRel('plan-loop');
+const planDefRel = path.join(planLoopRel, 'plan-loop.yaml');
 const commandRel = 'groom-ticket.md';
 
 // The real bundle resolves from cwd (path.resolve('example', …)), so appPath: process.cwd() yields the
 // actual bundled trees; home/configRoot give the temp install targets. Tests that need a broken bundle
 // swap one destination's bundleDir with withBundle — the opaque plan strategy travels untouched.
-const seam = (): InstallDestination[] => exampleInstallDirs({ packaged: false, appPath: process.cwd() }, home, configRoot);
+/** Codex's home under the temp HOME, absent unless a test creates it — so no fixture can ever reach the
+ *  developer's own ~/.codex, and Codex counts as not installed by default (§18.1). */
+const codexHomeOf = (): string => path.join(home, '.codex');
+const seam = (over: Partial<InstallRoots> = {}): InstallDestination[] =>
+  exampleInstallDirs({ packaged: false, appPath: process.cwd() }, { flowGlobalDir: home, configDir: configRoot, codexHome: codexHomeOf(), ...over });
 const destOf = (id: InstallDestinationId): InstallDestination => dirs.find((d) => d.id === id) as InstallDestination;
 /** The destination's target. `targetDir` is nullable because a relative CLAUDE_CONFIG_DIR is refused; these
  *  fixtures always supply an absolute one, so a null here is a broken fixture, not a case under test. */
@@ -106,7 +110,7 @@ afterEach(() => {
   rmSync(configRoot, { recursive: true, force: true });
 });
 
-const ALL: InstallDestinationId[] = ['flow', 'appLoops', 'loops', 'skills', 'commands'];
+const ALL: InstallDestinationId[] = ['flow', 'appLoops', 'commands'];
 const targetOf = (id: InstallDestinationId, rel: string): string => path.join(targetDirOf(id), rel);
 const filesFor = (
   groups: { destination: InstallDestinationId; files: string[] }[],
@@ -132,12 +136,11 @@ const conflictsFor = (
 
 // A relative CLAUDE_CONFIG_DIR names no single directory — Claude Code resolves it against ITS cwd, not
 // ours — so the install refuses rather than anchoring it at this process's cwd, which under `electron-vite
-// dev` is the repo root: the loops tree, every persona skill and the commands would land in the user's
-// working tree, reporting success, and `loopDef` would then stamp that repo path `operator-config`, the
-// origin §26.6 grants `exec` authority on (CWE-829).
+// dev` is the repo root: the app loop definitions and the commands would land in the user's working tree,
+// reporting success, and be discovered from there on a later run (CWE-829).
 describe('a relative user-config root is refused, not anchored at the process cwd', () => {
   const relativeDirs = (): InstallDestination[] =>
-    exampleInstallDirs({ packaged: false, appPath: process.cwd() }, home, '~/.claude');
+    seam({ configDir: '~/.claude' });
 
   it('refuses the apply, names CLAUDE_CONFIG_DIR, and writes nothing anywhere', () => {
     const before = walk(home);
@@ -163,7 +166,7 @@ describe('a relative user-config root is refused, not anchored at the process cw
   // The gate is at the RESOLVER: a relative flow home yields a null targetDir. Asserting that FIRST means a
   // regression fails here — before any write — so the probe can never pollute the repo the bug targets.
   it('refuses the flow destination when its home root is relative (empty $HOME)', () => {
-    const relFlowDirs = exampleInstallDirs({ packaged: false, appPath: process.cwd() }, '', configRoot);
+    const relFlowDirs = seam({ flowGlobalDir: '' });
     const flow = relFlowDirs.find((d) => d.id === 'flow');
     expect(flow?.targetDir).toBeNull(); // the gate — a removed gate fails here, no filesystem touched
 
@@ -184,8 +187,6 @@ describe('applyInstallExamples — a clean run seeds every destination and repor
     const res = okOf(applyInstallExamples(dirs, []));
     expect(filesFor(res.created, 'flow').sort()).toEqual([...FLOW_SET].sort());
     expect(filesFor(res.created, 'appLoops').sort()).toEqual([...APP_LOOPS_SET].sort());
-    expect(filesFor(res.created, 'loops').sort()).toEqual([...LOOPS_SET].sort());
-    expect(filesFor(res.created, 'skills').sort()).toEqual([...SKILLS_SET].sort());
     expect(filesFor(res.created, 'commands').sort()).toEqual([...COMMANDS_SET].sort());
     expect(res.overwritten).toEqual([]);
     expect(res.skipped).toEqual([]);
@@ -195,20 +196,16 @@ describe('applyInstallExamples — a clean run seeds every destination and repor
     applyInstallExamples(dirs, []);
     expect(readFileSync(targetOf('flow', flowRel))).toEqual(readFileSync(path.join(BUNDLE_FLOW, flowRel)));
     expect(readFileSync(targetOf('appLoops', planDefRel))).toEqual(readFileSync(path.join(BUNDLE_APP_LOOPS, planDefRel)));
-    expect(readFileSync(targetOf('loops', planDefRel))).toEqual(readFileSync(path.join(BUNDLE_LOOPS, planDefRel)));
-    expect(readFileSync(targetOf('skills', skillRel))).toEqual(
-      readFileSync(path.join(BUNDLE_LOOPS, 'plan-loop', 'skills', skillRel)),
-    );
     expect(readFileSync(targetOf('commands', commandRel))).toEqual(readFileSync(path.join(BUNDLE_COMMANDS, commandRel)));
   });
 
-  it('gives a loop directory a file at every relative path its bundled directory has (§26.5)', () => {
+  it('gives an app loop directory a file at every relative path its bundled directory has (§27.15)', () => {
     applyInstallExamples(dirs, []);
-    for (const loop of LOOP_NAMES) {
-      for (const rel of walk(path.join(BUNDLE_LOOPS, loop))) {
-        const installed = path.join(targetDirOf('loops'), loop, rel);
+    for (const loop of APP_LOOP_NAMES) {
+      for (const rel of walk(path.join(BUNDLE_APP_LOOPS, loop))) {
+        const installed = path.join(targetDirOf('appLoops'), loop, rel);
         expect(existsSync(installed)).toBe(true);
-        expect(readFileSync(installed)).toEqual(readFileSync(path.join(BUNDLE_LOOPS, loop, rel)));
+        expect(readFileSync(installed)).toEqual(readFileSync(path.join(BUNDLE_APP_LOOPS, loop, rel)));
       }
     }
   });
@@ -230,7 +227,12 @@ describe('applyInstallExamples — a clean run seeds every destination and repor
 
   it('installs the flow destination as flow.yaml + .md templates only — never a bare recursive walk', () => {
     applyInstallExamples(dirs, []);
-    expect(walk(targetDirOf('flow')).sort()).toEqual([...FLOW_SET].sort());
+    // The flow home also holds the selectable catalog and the step library (sibling destinations nested under it,
+    // §18.7.1/§18.2); exclude those subtrees so this still pins that the FLOW destination itself seeds only
+    // flow.yaml + templates.
+    const nested = [flowCatalogDir(home), stepLibraryDir(home)].map((d) => path.relative(targetDirOf('flow'), d));
+    const flowOnly = walk(targetDirOf('flow')).filter((r) => !nested.some((n) => r === n || r.startsWith(n + path.sep)));
+    expect(flowOnly.sort()).toEqual([...FLOW_SET].sort());
   });
 
   // The writer↔reader pin: the installer must seed the templates where the READER looks for them, so both
@@ -252,28 +254,16 @@ describe('applyInstallExamples — a clean run seeds every destination and repor
   });
 
   it('reports a file name occurring in two loop definitions as two distinct entries', () => {
-    const shared = LOOPS_SET.filter((r) => r.startsWith(`${LOOP_NAMES[0]}${path.sep}`))
-      .map((r) => path.relative(LOOP_NAMES[0], r))
-      .filter((r) => LOOPS_SET.includes(path.join(LOOP_NAMES[1], r)));
-    expect(shared.length).toBeGreaterThan(0); // the bundle really does share names across definitions
+    const loopDirOf = (rel: string): string => rel.split(path.sep).slice(0, 2).join(path.sep);
+    const inLoop = (rel: string): string => rel.split(path.sep).slice(2).join(path.sep);
+    const [first, second] = APP_LOOPS_SET.flatMap((a) =>
+      APP_LOOPS_SET.filter((b) => loopDirOf(a) !== loopDirOf(b) && inLoop(a) === inLoop(b)).map((b) => [a, b]),
+    )[0] ?? [];
+    expect(first).toBeDefined(); // the bundle really does share names across definitions
 
-    const created = filesFor(okOf(applyInstallExamples(dirs, [])).created, 'loops');
-    for (const rel of shared) {
-      expect(created).toContain(path.join(LOOP_NAMES[0], rel));
-      expect(created).toContain(path.join(LOOP_NAMES[1], rel));
-    }
-  });
-
-  it('reports a file seeded to two destinations once under each, distinguishably', () => {
-    const res = okOf(applyInstallExamples(dirs, []));
-    const underLoops = filesFor(res.created, 'loops');
-    const underSkills = filesFor(res.created, 'skills');
-    expect(underSkills).toContain(skillRel);
-    expect(underLoops).toContain(path.join('plan-loop', 'skills', skillRel));
-    // Same bytes, two destinations, two entries — and the entries are not interchangeable.
-    expect(underLoops).not.toContain(skillRel);
-    expect(existsSync(targetOf('skills', skillRel))).toBe(true);
-    expect(existsSync(targetOf('loops', path.join('plan-loop', 'skills', skillRel)))).toBe(true);
+    const created = filesFor(okOf(applyInstallExamples(dirs, [])).created, 'appLoops');
+    expect(created).toContain(first);
+    expect(created).toContain(second);
   });
 });
 
@@ -358,59 +348,57 @@ describe('previewInstallExamples — per-destination conflicts, and nothing is e
   });
 
   it('reports exactly the differing targets, grouped under their own destination', () => {
-    mkdirSync(targetDirOf('skills'), { recursive: true });
-    mkdirSync(path.dirname(targetOf('skills', skillRel)), { recursive: true });
-    writeFileSync(targetOf('skills', skillRel), 'my own skill\n');
+    mkdirSync(path.dirname(targetOf('appLoops', planDefRel)), { recursive: true });
+    writeFileSync(targetOf('appLoops', planDefRel), 'name: my-own-def\n');
     mkdirSync(targetDirOf('commands'), { recursive: true });
     writeFileSync(targetOf('commands', commandRel), 'my own command\n');
 
     const preview = previewInstallExamples(dirs);
-    expect(conflictsFor(preview, 'skills')).toEqual([skillRel]);
+    expect(conflictsFor(preview, 'appLoops')).toEqual([planDefRel]);
     expect(conflictsFor(preview, 'commands')).toEqual([commandRel]);
     expect(conflictsFor(preview, 'flow')).toEqual([]);
-    expect(conflictsFor(preview, 'loops')).toEqual([]);
   });
 });
 
 describe('applyInstallExamples — one replace decision per destination, never one covering two', () => {
-  function seedConflicts(): { skillBody: string; commandBody: string; flowBody: string } {
-    const skillBody = 'my own skill\n';
+  function seedConflicts(): { defBody: string; commandBody: string; flowBody: string } {
+    const defBody = 'name: my-own-def\n';
     const commandBody = 'my own command\n';
     const flowBody = 'name: my-custom-flow\nsteps: []\n';
-    mkdirSync(path.dirname(targetOf('skills', skillRel)), { recursive: true });
-    writeFileSync(targetOf('skills', skillRel), skillBody);
+    mkdirSync(path.dirname(targetOf('appLoops', planDefRel)), { recursive: true });
+    writeFileSync(targetOf('appLoops', planDefRel), defBody);
     mkdirSync(targetDirOf('commands'), { recursive: true });
     writeFileSync(targetOf('commands', commandRel), commandBody);
     mkdirSync(targetDirOf('flow'), { recursive: true });
     writeFileSync(targetOf('flow', flowRel), flowBody);
-    return { skillBody, commandBody, flowBody };
+    return { defBody, commandBody, flowBody };
   }
 
   it('replaces in the consented destination and leaves the declined one byte-for-byte unchanged', () => {
-    const { skillBody, commandBody } = seedConflicts();
+    const { defBody, commandBody } = seedConflicts();
     const res = okOf(applyInstallExamples(dirs, ['commands']));
 
     expect(filesFor(res.overwritten, 'commands')).toContain(commandRel);
-    expect(filesFor(res.skipped, 'skills')).toContain(skillRel);
+    expect(filesFor(res.skipped, 'appLoops')).toContain(planDefRel);
     expect(readFileSync(targetOf('commands', commandRel))).toEqual(readFileSync(path.join(BUNDLE_COMMANDS, commandRel)));
-    expect(readFileSync(targetOf('skills', skillRel), 'utf8')).toBe(skillBody);
+    expect(readFileSync(targetOf('appLoops', planDefRel), 'utf8')).toBe(defBody);
     expect(commandBody).not.toBe(readFileSync(targetOf('commands', commandRel), 'utf8'));
   });
 
-  it('replaces in the skills destination while declining commands — the mirror decision', () => {
-    const { skillBody, commandBody } = seedConflicts();
-    const res = okOf(applyInstallExamples(dirs, ['skills']));
+  it('replaces in the appLoops destination while declining commands — the mirror decision', () => {
+    const { defBody, commandBody } = seedConflicts();
+    const res = okOf(applyInstallExamples(dirs, ['appLoops']));
 
-    expect(filesFor(res.overwritten, 'skills')).toContain(skillRel);
+    expect(filesFor(res.overwritten, 'appLoops')).toContain(planDefRel);
     expect(filesFor(res.skipped, 'commands')).toContain(commandRel);
     expect(readFileSync(targetOf('commands', commandRel), 'utf8')).toBe(commandBody);
-    expect(readFileSync(targetOf('skills', skillRel), 'utf8')).not.toBe(skillBody);
+    expect(readFileSync(targetOf('appLoops', planDefRel), 'utf8')).not.toBe(defBody);
   });
 
-  it('leaves a pre-existing skill file untouched on decline, whatever produced it', () => {
-    const { skillBody } = seedConflicts();
+  it('leaves a pre-existing app-loop definition untouched on decline, whatever produced it', () => {
+    const { defBody } = seedConflicts();
     okOf(applyInstallExamples(dirs, []));
-    expect(readFileSync(targetOf('skills', skillRel), 'utf8')).toBe(skillBody);
+    expect(readFileSync(targetOf('appLoops', planDefRel), 'utf8')).toBe(defBody);
   });
 
   it('leaves a pre-existing command file untouched on decline, whatever produced it', () => {
@@ -429,7 +417,7 @@ describe('applyInstallExamples — one replace decision per destination, never o
 
   it('seeds the flow home even while a conflict in another destination is declined', () => {
     seedConflicts();
-    rmSync(targetOf('flow', flowRel)); // flow home is clean; skills + commands still conflict
+    rmSync(targetOf('flow', flowRel)); // flow home is clean; appLoops + commands still conflict
     const res = okOf(applyInstallExamples(dirs, []));
     expect(filesFor(res.created, 'flow').sort()).toEqual([...FLOW_SET].sort());
     expect(existsSync(targetOf('flow', flowRel))).toBe(true);
@@ -440,7 +428,7 @@ describe('applyInstallExamples — one replace decision per destination, never o
     writeFileSync(targetOf('commands', commandRel), 'mine\n');
     const res = okOf(applyInstallExamples(dirs, []));
     expect(filesFor(res.skipped, 'commands')).toEqual([commandRel]);
-    expect(filesFor(res.created, 'loops').sort()).toEqual([...LOOPS_SET].sort());
+    expect(filesFor(res.created, 'appLoops').sort()).toEqual([...APP_LOOPS_SET].sort());
   });
 
   it('reports every file skipped and surfaces no conflict on a second identical run', () => {
@@ -450,8 +438,6 @@ describe('applyInstallExamples — one replace decision per destination, never o
     expect(res.overwritten).toEqual([]);
     expect(filesFor(res.skipped, 'flow').sort()).toEqual([...FLOW_SET].sort());
     expect(filesFor(res.skipped, 'appLoops').sort()).toEqual([...APP_LOOPS_SET].sort());
-    expect(filesFor(res.skipped, 'loops').sort()).toEqual([...LOOPS_SET].sort());
-    expect(filesFor(res.skipped, 'skills').sort()).toEqual([...SKILLS_SET].sort());
     expect(filesFor(res.skipped, 'commands').sort()).toEqual([...COMMANDS_SET].sort());
     for (const d of previewOk(previewInstallExamples(dirs))) expect(d.conflict).toBe(false);
   });
@@ -508,8 +494,7 @@ describe('applyInstallExamples — all-or-nothing across destinations when unwri
     (id) => {
       // The destination roots are app-derived, so a link the user placed at one is followed to its real
       // location (see the dotfiles describe below). What must still refuse UP FRONT is a root that cannot
-      // be written — including one reached through the user's own link. Seeding the loops directory grants
-      // `exec` authority (§26.6/CWE-829), so this gate protects an execution-authority boundary.
+      // be written — including one reached through the user's own link (CWE-829).
       const target = targetOf(id, '.');
       const real = mkdtempSync(path.join(tmpdir(), 'link-target-'));
       try {
@@ -533,8 +518,8 @@ describe('applyInstallExamples — all-or-nothing across destinations when unwri
   );
 
   it.skipIf(asRoot)('writes nothing anywhere when a destination container is not writable', () => {
-    mkdirSync(targetDirOf('skills'), { recursive: true });
-    chmodSync(targetDirOf('skills'), 0o500); // readable + traversable, not writable
+    mkdirSync(targetDirOf('appLoops'), { recursive: true });
+    chmodSync(targetDirOf('appLoops'), 0o500); // readable + traversable, not writable
     try {
       const res = applyInstallExamples(dirs, []);
       expect(res.ok).toBe(false);
@@ -542,10 +527,9 @@ describe('applyInstallExamples — all-or-nothing across destinations when unwri
       expect(res.created).toEqual([]);
       expect(res.overwritten).toEqual([]);
       expect(existsSync(targetOf('flow', flowRel))).toBe(false);
-      expect(existsSync(targetOf('loops', planDefRel))).toBe(false);
       expect(existsSync(targetOf('commands', commandRel))).toBe(false);
     } finally {
-      chmodSync(targetDirOf('skills'), 0o700);
+      chmodSync(targetDirOf('appLoops'), 0o700);
     }
   });
 
@@ -555,8 +539,8 @@ describe('applyInstallExamples — all-or-nothing across destinations when unwri
   // and it is the OUTCOME pinned here, not the probe: no destination may be seeded when any container is
   // unusable, however the refusal is arrived at.
   it.skipIf(asRoot)('writes nothing anywhere when a destination container is writable but not traversable', () => {
-    mkdirSync(targetDirOf('skills'), { recursive: true });
-    chmodSync(targetDirOf('skills'), 0o600); // readable + writable, NOT traversable
+    mkdirSync(targetDirOf('appLoops'), { recursive: true });
+    chmodSync(targetDirOf('appLoops'), 0o600); // readable + writable, NOT traversable
     try {
       const res = applyInstallExamples(dirs, []);
       expect(res.ok).toBe(false);
@@ -564,13 +548,12 @@ describe('applyInstallExamples — all-or-nothing across destinations when unwri
       expect(res.created).toEqual([]);
       expect(res.overwritten).toEqual([]);
       expect(existsSync(targetOf('flow', flowRel))).toBe(false);
-      expect(existsSync(targetOf('loops', planDefRel))).toBe(false);
       expect(existsSync(targetOf('commands', commandRel))).toBe(false);
       // The container IS readable here — only search permission is missing — so a refusal that told the
       // user to check readability would send them to inspect a bit that is already set.
       expect(res.error).toMatch(/traversable/);
     } finally {
-      chmodSync(targetDirOf('skills'), 0o700);
+      chmodSync(targetDirOf('appLoops'), 0o700);
     }
   });
 });
@@ -580,13 +563,13 @@ describe('applyInstallExamples — a symlink nested inside a destination is refu
   // anywhere". Confining only as each file is reached would satisfy the refusal but not the guarantee —
   // the destinations planned ahead of the offending one would already be on disk.
   it.each([
-    ["the file's own container", path.join('plan-loop', 'charter')],
-    ['an intermediate ancestor', 'plan-loop'],
-    ['an ancestor two levels below the destination', path.join('plan-loop', 'skills')],
-  ])('refuses when %s under the loops destination is a symlink, and writes nothing anywhere', (_label, rel) => {
+    ["the file's own container", path.join(planLoopRel, 'charter')],
+    ['an intermediate ancestor', planLoopRel],
+    ['an ancestor two levels below the destination', path.join(planLoopRel, 'prompts')],
+  ])('refuses when %s under the appLoops destination is a symlink, and writes nothing anywhere', (_label, rel) => {
     const real = mkdtempSync(path.join(tmpdir(), 'link-target-'));
     try {
-      const link = path.join(targetDirOf('loops'), rel);
+      const link = path.join(targetDirOf('appLoops'), rel);
       mkdirSync(path.dirname(link), { recursive: true });
       symlinkSync(real, link);
 
@@ -601,7 +584,6 @@ describe('applyInstallExamples — a symlink nested inside a destination is refu
       expect(res.created).toEqual([]);
       expect(res.overwritten).toEqual([]);
       expect(existsSync(targetDirOf('flow'))).toBe(false);
-      expect(existsSync(targetDirOf('skills'))).toBe(false);
       expect(existsSync(targetOf('commands', commandRel))).toBe(false);
     } finally {
       rmSync(real, { recursive: true, force: true });
@@ -617,9 +599,9 @@ describe('applyInstallExamples — a container that is not a directory is never 
   // pinned here rather than asserted in a comment: a reorder that let a plain file reach the write guard
   // would send the user to replace a symbolic link that is not there.
   it('names the unresolvable path, not a link, when a plain file already occupies a container', () => {
-    const loopsTarget = targetDirOf('loops');
-    mkdirSync(loopsTarget, { recursive: true });
-    writeFileSync(path.join(loopsTarget, 'plan-loop'), 'not a directory');
+    const appLoopsTarget = targetDirOf('appLoops');
+    mkdirSync(path.dirname(path.join(appLoopsTarget, planLoopRel)), { recursive: true });
+    writeFileSync(path.join(appLoopsTarget, planLoopRel), 'not a directory');
 
     const res = applyInstallExamples(dirs, ALL);
 
@@ -639,11 +621,11 @@ describe('applyInstallExamples — a container that is not a directory is never 
       writeFileSync(path.join(bundle, 'one'), 'first');
       writeFileSync(path.join(bundle, 'two'), 'second');
       const dest: InstallDestination = {
-        ...destOf('loops'),
+        ...destOf('appLoops'),
         bundleDir: bundle,
         plan: (b) => [
-          { rel: destRelative('occupier'), src: path.join(b, 'one') },
-          { rel: destRelative(path.join('occupier', 'blocked')), src: path.join(b, 'two') },
+          { rel: destRelative('occupier'), src: path.join(b, 'one'), bytes: () => readFileSync(path.join(b, 'one')) },
+          { rel: destRelative(path.join('occupier', 'blocked')), src: path.join(b, 'two'), bytes: () => readFileSync(path.join(b, 'two')) },
         ],
       };
 
@@ -655,7 +637,7 @@ describe('applyInstallExamples — a container that is not a directory is never 
       expect(res.error).toMatch(/not a directory/i);
       expect(res.error).toContain('occupier');
       // The write that DID land is still reported: the action does not roll back (§18.1).
-      expect(filesFor(res.created, 'loops')).toEqual(['occupier']);
+      expect(filesFor(res.created, 'appLoops')).toEqual(['occupier']);
     } finally {
       rmSync(bundle, { recursive: true, force: true });
     }
@@ -668,18 +650,18 @@ describe('applyInstallExamples — a container symlink that stays inside the des
   // a real location INSIDE the destination is followed to that symlink-free location (CWE-367) — the same
   // policy every other confined path in the app applies, rather than a blanket refusal of any symlink.
   it('writes a loop whose directory links to a real sibling inside the destination, at the resolved location', () => {
-    const loopsTarget = targetDirOf('loops');
-    mkdirSync(loopsTarget, { recursive: true });
-    const realDir = path.join(loopsTarget, 'real-plan');
+    const appLoopsTarget = targetDirOf('appLoops');
+    mkdirSync(appLoopsTarget, { recursive: true });
+    const realDir = path.join(appLoopsTarget, 'real-plan');
     mkdirSync(realDir);
-    symlinkSync(realDir, path.join(loopsTarget, 'plan-loop'));
+    mkdirSync(path.dirname(path.join(appLoopsTarget, planLoopRel)), { recursive: true });
+    symlinkSync(realDir, path.join(appLoopsTarget, planLoopRel));
 
     const res = applyInstallExamples(dirs, []);
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    // plan-loop/plan-loop.yaml resolves through the in-jail link to real-plan/plan-loop.yaml.
     expect(existsSync(path.join(realDir, 'plan-loop.yaml'))).toBe(true);
-    expect(readFileSync(path.join(realDir, 'plan-loop.yaml'))).toEqual(readFileSync(path.join(BUNDLE_LOOPS, planDefRel)));
+    expect(readFileSync(path.join(realDir, 'plan-loop.yaml'))).toEqual(readFileSync(path.join(BUNDLE_APP_LOOPS, planDefRel)));
   });
 });
 
@@ -690,21 +672,131 @@ describe('applyInstallExamples — first run seeds a config root that does not e
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(existsSync(targetOf('appLoops', planDefRel))).toBe(true);
-    expect(existsSync(targetOf('loops', planDefRel))).toBe(true);
-    expect(existsSync(targetOf('skills', skillRel))).toBe(true);
     expect(existsSync(targetOf('commands', commandRel))).toBe(true);
+  });
+});
+
+describe('Codex destinations are installed only where Codex is (§18.1)', () => {
+  it('copies the whole loops-v2 bundle tree into an existing Codex home, byte for byte', () => {
+    mkdirSync(codexHomeOf());
+    const res = okOf(applyInstallExamples(dirs, []));
+    expect(filesFor(res.created, 'codexLoops').sort()).toEqual([...APP_LOOPS_SET].sort());
+    for (const rel of APP_LOOPS_SET) {
+      expect(readFileSync(targetOf('codexLoops', rel))).toEqual(readFileSync(path.join(BUNDLE_APP_LOOPS, rel)));
+    }
+    expect(res.notInstalled).toEqual([]);
+  });
+
+  it('skips the Codex destination when the Codex home does not exist, creates nothing there, and names why', () => {
+    const res = okOf(applyInstallExamples(dirs, []));
+    expect(existsSync(codexHomeOf())).toBe(false);
+    expect(filesFor(res.created, 'codexLoops')).toEqual([]);
+    expect(res.notInstalled).toEqual([
+      { destination: 'codexLoops', root: codexHomeOf() },
+      { destination: 'codexAgents', root: codexHomeOf() },
+      { destination: 'codexSkills', root: codexHomeOf() },
+    ]);
+    // The Claude destinations still install: an absent Codex is not a refusal.
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(true);
+  });
+
+  it('follows a Codex home the user symlinked, installing through it', () => {
+    const dotfiles = mkdtempSync(path.join(tmpdir(), 'codex-dotfiles-'));
+    try {
+      const real = path.join(dotfiles, 'codex');
+      mkdirSync(real);
+      symlinkSync(real, codexHomeOf());
+      const res = okOf(applyInstallExamples(dirs, []));
+      expect(res.notInstalled).toEqual([]);
+      expect(readFileSync(path.join(real, 'loops-v2', planDefRel))).toEqual(readFileSync(path.join(BUNDLE_APP_LOOPS, planDefRel)));
+    } finally {
+      rmSync(dotfiles, { recursive: true, force: true });
+    }
+  });
+
+  it('names no skipped destination when the install as a whole was refused before writing', () => {
+    mkdirSync(targetDirOf('flow'), { recursive: true });
+    writeFileSync(targetOf('flow', flowRel), 'name: keep-me\n');
+    const forbidden = dirs.map((d) => (d.id === 'flow' ? { ...d, overwrite: { mode: 'forbid-overwrite' as const } } : d));
+    const res = applyInstallExamples(forbidden, []);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toMatch(/overwrite policy/);
+    expect(res.notInstalled).toEqual([]);
+  });
+
+  it('refuses a Codex home that exists but is not a directory, writing nothing anywhere', () => {
+    writeFileSync(codexHomeOf(), 'not a directory');
+    const res = applyInstallExamples(dirs, []);
+    expect(res.ok).toBe(false);
+    expect(res.notInstalled).toEqual([]);
+    if (res.ok) return;
+    expect(res.error).toContain(`${codexHomeOf()} exists but is not a directory`);
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(false);
+  });
+
+  it('refuses a Codex home it cannot check, rather than reporting it absent', () => {
+    const blocker = path.join(home, 'a-file');
+    writeFileSync(blocker, 'not a directory');
+    const under = seam({ codexHome: path.join(blocker, '.codex') });
+    const res = applyInstallExamples(under, []);
+    expect(res.ok).toBe(false);
+    expect(res.notInstalled).toEqual([]);
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(false);
+  });
+
+  it('refuses a relative CODEX_HOME, naming CODEX_HOME and not CLAUDE_CONFIG_DIR', () => {
+    const relative = seam({ codexHome: null });
+    const res = applyInstallExamples(relative, []);
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toContain('CODEX_HOME');
+    expect(res.error).not.toContain('CLAUDE_CONFIG_DIR');
+  });
+
+  it('consent to replace in the app loop definitions never replaces in the Codex copy', () => {
+    mkdirSync(codexHomeOf());
+    okOf(applyInstallExamples(dirs, []));
+    writeFileSync(targetOf('appLoops', planDefRel), 'edited app\n');
+    writeFileSync(targetOf('codexLoops', planDefRel), 'edited codex\n');
+    const preview = previewInstallExamples(dirs);
+    expect(conflictsFor(preview, 'codexLoops')).toEqual([planDefRel]);
+    const res = okOf(applyInstallExamples(dirs, ['appLoops']));
+    expect(filesFor(res.overwritten, 'appLoops')).toEqual([planDefRel]);
+    expect(readFileSync(targetOf('codexLoops', planDefRel), 'utf8')).toBe('edited codex\n');
+  });
+
+  it('refuses an apply when the Codex home appeared after the preview', () => {
+    const coordinator = createInstallExamplesCoordinator(() => dirs);
+    const preview = coordinator.preview({ sessionId: SESSION_ID });
+    if (!preview.ok) throw new Error(preview.error);
+    mkdirSync(codexHomeOf());
+    const res = coordinator.apply({ sessionId: SESSION_ID, previewId: preview.previewId, replace: [] });
+    expect(res.ok).toBe(false);
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(false);
+  });
+
+  it('refuses an apply when the Codex home disappeared after the preview, recreating nothing', () => {
+    mkdirSync(codexHomeOf());
+    const coordinator = createInstallExamplesCoordinator(() => dirs);
+    const preview = coordinator.preview({ sessionId: SESSION_ID });
+    if (!preview.ok) throw new Error(preview.error);
+    rmSync(codexHomeOf(), { recursive: true });
+    const res = coordinator.apply({ sessionId: SESSION_ID, previewId: preview.previewId, replace: [] });
+    expect(res.ok).toBe(false);
+    expect(existsSync(codexHomeOf())).toBe(false);
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(false);
   });
 });
 
 describe('applyInstallExamples — a failure once writing has begun names everything already written', () => {
   it('reports every created/overwritten file, and no file outside that list differs from its pre-action bytes', () => {
     // A directory standing where a command file must be written: the pre-flight (a container check)
-    // cannot see it, so the failure lands mid-write, after flow/loops/skills are on disk.
+    // cannot see it, so the failure lands mid-write, after flow/appLoops are on disk.
     mkdirSync(path.join(targetDirOf('commands'), commandRel), { recursive: true });
     // A pre-action file the run will skip (declined), so `no file outside that list` has a real member
     // whose bytes can be compared rather than a vacuously empty set.
-    const preserved = targetOf('skills', skillRel);
-    const preservedBytes = 'my own skill\n';
+    const preserved = targetOf('appLoops', planDefRel);
+    const preservedBytes = 'name: my-own-def\n';
     mkdirSync(path.dirname(preserved), { recursive: true });
     writeFileSync(preserved, preservedBytes);
 
@@ -712,12 +804,22 @@ describe('applyInstallExamples — a failure once writing has begun names everyt
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.error).toBeTruthy();
-    // The failure arm still names what it left alone: the declined skill was correctly skipped, and a
+    // The failure arm still names what it left alone: the declined definition was correctly skipped, and a
     // caller reconciling the outcome must be able to see that, not infer it from silence.
-    expect(filesFor(res.skipped, 'skills')).toContain(skillRel);
+    expect(filesFor(res.skipped, 'appLoops')).toContain(planDefRel);
+    expect(existsSync(codexHomeOf())).toBe(false);
+    expect([...res.notInstalled].sort((a, b) => a.destination.localeCompare(b.destination))).toEqual([
+      { destination: 'codexAgents', root: codexHomeOf() },
+      { destination: 'codexLoops', root: codexHomeOf() },
+      { destination: 'codexSkills', root: codexHomeOf() },
+    ]);
 
+    // The catalog (§18.7.1) and the step library (§18.2) are nested under the flow home, so the walk of the 'flow'
+    // root below sees their files too; they were written by this install, so they belong in the named set exactly
+    // as the three ALL destinations' files do — reported under their own group, not ALL's.
+    const written: InstallDestinationId[] = [...ALL, 'flowCatalog', 'stepLibrary'];
     const named = new Set(
-      ALL.flatMap((id) => [...filesFor(res.created, id), ...filesFor(res.overwritten, id)].map((r) => targetOf(id, r))),
+      written.flatMap((id) => [...filesFor(res.created, id), ...filesFor(res.overwritten, id)].map((r) => targetOf(id, r))),
     );
     expect(named.size).toBeGreaterThan(0); // writing really had begun
     expect(named.has(preserved)).toBe(false);
@@ -739,7 +841,7 @@ describe('applyInstallExamples — a failure once writing has begun names everyt
 describe('applyInstallExamples — never writes a .gitignore', () => {
   it('creates none anywhere it wrote', () => {
     applyInstallExamples(dirs, ALL);
-    for (const dir of [home, configRoot, targetDirOf('flow'), targetDirOf('loops'), targetDirOf('skills'), targetDirOf('commands')]) {
+    for (const dir of [home, configRoot, targetDirOf('flow'), targetDirOf('appLoops'), targetDirOf('commands')]) {
       expect(existsSync(path.join(dir, '.gitignore'))).toBe(false);
     }
   });
@@ -896,8 +998,8 @@ describe('installed bytes are renderable by the runtime read path (§18.1/§18.6
       const load = loadFlowDefinitionLocalFirst(localWithoutFlow, home);
       expect(load.ok).toBe(true);
       if (!load.ok) return;
-      expect(load.definition.name).toBe('feature-dev');
-      expect(load.definition.steps.map((s) => s.id)).toEqual(['groom', 'plan', 'implement']);
+      const bundled = parseYaml(readFileSync(path.join(BUNDLE_FLOW, flowRel), 'utf8')) as { steps: { id?: string; step?: string }[] };
+      expect(load.definition.steps.map((s) => s.id)).toEqual(bundled.steps.map((s) => s.id ?? s.step));
     } finally {
       rmSync(localWithoutFlow, { recursive: true, force: true });
     }
@@ -920,13 +1022,35 @@ describe('installed bytes are renderable by the runtime read path (§18.1/§18.6
   });
 });
 
+describe('a damaged step library bundle is a refusal that writes nothing (§18.2)', () => {
+  it.each([
+    ['is empty', (_dir: string) => undefined],
+    ['holds a subdirectory', (dir: string) => mkdirSync(path.join(dir, 'nested'))],
+    ['holds a file that is not a step definition', (dir: string) => writeFileSync(path.join(dir, 'README.md'), '# notes\n')],
+    ['holds a step definition whose name no reference can use', (dir: string) => writeFileSync(path.join(dir, 'Bad_Name.yaml'), 'kind: manual\n')],
+  ])('refuses a step library that %s', (_case, plant) => {
+    const bundle = mkdtempSync(path.join(tmpdir(), 'bundle-steps-damaged-'));
+    try {
+      plant(bundle);
+      const res = applyInstallExamples(withBundle('stepLibrary', bundle), []);
+      expect(res.ok).toBe(false);
+      if (res.ok) return;
+      expect(res.error).toContain('damaged');
+      expect(existsSync(targetDirOf('stepLibrary'))).toBe(false);
+      for (const id of ALL) expect(existsSync(targetDirOf(id))).toBe(false);
+    } finally {
+      rmSync(bundle, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('an absent bundle source is a refusal, never a silent success (§18.1)', () => {
   // Enumeration is tree-driven, so a mispackaged build (a tree missing from extraResources) yields an
   // EMPTY plan — indistinguishable, to a planner that swallows ENOENT, from a bundle that legitimately
   // carries no files. Reported as ok, the user is told the examples were installed and nothing was.
   const absent = path.join(tmpdir(), 'install-examples-no-such-bundle');
 
-  it.each(['appLoops', 'loops', 'skills', 'commands', 'flow'] as const)(
+  it.each(['appLoops', 'commands', 'flow', 'flowCatalog', 'stepLibrary'] as const)(
     'reports a failure when the %s bundle tree is missing from the build',
     (id) => {
       const res = applyInstallExamples(withBundle(id, absent), []);
@@ -937,7 +1061,7 @@ describe('an absent bundle source is a refusal, never a silent success (§18.1)'
   );
 
   it('refuses before writing anything, so a mispackaged build seeds no destination at all', () => {
-    expect(applyInstallExamples(withBundle('loops', absent), []).ok).toBe(false);
+    expect(applyInstallExamples(withBundle('appLoops', absent), []).ok).toBe(false);
     for (const id of ALL) expect(existsSync(targetDirOf(id))).toBe(false);
   });
 
@@ -973,8 +1097,8 @@ describe('the pre-write writability gate covers the containers the write actuall
     // Ticket #41's safety AC is all-or-nothing whenever unwritability is detectable before the first
     // write. Probing only each destination's ROOT detects it only for the root: an unwritable
     // subdirectory the write must enter is found mid-write, after other destinations have landed.
-    const loops = targetDirOf('loops');
-    const nested = path.join(loops, 'plan-loop');
+    const appLoops = targetDirOf('appLoops');
+    const nested = path.join(appLoops, planLoopRel);
     mkdirSync(nested, { recursive: true });
     chmodSync(nested, 0o555); // traversable, not writable
     let res: InstallExamplesResult | undefined;
@@ -1009,21 +1133,22 @@ describe('a destination root the USER symlinked is followed, not refused — it 
   };
 
   it('installs through the symlink, landing the files at the resolved location', () => {
-    const real = path.join(dotfiles, 'skills');
-    linkDest('skills', real);
+    const real = path.join(dotfiles, 'app-loops');
+    linkDest('appLoops', real);
     const res = okOf(applyInstallExamples(dirs, []));
-    expect(filesFor(res.created, 'skills').sort()).toEqual([...SKILLS_SET].sort());
-    expect(readFileSync(path.join(real, skillRel))).toEqual(
-      readFileSync(path.join(BUNDLE_LOOPS, 'plan-loop', 'skills', skillRel)),
+    expect(filesFor(res.created, 'appLoops').sort()).toEqual([...APP_LOOPS_SET].sort());
+    expect(readFileSync(path.join(real, planDefRel))).toEqual(
+      readFileSync(path.join(BUNDLE_APP_LOOPS, planDefRel)),
     );
   });
 
   it('still refuses a symlink INSIDE the resolved root that escapes it (CWE-59)', () => {
-    const real = path.join(dotfiles, 'loops');
+    const real = path.join(dotfiles, 'app-loops');
     const outside = path.join(dotfiles, 'outside');
-    linkDest('loops', real);
+    linkDest('appLoops', real);
     mkdirSync(outside, { recursive: true });
-    symlinkSync(outside, path.join(real, 'plan-loop')); // escapes the RESOLVED root
+    mkdirSync(path.dirname(path.join(real, planLoopRel)), { recursive: true });
+    symlinkSync(outside, path.join(real, planLoopRel)); // escapes the RESOLVED root
 
     const res = applyInstallExamples(dirs, []);
     expect(res.ok).toBe(false);
@@ -1037,7 +1162,7 @@ describe('a refusal names the cause the user has to act on', () => {
     // confinedRealPath returns null for MORE than an escaping symlink: an unreadable (EACCES) or
     // non-directory segment cannot be reduced to a real path either. Reporting all of them as "a symbolic
     // link stands on the path" sends the user hunting for a link that does not exist.
-    const locked = path.join(targetDirOf('skills'), path.dirname(skillRel));
+    const locked = path.join(targetDirOf('appLoops'), path.dirname(planDefRel));
     mkdirSync(locked, { recursive: true });
     chmodSync(locked, 0o000);
     let res: InstallExamplesResult | undefined;
@@ -1055,7 +1180,7 @@ describe('a refusal names the cause the user has to act on', () => {
 });
 
 describe('installed bytes are the bundle bytes — a non-UTF-8 asset survives the copy', () => {
-  // The bundle is a tree the build ships, not a text corpus: a skill or command may legitimately carry a
+  // The bundle is a tree the build ships, not a text corpus: a command may legitimately carry a
   // binary asset. Decoding it as UTF-8 on the way out replaces every invalid byte with U+FFFD, so the
   // install corrupts the file AND never converges — the byte-compare that classifies it sees a permanent
   // `differ` and re-writes the same corruption on every run.
@@ -1135,7 +1260,7 @@ describe('applyInstallExamples — an unresolvable destination jail is a refusal
     // NOT the same refusal as a link that escapes, and must not be reported as one.
     const cfgLink = path.join(configRoot, 'dangling');
     symlinkSync(path.join(configRoot, 'no-such-target'), cfgLink);
-    const linked = exampleInstallDirs({ packaged: false, appPath: process.cwd() }, home, cfgLink);
+    const linked = seam({ configDir: cfgLink });
     const res = applyInstallExamples(linked, []);
     expect(res.ok).toBe(false);
     // A DANGLING link is unresolvable, not an escape: nothing is being redirected out of the jail, the
@@ -1155,10 +1280,11 @@ describe('install examples coordinator — contract guards (§6)', () => {
       sessionId: SESSION_ID,
       previewId: preview.previewId,
       replace: [],
+      removeRetired: false,
     });
     expect(res.ok).toBe(true);
     expect(existsSync(targetOf('flow', flowRel))).toBe(true);
-    expect(existsSync(targetOf('loops', planDefRel))).toBe(true);
+    expect(existsSync(targetOf('appLoops', planDefRel))).toBe(true);
   });
 
   it('rejects a wrong-session apply with an error and performs no filesystem work', () => {
@@ -1213,6 +1339,7 @@ describe('createInstallExamplesCoordinator — preview-bound, one-time authoriza
     sessionId: SESSION_ID,
     previewId,
     replace,
+    removeRetired: false,
   });
 
   function preview(

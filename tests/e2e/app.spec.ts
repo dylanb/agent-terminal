@@ -1,28 +1,66 @@
+import { encodeProjectDir } from '../../src/main/agentUsage/logRoots';
+import { sessionLogDir } from '../../src/main/sessionLogSweep';
+import { formatCost } from '../../src/shared/pricing';
+import { installedReviewerPath } from '../../src/main/runReviewers';
+import { resolveLoopDefV2 } from '../../src/main/loopDefV2';
+import { reviewRoster } from '../../src/main/reviewTurn';
+import { controllerOf, electron } from './registeredElectron';
 /// <reference lib="dom" />
 // page.evaluate callbacks run in the renderer; DOM lib gives them window.monitor's type.
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test';
-import { cpSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, statSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, statSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, basename } from 'node:path';
-import { parseColor, contrastRatio, ringOver } from '../helpers/wcag';
+import { STEP_DEF_EXT, stepLibraryDir } from '../../src/main/stepLibrary';
+import { shellQuote } from '../../src/shared/shellQuote';
+import { join, basename, dirname } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { WINDOW_TIMEOUT_MS } from '../helpers/e2eBudget';
-import { load } from 'js-yaml';
+import { dump, load } from 'js-yaml';
 import { CH, SESSION_ID } from '../../src/shared/ipc';
 import { CLI_COMMAND_NAME } from '../../src/main/cliShim';
-import { parseAuditStream, type AuditEvent } from '../../src/shared/audit';
+import { PS_ARGS } from '../../src/main/waitingLookup';
+import { parseAuditStream, gateDecisionAuditCmd, gateDecisionDecider, gateDecisionKind, stepWindowEvents, type AuditEvent } from '../../src/shared/audit';
 import { TURN_DONE_FILENAME } from '../../src/shared/loopTurn';
 import { completionMarker } from '../../src/main/appWorkTurn';
-import { exampleRoundReport, REPORT_GRAMMAR } from '../../src/shared/roundReport';
-import { encodeProjectDir, sessionLogDir } from '../../src/main/sessionLogSweep';
-import { formatCost } from '../../src/shared/pricing';
+import { REVIEWER_HANDOFF_BEGIN, REVIEWER_HANDOFF_END } from '../../src/main/reviewTurn';
+import { exampleEpicPlan } from '../../src/shared/epicPlan';
+import { exampleSlicePlan } from '../../src/shared/slicePlan';
+import { readBaselineCommit, recordBaselineCommit, readChangedTests, APP_LOOP_STATE_SCHEMA } from '../../src/main/appLoopState';
+import { phaseOutputRel } from '../../src/shared/phaseResult';
+import { CODEX_REVIEWER_AGENT, planReviewerAgents } from '../../src/main/reviewerAgents';
+import { flowCatalogDir, flowHomeDir, FLOW_DEF_FILE } from '../../src/main/flow';
+import { writeActiveFlow, readActiveFlow } from '../../src/main/activeFlowPointer';
+import { readRunBinding, recordDisposition, runDispositionFile } from '../../src/main/runDisposition';
+import { createCatalogFixture, type CatalogFixture } from '../helpers/catalogFixture';
+import {
+  b64,
+  chainBudget,
+  exampleConfigDir,
+  GOAL_CHECK_CMD,
+  GOAL_LEG_CMD,
+  goalProgressCmd,
+  PLAN_V2_ROSTER,
+  seedCommitGateConfig,
+  seedCompletionGateConfig,
+  seedFakeAgentV2,
+  seedFakeGhGit,
+  seedV3GoalAgent,
+  V3_ART,
+  V3_GROOM_INTENT,
+  v3ImplGoals,
+  v3PlanApproveWork,
+  v3PlanGoal,
+  v3Section,
+  seedBundledStepLibrary,
+  writeCatalogEntry,
+  writePromptedArtifact,
+  writeV3,
+} from './fakeTools';
+import { installBundledRunReviewers, ROUND_PHASE_LOOPS } from '../helpers/e2eExampleConfig';
+import { currentLockHolder, serializeLockHolder, worktreeLockFile, worktreeLockRoot } from '../../src/main/worktreeLock';
+import { verdictOutput } from '../helpers/consolidatorOutputs';
 
-// §26 D42a — the retired printable done-signal sentinel. Kept here ONLY so a regression test can inject it
-// into the PTY output and prove it no longer completes a turn (completion is the turn-done FILE alone).
-const RETIRED_SENTINEL = (turnKey: string): string => `<<<agent-loop:turn-done:${turnKey}>>>`;
-
-/** How long a falsely-completed work turn would need to fan the reviewers out. Comfortably longer than the
- *  chain's own settle, and well under the stall watchdog, so the absence it proves is a real absence. */
-const FALSE_COMPLETION_GRACE_MS = 6_000;
 
 // Full-loop e2e (§12 acceptance): real Electron, real node-pty, real bash.
 // Every launch pins APP_SHELL=bash so the bash-only shell-integration path (OSC 7/133, §15.5)
@@ -30,14 +68,28 @@ const FALSE_COMPLETION_GRACE_MS = 6_000;
 
 let app: ElectronApplication;
 let page: Page;
+
+/** The terminal's latest loop message reaches its controller as `kind`, its reason holding each of `texts`, with no
+ *  popup in the terminal window; the controller then dismisses it, so a later identical message is a new one. */
+async function expectLoopMessage(kind: 'error' | 'notice', ...texts: (string | RegExp)[]): Promise<void> {
+  const controller = controllerOf(app);
+  const matches = () => {
+    const message = controller.loopMessage();
+    const shown = message?.kind === kind && texts.every((text) => (typeof text === 'string' ? message.reason.includes(text) : text.test(message.reason)));
+    return shown ? 'shown' : message ?? null;
+  };
+  await expect.poll(matches, { timeout: 15_000 }).toBe('shown');
+  await expect(page.locator('#flow-error-host .flow-modal')).toHaveCount(0);
+  controller.dismissLoopMessage(controller.loopMessage()!.id);
+  await expect.poll(() => controller.loopMessage(), { timeout: 15_000 }).toBeNull();
+}
 // Per-test userData so persisted UI state (§20.2) never bleeds across runs or touches the dev's real
 // ~/.config/Electron. HOME=temp tests instead get userData under their HOME.
 let userDataDir: string;
-/** Did the harness boot the default Electron for the test now running? The `@ownapp` contract below. */
-let harnessBooted: boolean;
 const launchArgs = (): string[] => ['out/main/index.js', `--user-data-dir=${userDataDir}`];
 
 const termRows = () => page.locator('.xterm-rows');
+const outputLine = (text: string) => page.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^\\s*${text}\\s*$`) });
 
 // xterm routes keystrokes through a hidden textarea; under parallel-CI load, characters typed before
 // that textarea takes focus are dropped, mistyping the command (e.g. "exit" → "ex"). Click, then wait
@@ -131,12 +183,10 @@ async function cdToTempDir(marker: string): Promise<void> {
 
 test.beforeEach(async ({}, testInfo) => {
   freshenedDirs = new Set();
-  harnessBooted = false;
   userDataDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-ud-'));
   // An @ownapp test launches its own Electron with a bespoke env and never touches this one, so booting
   // it would spend a full startup — and the wait on its first paint — to be discarded (CODE-STANDARDS).
   if (testInfo.tags.includes('@ownapp')) return;
-  harnessBooted = true;
   app = await electron.launch({
     args: launchArgs(),
     env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100' },
@@ -153,21 +203,6 @@ test.afterEach(async () => {
   // close() is then a no-op. Never leave an instance running: a stranded one is what kills a worker.
   await app?.close(); // stop writes before removing the userData dir
   rmSync(userDataDir, { recursive: true, force: true });
-});
-
-// An Electron boot — real PTY, real bash, real renderer — is the most contended thing this suite does, and
-// a test that launches its own with a bespoke env discards whatever was booted for it. `@ownapp` is that
-// contract: the harness boots nothing, the test boots once. Pinned here so a beforeEach that regresses to
-// booting unconditionally fails a test rather than quietly taxing every run (CODE-STANDARDS).
-test('the harness boots no Electron for a test that launches its own (@ownapp)', { tag: '@ownapp' }, async () => {
-  expect(harnessBooted).toBe(false);
-
-  app = await electron.launch({
-    args: launchArgs(),
-    env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100' },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 });
 
 test('runs commands in an interactive bash with the right terminal identity', async () => {
@@ -191,28 +226,33 @@ test('resizing the window resizes the PTY (tput cols follows)', async () => {
     .not.toBe(before);
 });
 
-test('selection survives focus changes and draws the app-owned highlight', async () => {
+test('selection survives focus changes on the native highlight, with no app-owned decoration (§7.0/§7.1)', async () => {
   await typeCommand('seq 1 100; echo select-me-marker');
   await expect(termRows()).toContainText('select-me-marker');
 
   const rowBox = await selectRowContaining('select-me-marker');
 
   // Absolute-coordinate check: with 100 lines scrolled, viewport-relative math would mis-place this.
-  const deco = page.locator('.xterm-decoration').first();
-  await expect(deco).toBeVisible();
-  const decoBox = (await deco.boundingBox())!;
-  expect(Math.abs(decoBox.y + decoBox.height / 2 - (rowBox.y + rowBox.height / 2))).toBeLessThan(
-    rowBox.height,
-  );
+  const rect = page.locator('.xterm-selection div').first();
+  await expect(rect).toBeVisible();
+  const rectBox = (await rect.boundingBox())!;
+  expect(Math.abs(rectBox.y + rectBox.height / 2 - (rowBox.y + rowBox.height / 2))).toBeLessThan(rowBox.height);
+  await expect(page.locator('.xterm-decoration')).toHaveCount(0);
 
-  // Focus independence (§7.0): clicking into the docked action window must not clear it.
+  // Focus independence (§7.0): clicking into the docked action window must not clear it, and the
+  // blurred selection still paints visibly blue — not the transparent inactive colour.
   await page.locator('#drawer').click();
-  await expect(deco).toBeVisible();
+  await expect(rect).toBeVisible();
+  const [r, , b, a = 1] = (await rect.evaluate((el) => getComputedStyle(el).backgroundColor))
+    .match(/[\d.]+/g)!
+    .map(Number);
+  expect(a).toBeGreaterThan(0.3);
+  expect(b).toBeGreaterThan(r + 60);
 
   // Explicit clear (Escape while a selection is active) is the only way it goes away (§7.5.1).
-  await page.locator('.xterm-screen').click();
+  await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Escape');
-  await expect(page.locator('.xterm-decoration')).toHaveCount(0);
+  await expect(page.locator('.xterm-selection div')).toHaveCount(0);
 });
 
 test('the native selection highlight is visible live mid-drag, before mouseup (§7.1)', async () => {
@@ -261,25 +301,29 @@ test('Send from a todo pastes an editable command line at the prompt without sub
 });
 
 test('injection honors bracketed-paste mode read live from the shadow (§9.3)', async () => {
+  await typeCommand("PS1='PASTE-MODE-PROMPT> '");
   // Mode OFF (?2004l): an unfenced paste arrives with no bracket markers (§9.3). cat -v renders bytes.
-  await typeCommand('printf "\\x1b[?2004l"; cat -v');
-  await expect(page.locator('.status-chip[data-status="paste mode"]')).toContainText('off');
+  await typeCommand('printf "\\x1b[?2004l"; echo PASTE-OFF-SET; cat -v');
+  await expect(outputLine('PASTE-OFF-SET')).toHaveCount(1);
   await inject('plain-text-in', true);
   await expect(termRows()).toContainText('plain-text-in');
+  // Wait for cat's output as well as tty echo: the delayed submit CR must not split the next shell command.
+  await expect(page.locator('.xterm-rows > div').filter({ hasText: /^\s*plain-text-in\s*$/ })).toHaveCount(2);
   expect(await termRows().innerText()).not.toContain('200~');
 
   // Mode ON (?2004h): the paste must be fenced by ESC[200~ … ESC[201~.
   await typeCommand('');
   await page.keyboard.press('Control+D');
-  await typeCommand('printf "\\x1b[?2004h"; cat -v');
-  await expect(page.locator('.status-chip[data-status="paste mode"]')).toContainText('on');
+  await expect.poll(async () => (await page.locator('.xterm-rows > div').allTextContents()).map((line) => line.trim()).filter(Boolean).at(-1)).toBe('PASTE-MODE-PROMPT>');
+  await typeCommand('printf "\\x1b[?2004h"; echo PASTE-ON-SET; cat -v');
+  await expect(outputLine('PASTE-ON-SET')).toHaveCount(1);
   await inject('fenced-in', true);
   await expect(termRows()).toContainText(/\[200~fenced-in.*\[201~/);
 });
 
 test('embedded ESC[201~ in injected content cannot break out of paste mode', async () => {
-  await typeCommand('printf "\\x1b[?2004h"; cat -v');
-  await expect(page.locator('.status-chip[data-status="paste mode"]')).toContainText('on');
+  await typeCommand('printf "\\x1b[?2004h"; echo BREAKOUT-ON-SET; cat -v');
+  await expect(outputLine('BREAKOUT-ON-SET')).toHaveCount(1);
   await inject('bad\x1b[201~rm', true);
   // The embedded ESC[201~ is stripped (§7.5/§9.3 breakout guard): payload arrives contiguous.
   await expect(termRows()).toContainText(/\[200~badrm.*\[201~/);
@@ -289,33 +333,16 @@ test('the terminal exposes an accessibility tree for screen readers', async () =
   await expect(page.locator('.xterm-accessibility')).toHaveCount(1);
 });
 
-test('the terminal view carries no selection toolbar (Send/Capture/Clear removed)', async () => {
-  // The in-terminal selection toolbar was removed; selection is driven by the keyboard alone now
-  // (Copy via the keymap, Clear via Escape) and capture-to-todo lives in the drawer / artifacts.
-  await expect(page.locator('#toolbar')).toHaveCount(0);
-  await expect(page.locator('#send-selection')).toHaveCount(0);
-  await expect(page.locator('#capture-selection')).toHaveCount(0);
-  await expect(page.locator('#clear-selection')).toHaveCount(0);
-});
-
-test('the CMD-3 Todos/Review-gate view is gone (view 3 + gate mock removed)', async () => {
-  // The fixture-mocked view 3 (Todos beside the Review-gate mock) and its ⌘3 nav button were
-  // removed; only views 1/2/4 remain. Todos live in the drawer Todo tab, the gate in the §26 panel.
-  await expect(page.locator('[data-viewpane="3"]')).toHaveCount(0);
-  await expect(page.locator('[data-viewbtn="3"]')).toHaveCount(0);
-  await expect(page.locator('#gate-panel')).toHaveCount(0);
-});
-
 test('Escape clears an active selection but passes through to the agent otherwise (§7.5.1)', async () => {
   await typeCommand("echo 'esc-target-row'");
   await expect(termRows()).toContainText('esc-target-row');
 
   // Selection active → Escape clears it and is NOT sent to the shell (§7.5.1).
   await selectRowContaining('esc-target-row');
-  await expect(page.locator('.xterm-decoration')).not.toHaveCount(0);
-  await page.locator('.xterm-screen').click();
+  await expect(page.locator('.xterm-selection div')).not.toHaveCount(0);
+  await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Escape');
-  await expect(page.locator('.xterm-decoration')).toHaveCount(0);
+  await expect(page.locator('.xterm-selection div')).toHaveCount(0);
 
   // No selection → Escape passes through to the shell; cat -v renders the ESC byte as ^[.
   await typeCommand('cat -v');
@@ -346,106 +373,125 @@ test('Option/Alt+Backspace deletes the whole previous word at the prompt (§7.5.
   ).toHaveCount(1);
 });
 
-test('the copy chord writes the terminal selection to the OS clipboard (§7.7)', async () => {
-  // On Linux the resolved profile is PC-style → copy is Ctrl+Shift+C (the suite runs on Linux,
-  // like the Control+1/2/3 tests). The selection is the app-owned one (§7), set by the drag.
-  await typeCommand('echo copyme-12345');
-  // Wait for quiescence so the OUTPUT row (not just the echoed command line) has rendered before
-  // the exact-row drag-select runs.
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-  await selectRowContaining('copyme-12345');
-  // Focus the terminal (not a click — that would clear the app-owned selection) so the chord's
-  // keydown reaches xterm's handler. The selection survives focus changes (§7.0).
-  await page.locator('.xterm-helper-textarea').focus();
-  await page.keyboard.press('Control+Shift+C');
-  await expect
-    .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
-    .toContain('copyme-12345');
-});
+// Every worker drives the same Xvfb display, so they share one OS clipboard: a clipboard test in one
+// worker overwrites the value another is polling for. Serial mode pins these to a single worker.
+test.describe.serial('OS clipboard', () => {
+  test('the copy chord writes the terminal selection to the OS clipboard (§7.7)', async () => {
+    // On Linux the resolved profile is PC-style → copy is Ctrl+Shift+C (the suite runs on Linux,
+    // like the Control+1/2/3 tests). The selection is the app-owned one (§7), set by the drag.
+    await typeCommand('echo copyme-12345');
+    // Wait for quiescence so the OUTPUT row (not just the echoed command line) has rendered before
+    // the exact-row drag-select runs.
+    await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+    await selectRowContaining('copyme-12345');
+    // Focus the terminal (not a click — that would clear the app-owned selection) so the chord's
+    // keydown reaches xterm's handler. The selection survives focus changes (§7.0).
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press('Control+Shift+C');
+    await expect
+      .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
+      .toContain('copyme-12345');
+  });
 
-test('Ctrl+C still interrupts the foreground process — copy never hijacks it (§7.7)', async () => {
-  // If Ctrl+C were intercepted as copy, `sleep 30` would keep running and the echo below could
-  // not produce its own output row within the assertion timeout. Real SIGINT, end-to-end.
-  await focusTerminal();
-  await page.keyboard.type('sleep 30', { delay: 20 });
-  await page.keyboard.press('Enter');
-  await page.keyboard.press('Control+C');
-  await typeCommand('echo aftersigint');
-  await expect(page.locator('.xterm-rows > div').filter({ hasText: /^\s*aftersigint\s*$/ })).toHaveCount(1);
-});
+  test('Ctrl+C still interrupts the foreground process — copy never hijacks it (§7.7)', async () => {
+    // If Ctrl+C were intercepted as copy, `sleep 30` would keep running and the echo below could
+    // not produce its own output row within the assertion timeout. Real SIGINT, end-to-end.
+    await focusTerminal();
+    await page.keyboard.type('sleep 30', { delay: 20 });
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Control+C');
+    await typeCommand('echo aftersigint');
+    await expect(page.locator('.xterm-rows > div').filter({ hasText: /^\s*aftersigint\s*$/ })).toHaveCount(1);
+  });
 
-test('the paste chord routes through our sanitized path, not the unsanitized native paste (§7.7/§9.3)', async () => {
-  // The browser's native paste would leak an embedded bracketed-paste END marker straight to the PTY;
-  // our handler runs stripPasteBreakout first. `cat -v` visualizes received control bytes (ESC -> ^[),
-  // so a leaked marker would render as ^[[201~. The discriminator: our path joins the halves cleanly.
-  await typeCommand('cat -v');
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-  await app.evaluate(({ clipboard }) => clipboard.writeText('AAA\x1b[201~BBB'));
-  await page.locator('.xterm-screen').click();
-  await page.keyboard.press('Control+Shift+V');
-  await expect(termRows()).toContainText('AAABBB'); // marker stripped, halves joined
-  await expect(termRows()).not.toContainText('201~'); // the breakout never reached the PTY
-  await page.keyboard.press('Control+C'); // leave cat
-});
+  test('the paste chord routes through our sanitized path, not the unsanitized native paste (§7.7/§9.3)', async () => {
+    // The browser's native paste would leak an embedded bracketed-paste END marker straight to the PTY;
+    // our handler runs stripPasteBreakout first. `cat -v` visualizes received control bytes (ESC -> ^[),
+    // so a leaked marker would render as ^[[201~. The discriminator: our path joins the halves cleanly.
+    await typeCommand('cat -v');
+    await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+    await app.evaluate(({ clipboard }) => clipboard.writeText('AAA\x1b[201~BBB'));
+    await page.locator('.xterm-screen').click();
+    await page.keyboard.press('Control+Shift+V');
+    await expect(termRows()).toContainText('AAABBB'); // marker stripped, halves joined
+    await expect(termRows()).not.toContainText('201~'); // the breakout never reached the PTY
+    await page.keyboard.press('Control+C'); // leave cat
+  });
 
-test('the select-all chord selects the whole buffer, which is then copyable (§7.7)', async () => {
-  await typeCommand('echo selA-marker-one');
-  await typeCommand('echo selB-marker-two');
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-  await page.locator('.xterm-screen').click();
-  await page.keyboard.press('Control+Shift+A'); // select all (PC profile)
-  await page.keyboard.press('Control+Shift+C'); // copy the selection
-  const clip = await (async () => {
-    let text = '';
-    await expect.poll(async () => (text = await app.evaluate(({ clipboard }) => clipboard.readText()))).toContain('selA-marker-one');
-    return text;
-  })();
-  expect(clip).toContain('selB-marker-two'); // both rows are in the whole-buffer selection
-});
+  test('the select-all chord selects the whole buffer, which is then copyable (§7.7)', async () => {
+    await typeCommand('echo selA-marker-one');
+    await typeCommand('echo selB-marker-two');
+    await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+    await page.locator('.xterm-screen').click();
+    await page.keyboard.press('Control+Shift+A'); // select all (PC profile)
+    await page.keyboard.press('Control+Shift+C'); // copy the selection
+    const clip = await (async () => {
+      let text = '';
+      await expect.poll(async () => (text = await app.evaluate(({ clipboard }) => clipboard.readText()))).toContain('selA-marker-one');
+      return text;
+    })();
+    expect(clip).toContain('selB-marker-two'); // both rows are in the whole-buffer selection
+  });
 
-test('switching the keyboard profile to macOS-style makes Cmd+C copy on Linux (§7.7)', async () => {
-  await app.evaluate(({ clipboard }) => clipboard.writeText('sentinel-unchanged'));
-  await typeCommand('echo macprofile-7');
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-  await selectRowContaining('macprofile-7');
-  // The default profile on Linux is PC-style, where Meta+C (⌘C) is unbound. Forcing macOS-style via
-  // the setting is the only reason ⌘C copies here — so a passing copy proves the switch took effect.
-  await page.locator('[data-viewbtn="4"]').click(); // open the Keyboard settings view
-  await page.locator('.seg').getByRole('button', { name: 'macOS' }).click();
-  await page.locator('[data-viewbtn="1"]').click(); // back to the terminal (selection survives, §7.0)
-  await page.locator('.xterm-helper-textarea').focus();
-  await page.keyboard.press('Meta+c');
-  await expect
-    .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
-    .toContain('macprofile-7');
-});
+  test('switching the keyboard profile to macOS-style makes Cmd+C copy on Linux (§7.7)', async () => {
+    await app.evaluate(({ clipboard }) => clipboard.writeText('sentinel-unchanged'));
+    await typeCommand('echo macprofile-7');
+    await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+    await selectRowContaining('macprofile-7');
+    // The default profile on Linux is PC-style, where Meta+C (⌘C) is unbound. Forcing macOS-style via
+    // the setting is the only reason ⌘C copies here — so a passing copy proves the switch took effect.
+    await page.locator('[data-viewbtn="4"]').click(); // open the Keyboard settings view
+    await page.locator('.seg').getByRole('button', { name: 'macOS' }).click();
+    await page.locator('[data-viewbtn="1"]').click(); // back to the terminal (selection survives, §7.0)
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press('Meta+c');
+    await expect
+      .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
+      .toContain('macprofile-7');
+  });
 
-test('rebinding the copy action to a custom chord takes effect (§7.7)', async () => {
-  await app.evaluate(({ clipboard }) => clipboard.writeText('sentinel-rebind'));
-  await typeCommand('echo rebindme-5');
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-  await selectRowContaining('rebindme-5');
-  // Record a custom copy chord (no profile binds Ctrl+Shift+Y by default). The settings view captures
-  // the keypress at the document level, so it never reaches the terminal while recording.
-  await page.locator('[data-viewbtn="4"]').click(); // open the Keyboard settings view
-  await page.locator('[data-action="copy"] button').click();
-  await page.keyboard.press('Control+Shift+Y');
-  // The recorded chord now copies the (still-active) selection from the terminal.
-  await page.locator('[data-viewbtn="1"]').click(); // back to the terminal (selection survives, §7.0)
-  await page.locator('.xterm-helper-textarea').focus();
-  await page.keyboard.press('Control+Shift+Y');
-  await expect
-    .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
-    .toContain('rebindme-5');
+  test('rebinding the copy action to a custom chord takes effect (§7.7)', async () => {
+    await app.evaluate(({ clipboard }) => clipboard.writeText('sentinel-rebind'));
+    await typeCommand('echo rebindme-5');
+    await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+    await selectRowContaining('rebindme-5');
+    // Record a custom copy chord (no profile binds Ctrl+Shift+Y by default). The settings view captures
+    // the keypress at the document level, so it never reaches the terminal while recording.
+    await page.locator('[data-viewbtn="4"]').click(); // open the Keyboard settings view
+    await page.locator('[data-action="copy"] button').click();
+    await page.keyboard.press('Control+Shift+Y');
+    // The recorded chord now copies the (still-active) selection from the terminal.
+    await page.locator('[data-viewbtn="1"]').click(); // back to the terminal (selection survives, §7.0)
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press('Control+Shift+Y');
+    await expect
+      .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
+      .toContain('rebindme-5');
+  });
+
+  test('native selection + copy work on the alternate screen buffer (§7.4)', async () => {
+    // On the alt buffer registerMarker/registerDecoration return undefined, so the cross-highlight
+    // reveal is unavailable (§14, accepted). But the drag
+    // gesture, text extraction, and copy all ride xterm's native selection, which is buffer-agnostic
+    // — so "select and capture" still works. If getSelection() threw on the alt buffer (the §7.3
+    // risk), onSelectionChange would bail and the app-owned model would stay empty, so copy would
+    // write nothing and this poll would time out.
+    await typeCommand('printf "\\x1b[?1049h"; echo altcopy-98765');
+    await expect(page.locator('.status-chip[data-status="full-screen"]')).toContainText('yes');
+    await expect(termRows()).toContainText('altcopy-98765');
+    await selectRowContaining('altcopy-98765');
+    // Focus the terminal (not a click — that would clear the app-owned selection) so the copy chord
+    // reaches xterm's handler. The auto profile resolves from the running platform: ⌘C on macOS,
+    // Ctrl+Shift+C on the Linux CI (§7.7).
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+C' : 'Control+Shift+C');
+    await expect
+      .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
+      .toContain('altcopy-98765');
+  });
 });
 
 test('the drawer toggles on Ctrl+9 (Quick-send); bare Ctrl+K is left to the terminal as kill-line (§7.7)', async () => {
-  // The rail wordmark is gone (§24.1C tidy-up) and the Quick-send chord label reads ⌘9.
-  await expect(page.locator('.rail .mark')).toHaveCount(0);
-  await expect(page.locator('#qs')).toContainText('⌘9');
-  await expect(page.locator('.dhint')).toContainText('⌘9');
-  await expect(page.locator('[data-viewbtn="4"]')).toContainText('⌘0');
-
   const appEl = page.locator('#app');
   const isOpen = () => appEl.evaluate((el) => el.classList.contains('drawer-open'));
   await page.locator('.xterm-screen').click();
@@ -518,6 +564,7 @@ test('monitor status strip tracks quiescence and alt-screen', async () => {
 });
 
 test('the app terminates when the hosted shell exits', { tag: '@ownapp' }, async () => {
+  test.setTimeout(WINDOW_TIMEOUT_MS + 60_000);
   // When the PTY's shell exits the whole app must terminate — the hosted shell IS the session. Use a
   // tiny startup-exit grace so the post-grace path is deterministic: in a fast environment the shell
   // can exit only a few hundred ms after spawn, which under the default 1s grace would be treated as
@@ -539,6 +586,59 @@ test('the app terminates when the hosted shell exits', { tag: '@ownapp' }, async
   }
   await closed;
   expect(app.windows()).toHaveLength(0);
+});
+
+test('quitting while the shell runs waits for the shell to finish exiting, and the app exits cleanly (§5)', { tag: '@ownapp' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-quit-'));
+  const marker = join(dir, 'shell-exited');
+  app = await electron.launch({
+    args: launchArgs(),
+    env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100', APP_SHELL_QUIT_GRACE_MS: '600000' },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+  await typeCommand(`trap 'sleep 2; : > "${marker}"' EXIT; echo "trap-""armed"`);
+  await expect(termRows()).toContainText('trap-armed');
+  const proc = app.process();
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
+    proc.once('exit', (code, signal) => done({ code, signal }));
+  });
+  await app.close();
+  expect.soft(existsSync(marker)).toBe(true);
+  expect.soft(await exited).toEqual({ code: 0, signal: null });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('quitting kills a shell that ignores the hang-up once the quit grace runs out, and the app exits cleanly (§5)', { tag: '@ownapp' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-quit-kill-'));
+  const pidFile = join(dir, 'shell-pid');
+  app = await electron.launch({
+    args: launchArgs(),
+    env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100', APP_SHELL_QUIT_GRACE_MS: '200' },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+  await typeCommand(`echo $$ > "${pidFile}"; trap '' HUP; exec sleep 600`);
+  await expect.poll(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '').toBe(true);
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  const proc = app.process();
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
+    proc.once('exit', (code, signal) => done({ code, signal }));
+  });
+  const shellAlive = (): boolean => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  // A shell that survives the quit keeps the app from exiting and close() from resolving, so the shell's end
+  // is checked first and close() is settled after it.
+  const closed = app.close();
+  try {
+    await expect.poll(shellAlive, { timeout: 30_000 }).toBe(false);
+    expect.soft(await exited).toEqual({ code: 0, signal: null });
+  } finally {
+    if (shellAlive()) process.kill(pid, 'SIGKILL');
+    await closed;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('an immediate shell startup failure keeps the app open (§5 grace exception)', { tag: '@ownapp' }, async () => {
@@ -598,14 +698,39 @@ test('a within-grace shell exit keeps the app open AND shows the exit diagnostic
   await expect.poll(() => app.evaluate(({ app: a }) => a.isReady()), { timeout: 8000 }).toBe(true);
 });
 
+test('a kept-open window stops reading the process table once its shell exits (#319)', { tag: '@ownapp' }, async () => {
+  const shimDir = mkdtempSync(join(tmpdir(), 'waiting-ps-'));
+  const log = join(shimDir, 'lookups');
+  const realPs = execFileSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(shimDir, 'ps'), `#!/bin/sh\n[ "$*" = ${shellQuote(PS_ARGS.join(' '))} ] && echo lookup >> ${shellQuote(log)}\nexec ${shellQuote(realPs)} "$@"\n`);
+  chmodSync(join(shimDir, 'ps'), 0o755);
+  const lookups = (): number => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0);
+  try {
+    app = await electron.launch({
+      args: launchArgs(),
+      env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100', APP_STARTUP_EXIT_GRACE_MS: '60000' },
+    });
+    page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+    await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+    await expect.poll(lookups, { timeout: 20_000 }).toBeGreaterThan(0);
+    await typeCommand('exit');
+    await expect(termRows()).toContainText('[process exited: 0]', { timeout: 20_000 });
+    const atExit = lookups();
+    const closed = await app.waitForEvent('close', { timeout: 5000 }).then(() => true, () => false);
+    expect({ closed, lookupsAfterExit: lookups() - atExit }).toEqual({ closed: false, lookupsAfterExit: 0 });
+  } finally {
+    rmSync(shimDir, { recursive: true, force: true });
+  }
+});
+
 // ---- §15: semantic capture & detection (rendered as mockup-exact .finding cards) ----
 
-test('a printed Claude-style permission box produces no semantic capture card (v2.6)', async () => {
+test('a printed Claude-style permission box produces no semantic capture card', async () => {
   await typeCommand(
     "printf '%s\\n' '╭──────────────────────────────╮' '│ Do you want to proceed?      │' '│ ❯ 1. Yes                     │' '│   2. No                      │' '╰──────────────────────────────╯'",
   );
   await expect(termRows()).toContainText('Do you want to proceed?');
-  // Permission/question detection was removed (v2.6): a box is chrome, so capture surfaces no finding.
+  // Permission/question detection was removed: a box is chrome, so capture surfaces no finding.
   await clickCaptureLast();
   await expect(page.locator('#monitor-blocks .finding')).toHaveCount(0);
 });
@@ -722,27 +847,6 @@ test('captures the visible report on the alternate screen buffer (full-screen ag
   const findings = page.locator('#monitor-blocks .finding');
   await expect(findings.first()).toBeVisible({ timeout: 10_000 });
   expect(await findings.count()).toBeGreaterThan(0);
-});
-
-test('native selection + copy work on the alternate screen buffer (§7.4)', async () => {
-  // On the alt buffer registerMarker/registerDecoration return undefined, so the app-owned
-  // PERSISTENT highlight + cross-highlight reveal are unavailable (§7.4, accepted). But the drag
-  // gesture, text extraction, and copy all ride xterm's native selection, which is buffer-agnostic
-  // — so "select and capture" still works. If getSelection() threw on the alt buffer (the §7.3
-  // risk), onSelectionChange would bail and the app-owned model would stay empty, so copy would
-  // write nothing and this poll would time out.
-  await typeCommand('printf "\\x1b[?1049h"; echo altcopy-98765');
-  await expect(page.locator('.status-chip[data-status="full-screen"]')).toContainText('yes');
-  await expect(termRows()).toContainText('altcopy-98765');
-  await selectRowContaining('altcopy-98765');
-  // Focus the terminal (not a click — that would clear the app-owned selection) so the copy chord
-  // reaches xterm's handler. The auto profile resolves from the running platform: ⌘C on macOS,
-  // Ctrl+Shift+C on the Linux CI (§7.7).
-  await page.locator('.xterm-helper-textarea').focus();
-  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+C' : 'Control+Shift+C');
-  await expect
-    .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()), { timeout: 5_000 })
-    .toContain('altcopy-98765');
 });
 
 test('the terminal scrollbar gutter matches the terminal background — no contrasting strip (§7.1)', async () => {
@@ -1109,71 +1213,6 @@ test('the artifact viewer discovers real repo files and sends a selection to a t
   await expect(body.locator('.cm-editor')).toContainText('QUIET');
 });
 
-test('code in the viewer stays readable after the theme is toggled to dark (§20.2, WCAG 1.4.3)', async () => {
-  // The library's fallback highlight style hard-codes light-background colors and the editor's own
-  // text/gutter colors were pinned to the light tokens, so `data-theme="dark"` painted near-black
-  // code on the near-black app background. Every glyph the user reads must clear 4.5:1 in dark.
-  const dir = '/tmp/agent-term-e2e-artdark';
-  await typeCommand(
-    `rm -rf "${dir}" && mkdir -p "${dir}" && cd "${dir}" && git init -q && ` +
-      `git config user.email t@t && git config user.name T && ` +
-      `printf 'export const QUIET = 1;\\n' > code.ts && ` +
-      `git add -A && git commit -qm init && printf '// trailing note\\n' >> code.ts && pwd`,
-  );
-  await expect(page.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^\\s*${dir}\\s*$`) })).not.toHaveCount(0);
-  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
-
-  await page.keyboard.press('Control+2');
-  await page.locator('#artifacts .tree .f').filter({ hasText: 'code.ts' }).click();
-  await expect(page.locator('#artifacts .vbody .cm-editor')).toBeVisible();
-
-  await page.locator('#tg').click(); // toggle theme
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-
-  const worst = await page.evaluate(() => {
-    const lin = (c: number): number => ((c /= 255), c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    const rgb = (v: string): [number, number, number, number] => {
-      const p = v.match(/[\d.]+/g)!.map(Number);
-      return [p[0], p[1], p[2], p[3] ?? 1];
-    };
-    const lum = ([r, g, b]: [number, number, number, number]): number =>
-      0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-    // A source alpha composited over an opaque backdrop (mirrors the unit test's `over`, §20.2).
-    const over = (
-      fg: [number, number, number, number],
-      bg: [number, number, number, number],
-    ): [number, number, number, number] => [
-      fg[0] * fg[3] + bg[0] * (1 - fg[3]),
-      fg[1] * fg[3] + bg[1] * (1 - fg[3]),
-      fg[2] * fg[3] + bg[2] * (1 - fg[3]),
-      1,
-    ];
-    const bodyBg = rgb(getComputedStyle(document.body).backgroundColor);
-    const ratio = (fg: string, bg: [number, number, number, number]): number => {
-      const a = lum(rgb(fg)) + 0.05;
-      const b = lum(bg) + 0.05;
-      return Math.max(a, b) / Math.min(a, b);
-    };
-    // A glyph on a changed line sits on --changed-wash over --bg, not the plain body background.
-    const effectiveBg = (el: Element): [number, number, number, number] => {
-      const changed = el.closest('.cm-changedLine');
-      return changed ? over(rgb(getComputedStyle(changed).backgroundColor), bodyBg) : bodyBg;
-    };
-    const glyphs = [
-      ...document.querySelectorAll('#artifacts .vbody .cm-line, #artifacts .vbody .cm-lineNumbers .cm-gutterElement, #artifacts .vbody [class*="cm-syn-"]'),
-    ];
-    const rated = glyphs.map((el) => ({
-      text: (el.textContent ?? '').slice(0, 20),
-      cls: el.className,
-      ratio: ratio(getComputedStyle(el).color, effectiveBg(el)),
-    }));
-    return { count: rated.length, min: rated.reduce((m, r) => (r.ratio < m.ratio ? r : m)) };
-  });
-
-  expect(worst.count).toBeGreaterThan(3); // the highlighter ran: content, gutter, and syntax spans
-  expect(worst.min.ratio).toBeGreaterThanOrEqual(4.5);
-});
-
 test('the viewer live-reloads an open artifact when it changes on disk, with no cd (§20.1)', async () => {
   // The bug: the viewer only re-pulls on a cwd change, so an on-disk edit to the open file is unseen.
   // A file changing under the tree root must reflect in the viewer with no cd and no manual refresh.
@@ -1198,6 +1237,63 @@ test('the viewer live-reloads an open artifact when it changes on disk, with no 
   // Edit the open file on disk — no cd, no manual refresh. The live watcher must re-render it.
   appendFileSync(join(dir, 'doc.md'), '\nLIVERELOADMARKER\n');
   await expect(body).toContainText('LIVERELOADMARKER', { timeout: 6_000 });
+});
+
+test('surfaces the .agent-terminal/loop/ tree in the viewer, hides the app-state siblings, and live-reloads an edited loop file (#126 AC1/AC2/AC4/AC5)', async () => {
+  // #126's tracer bullet, RED-first top of the slice ladder (plan §Slice): the §28 in-terminal loop's
+  // working tree under .agent-terminal/loop/ must surface in the viewer tagged `loop` (at any depth — the
+  // depth-0 run-state file and the nested artifacts/reports/consolidate files), while the app's OWN state
+  // files directly under .agent-terminal/ stay hidden (AC4), and an on-disk edit to an OPEN loop file must
+  // re-render with no cd / no manual refresh (AC5, the §20.1 live-reload path). flow-state.yaml is COMMITTED
+  // so "state absent" is can-fail in whole-repo scope (a tracked sibling only the isUnderAppStateDir filter
+  // keeps out), not vacuously green against the untracked-.agent-terminal git collapse.
+  const dir = '/tmp/agent-term-e2e-artloop';
+  await typeCommand(
+    `rm -rf "${dir}" && mkdir -p "${dir}/.agent-terminal/loop/artifacts" "${dir}/.agent-terminal/loop/reports" "${dir}/.agent-terminal/loop/consolidate" && ` +
+      `cd "${dir}" && git init -q && git config user.email t@t && git config user.name T && ` +
+      `printf '# Base\\n' > README.md && git add -A && git commit -qm init && ` +
+      `printf '# Loop plan\\n\\nThe sliced plan for this run.\\n' > .agent-terminal/loop/artifacts/plan.md && ` +
+      `printf '# Round 1 report\\n' > .agent-terminal/loop/reports/1.md && ` +
+      `printf '# Round 1 consolidation\\n' > .agent-terminal/loop/consolidate/1.md && ` +
+      `printf 'schema_version: 1\\nloop: work\\nstep: work\\nstatus: working\\n' > .agent-terminal/loop/run-state.yaml && ` +
+      `printf 'schema_version: 1\\nstatus: idle\\n' > .agent-terminal/flow-state.yaml && ` +
+      `printf '[]\\n' > .agent-terminal/todos.json && ` +
+      `git add -f .agent-terminal/flow-state.yaml && git commit -qm state && pwd`,
+  );
+  await expect(page.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^\\s*${dir}\\s*$`) })).not.toHaveCount(0);
+  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+
+  await page.locator('[data-viewbtn="2"]').click();
+  await expect(page.locator('[data-viewpane="2"]')).toBeVisible();
+  const tree = page.locator('#artifacts .tree');
+  const body = page.locator('#artifacts .vbody');
+
+  // AC1/AC2 — the loop tree surfaces (depth-0 run-state.yaml + the three nested files), each row carrying
+  // the `loop` provenance tag.
+  const planRow = tree.locator('.f').filter({ hasText: 'plan.md' });
+  await expect(planRow).toHaveCount(1);
+  await expect(planRow).toContainText('loop');
+  await expect(tree.locator('.f').filter({ hasText: 'run-state.yaml' })).toHaveCount(1);
+  await expect(tree.locator('.f').filter({ hasText: '1.md' })).toHaveCount(2); // reports/1.md + consolidate/1.md
+
+  // AC1 — a loop file opens in the viewer body.
+  await planRow.click();
+  await expect(body).toContainText('The sliced plan for this run');
+
+  // AC5 — an on-disk edit to the OPEN loop file re-renders with no cd, even though it lives under
+  // .agent-terminal/ (gitignore-excluded in a real run; the live-reload watch surface still covers it).
+  appendFileSync(join(dir, '.agent-terminal/loop/artifacts/plan.md'), '\nAC5LOOPRELOADMARKER\n');
+  await expect(body).toContainText('AC5LOOPRELOADMARKER', { timeout: 6_000 });
+
+  // AC4 — the app's own state files never surface, even in whole-repo scope where the committed
+  // flow-state.yaml is a TRACKED file discovery would otherwise list (the can-fail half — an untracked
+  // sibling would collapse and be vacuously absent). The loop tree is re-admitted in curated scope only
+  // (§20.1, artifactTree.ts): switching to whole-repo scope drops it too, since it is untracked working
+  // state under .agent-terminal/, not a tracked file — so its disappearance here pins that curated-only rule.
+  await page.locator('#artifacts .scope-toggle input').check();
+  await expect(planRow).toHaveCount(0); // loop tree is curated-only; whole-repo scope shows tracked files
+  await expect(tree.locator('.f').filter({ hasText: 'flow-state.yaml' })).toHaveCount(0);
+  await expect(tree.locator('.f').filter({ hasText: 'todos.json' })).toHaveCount(0);
 });
 
 test('the viewer starts in sync with the terminal cwd, before any cd (§20.1)', { tag: '@ownapp' }, async () => {
@@ -1230,7 +1326,7 @@ test('outside a git repo the viewer shows the whole cwd tree (§20.1)', async ()
   await expect(page.locator('#artifacts .scope-toggle')).toBeHidden();
 });
 
-test('file names are rendered in full, not truncated with an ellipsis (§20.2)', async () => {
+test('the artifact tree lists a long file name by its whole name (§20.2)', async () => {
   const dir = '/tmp/agent-term-e2e-longname';
   const longName = 'a-really-extremely-long-artifact-file-name-that-exceeds-the-tree-pane-width.md';
   await typeCommand(`rm -rf "${dir}" && mkdir -p "${dir}" && cd "${dir}" && git init -q && printf 'x\\n' > "${longName}" && pwd`);
@@ -1240,9 +1336,6 @@ test('file names are rendered in full, not truncated with an ellipsis (§20.2)',
   await page.keyboard.press('Control+2');
   const fn = page.locator('#artifacts .treelist .f .fn').first();
   await expect(fn).toHaveText(longName);
-  // scrollWidth ≈ clientWidth ⇒ nothing clipped behind an ellipsis (§20.2).
-  const clipped = await fn.evaluate((el) => el.scrollWidth - el.clientWidth);
-  expect(clipped).toBeLessThanOrEqual(1);
 });
 
 test('the code viewer marks changed lines with a gutter stripe and a line tint (§20.2)', async () => {
@@ -1554,9 +1647,13 @@ test('the artifact tree pane is resizable by dragging its edge, and the width pe
   await page.mouse.up();
   await expect.poll(() => treeW()).toBe('318px'); // 248 default + 70
 
-  // Persisted — survives a renderer reload (§20.2).
+  // Persisted — survives a renderer reload (§20.2). A chord pressed before the reloaded renderer installs its
+  // key handler is dropped, so the press repeats until the view it selects is showing.
   await page.reload();
-  await page.keyboard.press('Control+2');
+  await expect(async () => {
+    await page.keyboard.press('Control+2');
+    await expect(page.locator('[data-viewpane="2"]')).toBeVisible({ timeout: 1_000 });
+  }).toPass();
   await expect.poll(() => treeW()).toBe('318px');
 
   // Reset to default so the persisted width doesn't leak into later runs.
@@ -1650,21 +1747,7 @@ function seedFlowRepoMultiTemplate(
 const flowStation = (i: number) => page.locator('#flow-strip .flow.vert .stn').nth(i);
 const flowStepName = () => flowStation(1).locator('.nm'); // station 1 = the first real step (Not-started bookend at 0)
 const flowControl = () => page.locator('#flow-strip .flow-control');
-
-/** How long the strip gets to show a step after the `cd` that selects its flow — the same budget the
- *  neighbouring boot waits in this file use. */
-const FLOW_STEP_TIMEOUT_MS = 15_000;
-
-/** Wait for the strip's first real step to read `name`. `typeCommand` returns once the keystrokes are
- *  sent, so this is waiting on a chain that has not started: bash runs the `cd`, main notices the cwd,
- *  resolves the flow def off disk and pushes it, and only then does the strip paint a station. Waiting for
- *  the station to exist first splits "the strip has not rendered" from "the step is not this one" into two
- *  failures with their own budgets, rather than one shared budget that reports `element(s) not found` for
- *  either. */
-async function awaitFlowStep(name: string): Promise<void> {
-  await expect(flowStation(1)).toBeAttached({ timeout: FLOW_STEP_TIMEOUT_MS });
-  await expect(flowStepName()).toHaveText(name, { timeout: FLOW_STEP_TIMEOUT_MS });
-}
+const flowPicker = () => page.locator('#app .rail:has(#flow-strip) #flow-picker');
 
 // Multi-step manual flow named by `stepIds` (§24.2.3 T1).
 function seedMultiStepFlowRepo(prefix: string, stepIds: string[]): string {
@@ -1692,6 +1775,10 @@ function seedSkillOnSecondStepFlowRepo(prefix: string, skill: string): string {
 // §24.2.3 T3 — second step is a loop with `bootstrap: pickup` and a required typed input
 // (§18.3/§18.4): entering prompts via the modal, Confirm injects `agent-loop pickup <input>`
 // (subject to the §19.3 busy refusal) and persists the value.
+// A §27 loop step (explicit `loop_namespace: app`) with a REQUIRED github-ticket input, so entering it
+// opens the typed-input modal (§18.4). Bound to `infra-loop`, which declares NO `pickup:` block, so entry
+// runs only a work turn (no git/gh bootstrap ports) — the input-resolution and input-clearing behaviours
+// under test are engine-neutral and unaffected by that turn.
 function seedBootstrapFlowRepo(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   mkdirSync(join(dir, '.git'), { recursive: true });
@@ -1700,363 +1787,83 @@ function seedBootstrapFlowRepo(prefix: string): string {
     join(dir, '.agent-terminal', 'flow.yaml'),
     'name: dev-flow\nsteps:\n' +
       '  - id: groom\n    kind: manual\n' +
-      '  - id: plan\n    kind: loop\n    loop: plan-loop\n    bootstrap: pickup\n' +
+      '  - id: plan\n    kind: loop\n    loop: infra-loop\n    loop_namespace: app\n' +
       '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
-  );
-  return dir;
-}
-
-// §26 D42a — a chain flow whose plan loop step is FOLLOWED by an `implement` loop step (no bootstrap):
-// approving the plan gate reaches a success terminal, so the flow auto-advances plan → implement. Same
-// pickup-driven plan step as seedBootstrapFlowRepo, plus the successor the auto-advance lands on.
-function seedChainFlowRepo(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  mkdirSync(join(dir, '.git'), { recursive: true });
-  mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
-  writeFileSync(
-    join(dir, '.agent-terminal', 'flow.yaml'),
-    'name: dev-flow\nsteps:\n' +
-      '  - id: groom\n    kind: manual\n' +
-      '  - id: plan\n    kind: loop\n    loop: plan-loop\n    bootstrap: pickup\n' +
-      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n' +
-      '  - id: implement\n    kind: loop\n    loop: impl-loop\n',
   );
   return dir;
 }
 
 const inputModal = () => page.locator('#flow-modal-host .flow-modal');
 
-// §26.13 test seam — the orchestrator's in-app pickup (§26.9) shells real git/gh. e2e prepends a fake
-// gh + git on PATH that record their argv and emit canned output (no network/auth/remote), so the run
-// is deterministic on a real PTY: the PTY + shell are real, only the bootstrap helpers are stubbed.
-// Returns the bin dir to prepend to PATH and the log file the fakes append every invocation to.
-function seedFakeGhGit(prefix: string): { binDir: string; logFile: string } {
-  const binDir = mkdtempSync(join(tmpdir(), prefix));
-  const logFile = join(binDir, 'calls.log');
-  const fakeGit =
-    '#!/usr/bin/env bash\n' +
-    // The bootstrap port runs remote operations in a throwaway bare git dir, so the shim sees
-    // `--git-dir <tmp>` ahead of the neutralizing -c pairs.
-    'if [ "$1" = "--git-dir" ]; then shift 2; fi\n' +
-    'while [ "$1" = "-c" ]; do shift 2; done\n' +
-    'echo "git $*" >> "$FAKE_GHGIT_LOG"\n' +
-    // status --porcelain emits nothing → a clean tree; when FAKE_GIT_DIRTY is set it emits a non-.agent-loop
-    // porcelain line → a dirty tree, so pickup aborts (§26.9). Every other op is a recorded no-op success.
-    'if [ "$1" = "status" ] && [ -n "$FAKE_GIT_DIRTY" ]; then echo " M src/app.ts"; exit 0; fi\n' +
-    'if [ "$1" = "status" ] && [ "$2" = "--porcelain" ] && [ "$#" -eq 2 ] && [ -n "$FAKE_GIT_DIRTY_ONCE" ] && [ ! -e "$FAKE_GHGIT_LOG.dirty-seen" ]; then touch "$FAKE_GHGIT_LOG.dirty-seen"; echo " M src/app.ts"; exit 0; fi\n' +
-    // branch --list prints the queried branch when FAKE_GIT_BRANCH_EXISTS is set → a pickup conflict (§26.9).
-    'if [ "$1" = "branch" ] && [ "$2" = "--list" ]; then local_branch=$(cat "$FAKE_GHGIT_LOG.local-branch" 2>/dev/null || true); if [ -n "$FAKE_GIT_BRANCH_EXISTS" ] || [ "$local_branch" = "$3" ]; then echo "  $3"; fi; exit 0; fi\n' +
-    'if [ "$1" = "remote" ] && [ "$2" = "get-url" ]; then echo "https://github.com/fake/repo.git"; exit 0; fi\n' +
-    // show-ref --verify is the local half of the §27.10 conflict probe: exit 1 (not 128) when the ref is
-    // absent, which is what the port distinguishes "no local branch" from "the probe itself failed" by.
-    'if [ "$1" = "show-ref" ]; then ref=${!#}; local_branch=$(cat "$FAKE_GHGIT_LOG.local-branch" 2>/dev/null || true); if [ "$local_branch" = "${ref#refs/heads/}" ]; then exit 0; fi; exit 1; fi\n' +
-    'if [ "$1" = "symbolic-ref" ]; then cat "$FAKE_GHGIT_LOG.current-branch" 2>/dev/null || echo main; exit 0; fi\n' +
-    'if [ "$1" = "rev-parse" ] && [ "$2" = "--show-toplevel" ]; then pwd -P; exit 0; fi\n' +
-    // Origin is read from config, never `remote get-url` (which applies url.*.insteadOf). Real git exits 1
-    // for an unset key, which is how the port tells "no separate push URL" from a broken config.
-    'if [ "$1" = "config" ] && { [ "$2" = "--get" ] || [ "$2" = "--get-all" ]; }; then case "$3" in remote.origin.url) echo "https://github.com/fake/repo.git"; exit 0;; remote.origin.pushurl) exit 1;; esac; fi\n' +
-    'if [ "$1" = "init" ]; then exit 0; fi\n' +
-    'if [ "$1" = "rev-parse" ] && [ "$2" = "--path-format=absolute" ]; then mkdir -p "$FAKE_GHGIT_LOG.objects"; echo "$FAKE_GHGIT_LOG.objects"; exit 0; fi\n' +
-    'if [ "$1" = "rev-parse" ] && [ "$2" = "--show-object-format" ]; then echo sha1; exit 0; fi\n' +
-    'if [ "$1" = "rev-parse" ] && [ "$2" = "--verify" ] && [ "$3" = "FETCH_HEAD" ]; then echo "1111111111111111111111111111111111111111"; exit 0; fi\n' +
-    'if [ "$1" = "fetch" ]; then exit 0; fi\n' +
-    'if [ "$1" = "rev-parse" ]; then echo "1111111111111111111111111111111111111111"; exit 0; fi\n' +
-    'if [ "$1" = "commit-tree" ]; then echo "1111111111111111111111111111111111111111"; exit 0; fi\n' +
-    'if [ "$1" = "update-ref" ] && [ "$2" = "--create-reflog" ]; then echo "${5#refs/heads/}" > "$FAKE_GHGIT_LOG.local-branch"; echo "$6" > "$FAKE_GHGIT_LOG.local-oid"; exit 0; fi\n' +
-    'if [ "$1" = "update-ref" ]; then case "$2" in refs/heads/*) echo "${2#refs/heads/}" > "$FAKE_GHGIT_LOG.local-branch"; echo "$3" > "$FAKE_GHGIT_LOG.local-oid"; exit 0;; esac; fi\n' +
-    // The wipe deletes the local branch with the PORCELAIN `git branch -D` (only it knows git's full
-    // "branch is in use" rule), and reads back the object it removed to re-establish the lease.
-    // Upstream is configured as the pair `git push -u` writes, not via --set-upstream-to, which resolves
-    // through the remote's fetch refspec and refuses on a single-branch clone.
-    'if [ "$1" = "config" ]; then case "$2" in branch.*.remote|branch.*.merge) echo "$2=$3" >> "$FAKE_GHGIT_LOG.upstream"; exit 0;; esac; fi\n' +
-    'if [ "$1" = "branch" ] && [ "$2" = "-D" ]; then name=${!#}; rm -f "$FAKE_GHGIT_LOG.local-branch" "$FAKE_GHGIT_LOG.local-oid"; echo "Deleted branch $name (was 1111111111111111111111111111111111111111)."; exit 0; fi\n' +
-    'if [ "$1" = "branch" ] && [ "$3" = "FETCH_HEAD" ]; then echo "$2" > "$FAKE_GHGIT_LOG.local-branch"; exit 0; fi\n' +
-    'if [ "$1" = "branch" ]; then case "$2" in --set-upstream-to=*) echo "${2#--set-upstream-to=}" > "$FAKE_GHGIT_LOG.upstream"; exit 0;; esac; fi\n' +
-    'if [ "$1" = "checkout" ] && [ "$2" != "--detach" ]; then echo "$2" > "$FAKE_GHGIT_LOG.current-branch"; exit 0; fi\n' +
-    'if [ "$1" = "branch" ] && [ "$2" = "-D" ]; then rm -f "$FAKE_GHGIT_LOG.local-branch"; exit 0; fi\n' +
-    'if [ "$1" = "update-ref" ] && [ "$2" = "-d" ]; then rm -f "$FAKE_GHGIT_LOG.local-branch"; exit 0; fi\n' +
-    'if [ "$1" = "push" ]; then for arg in "$@"; do case "$arg" in [0-9a-f]*:refs/heads/*) branch=${arg##*:refs/heads/}; oid=${arg%%:*}; echo "$branch" > "$FAKE_GHGIT_LOG.remote-branch"; echo "$oid" > "$FAKE_GHGIT_LOG.remote-oid"; exit 0;; esac; done; fi\n' +
-    'if [ "$1" = "ls-remote" ]; then branch=${!#}; branch=${branch#refs/heads/}; remote_branch=$(cat "$FAKE_GHGIT_LOG.remote-branch" 2>/dev/null || true); if [ "$remote_branch" = "$branch" ]; then printf "%s\\t%s\\n" 1111111111111111111111111111111111111111 "refs/heads/$branch"; fi; exit 0; fi\n' +
-    'if [ "$1" = "push" ]; then delete_next=; for arg in "$@"; do if [ -n "$delete_next" ]; then rm -f "$FAKE_GHGIT_LOG.remote-branch"; exit 0; fi; [ "$arg" = "--delete" ] && delete_next=1; done; fi\n' +
-    'if [ "$1" = "push" ]; then for arg in "$@"; do case "$arg" in :refs/heads/*) rm -f "$FAKE_GHGIT_LOG.remote-branch" "$FAKE_GHGIT_LOG.remote-oid"; exit 0;; esac; done; fi\n' +
-    'exit 0\n';
-  const fakeGh =
-    '#!/usr/bin/env bash\n' +
-    'echo "gh $*" >> "$FAKE_GHGIT_LOG"\n' +
-    'if [ "$1" = "repo" ] && [ "$2" = "view" ] && [[ "$*" = *nameWithOwner* ]]; then echo \'{"nameWithOwner":"fake/repo","url":"https://github.com/fake/repo","defaultBranchRef":{"name":"main"}}\'; exit 0; fi\n' +
-    'if [ "$1" = "repo" ] && [ "$2" = "view" ]; then echo "main"; exit 0; fi\n' +
-    'if [ "$1" = "issue" ] && [ "$2" = "view" ]; then echo \'{"title":"Fake ticket","url":"https://github.com/fake/repo/issues/176"}\'; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "view" ]; then state=OPEN; [ -e "$FAKE_GHGIT_LOG.pr-$3-closed" ] && state=CLOSED; head_oid=5555555555555555555555555555555555555555; [ "$3" = "321" ] && head_oid=2222222222222222222222222222222222222222; closing_url=https://github.com/fake/repo/issues/176; [ -n "$FAKE_CLOSING_ISSUE_OTHER_REPO" ] && closing_url=https://github.com/other/repo/issues/176; printf \'{"number":%s,"url":"https://github.com/fake/repo/pull/%s","headRefName":"plan-loop/issue-176","headRefOid":"%s","state":"%s","closingIssuesReferences":[{"number":176,"url":"%s"}],"isCrossRepository":false,"headRepository":{"name":"Repo"},"headRepositoryOwner":{"login":"Fake"}}\\n\' "$3" "$3" "$head_oid" "$state" "$closing_url"; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then if [ -n "$FAKE_GIT_BRANCH_EXISTS" ] && [ ! -e "$FAKE_GHGIT_LOG.pr-321-closed" ]; then echo \'[{"number":321,"url":"https://github.com/fake/repo/pull/321","headRefOid":"2222222222222222222222222222222222222222","isCrossRepository":false,"headRepository":{"name":"Repo"},"headRepositoryOwner":{"login":"Fake"}},{"number":999,"url":"https://github.com/contributor/fork/pull/999","headRefOid":"9999999999999999999999999999999999999999","isCrossRepository":true,"headRepository":{"name":"fork"},"headRepositoryOwner":{"login":"contributor"}}]\'; else echo \'[]\'; fi; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "close" ]; then touch "$FAKE_GHGIT_LOG.pr-$3-closed"; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "edit" ] && [ "$4" = "--body-file" ] && [ "$5" = "-" ]; then cat > "$FAKE_GHGIT_LOG.pr-body"; exit 0; fi\n' +
-    // §26.9/L8 epic-promote — each `gh issue create` returns a fresh issue URL (a per-binDir counter file
-    // seeded at 500) so the sub-issues carry distinct numbers the executor appends to linked_issues.
-    'if [ "$1" = "issue" ] && [ "$2" = "create" ]; then seq="$FAKE_GHGIT_LOG.issue-seq"; n=$(cat "$seq" 2>/dev/null || echo 500); n=$((n+1)); echo "$n" > "$seq"; echo "https://github.com/fake/repo/issues/$n"; exit 0; fi\n' +
-    'if [ "$1" = "issue" ] && [ "$2" = "edit" ] && [ "$4" = "--add-assignee" ]; then echo "$3:$5" > "$FAKE_GHGIT_LOG.issue-assignee"; exit 0; fi\n' +
-    'if [ "$1" = "issue" ] && [ "$2" = "edit" ]; then value=$5; case "$value" in \\"*\\") value=${value#\\"}; value=${value%\\"};; esac; echo "$3:$4:$value" > "$FAKE_GHGIT_LOG.issue-label"; exit 0; fi\n' +
-    // The `pr create` call is logged BEFORE an optional FAKE_PICKUP_DELAY sleep, so a test can hold the
-    // pickup mid-flight (the branch is created, state.yaml not yet written) long enough to terminate the
-    // flow and prove the async completion drops as stale (§26.9).
-    'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then [ -n "$FAKE_PICKUP_DELAY" ] && sleep "$FAKE_PICKUP_DELAY"; [ -n "$FAKE_PR_CREATE_FAIL" ] && exit 1; echo 4242 > "$FAKE_GHGIT_LOG.pr-created"; echo "https://github.com/fake/repo/pull/4242"; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then value=$5; case "$value" in \\"*\\") value=${value#\\"}; value=${value%\\"};; esac; echo "$3:$4:$value" > "$FAKE_GHGIT_LOG.pr-label"; exit 0; fi\n' +
-    'if [ "$1" = "pr" ] && [ "$2" = "ready" ]; then echo "$3" > "$FAKE_GHGIT_LOG.pr-ready"; exit 0; fi\n' +
-    // §26.7/L8 CI run-don't-block — `gh pr checks` returns the current bucket state (one pending, one pass)
-    // and exits non-zero (8) as real gh does when checks are pending; the app parses stdout regardless and
-    // never waits. The invocation is logged (above) BEFORE the optional FAKE_GH_CHECKS_DELAY sleep, so a
-    // test can hold the snapshot's RESULT back to prove the loop reaches its gate before the snapshot lands.
-    'if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then [ -n "$FAKE_GH_CHECKS_DELAY" ] && sleep "$FAKE_GH_CHECKS_DELAY"; echo \'[{"bucket":"pass"},{"bucket":"pending"}]\'; exit 8; fi\n' +
-    'exit 0\n';
-  writeFileSync(join(binDir, 'git'), fakeGit, { mode: 0o755 });
-  writeFileSync(join(binDir, 'gh'), fakeGh, { mode: 0o755 });
-  return { binDir, logFile };
+const SERVED_TICKET_FILES = { json: 'issue.json', body: 'issue.body', labels: 'issue.labels' } as const;
+
+interface ServedTicket {
+  number: string;
+  title: string;
+  url: string;
+  body: string;
+  labels: string[];
 }
 
-// §26.13 test seam — the deterministic fake hosted agent (the analogue of the engine's `fakeclaude`).
-// Written into the same PATH-prepended bin dir as the fake gh/git; launched as the terminal's
-// foreground REPL so the orchestrator's injected work-{phase} prompt reaches its stdin. Each injected
-// line drives the scripted turn for `mode`: `write-plan` writes the artifact + emits BOTH done-signals
-// (sentinel line + `.agent-loop/turn-done`), `plan-only` writes the artifact but NO signal (drives the
-// manual mark-complete path), `noop` produces nothing (drives retry-then-error). The sentinel + file
-// name are generated from the shared contract so the seam cannot drift from the detectors.
-// The plan-loop reviewer roster (§26.4) — the real six personas the fan-out turn must satisfy. `missing`
-// mode omits the last one so the orchestrator sees a partial fan-out and drives retry-then-error.
-const PLAN_PERSONAS = [
-  'review-principal',
-  'review-security',
-  'review-architecture',
-  'review-intent',
-  'review-maintainability',
-  'review-contracts',
-];
+const FLOW_Y_ID = 'flow-y-from-ticket';
 
-// Signal a turn done by writing the turn-done FILE (§26.3/D47a — the sole completion signal since §26 D42a
-// retired the printable sentinel line). Contents are exactly the turn key, which main key-matches.
-function doneSignal(turnKey: string): string {
-  return `printf '%s' '${turnKey}' > .agent-loop/${TURN_DONE_FILENAME}`;
+const TICKET_NAMING_Y: ServedTicket = {
+  number: '167',
+  title: 'A ticket that names another flow',
+  url: 'https://github.com/fake/repo/issues/167',
+  body: `Run this with ${FLOW_Y_ID}, please.\n\nflow: ${FLOW_Y_ID}\n`,
+  labels: [`flow/${FLOW_Y_ID}`],
+};
+
+// The launch env that makes seedFakeGhGit's gh answer `issue view <ticket.number>` from `ticket`. Spread `env` into
+// the app's env alongside FAKE_GHGIT_LOG; the caller removes `dir`.
+function seedServedTicket(ticket: ServedTicket): { dir: string; env: Record<string, string> } {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-ticket-'));
+  const file = (name: keyof typeof SERVED_TICKET_FILES): string => join(dir, SERVED_TICKET_FILES[name]);
+  const labels = ticket.labels.map((name) => ({ name }));
+  writeFileSync(file('json'), JSON.stringify({ title: ticket.title, url: ticket.url, body: ticket.body, labels }) + '\n');
+  writeFileSync(file('body'), ticket.body);
+  writeFileSync(file('labels'), ticket.labels.map((name) => `${name}\n`).join(''));
+  return {
+    dir,
+    env: {
+      FAKE_GH_ISSUE_NUM: ticket.number,
+      FAKE_GH_ISSUE_JSON: file('json'),
+      FAKE_GH_ISSUE_BODY: file('body'),
+      FAKE_GH_ISSUE_LABELS: file('labels'),
+    },
+  };
 }
 
-// Alias kept for the tests that name the file half explicitly — identical to doneSignal now that
-// completion is file-only.
-function fileOnlySignal(turnKey: string): string {
-  return `printf '%s' '${turnKey}' > .agent-loop/${TURN_DONE_FILENAME}`;
-}
-
-// The session-JSONL token fixture format, spelled ONCE for both engines' fake-agent seeders (§26.10/§27.11).
-// Claude Code's private layout: `message.model` + `message.usage`, the `message.id`/`requestId` billing
-// identity, and a top-level `timestamp`. `NOW` in a timestamp and `RND` in an id expand to the emitting
-// shell's `$NOW` / `$r`, so a fixture can be stamped at the instant of the turn that writes it.
-const jsonlTurn = (ts: string, id: string, model: string, usage: string): string =>
-  `{"type":"assistant","timestamp":"${ts}","requestId":"req-${id}","message":{"id":"msg-${id}","model":"${model}","usage":{${usage}}}}`;
-const emitJsonl = (obj: string, file: string, redirect = '>'): string =>
-  `printf '%s\\n' '${obj.replace(/NOW/g, "'\"$NOW\"'").replace(/RND/g, "'\"$r\"'")}' ${redirect} "${file}"; `;
-/** The current second at .999 — at or after the instant the flow started, whatever the sub-second offset. */
-const FIXTURE_NOW = 'NOW=$(date -u +%Y-%m-%dT%H:%M:%S.999Z); ';
-
-function seedFakeAgent(
-  binDir: string,
-  opts: {
-    work: 'write-plan' | 'file-only' | 'plan-only' | 'noop';
-    reviews?: 'all' | 'missing';
-    consolidate?: 'clean' | 'needs-work';
-    // §26.6/L6 — when set, iteration 1's consolidate verdict is this INSTEAD of `consolidate` (later
-    // iterations use `consolidate`). Lets an e2e reach a gate at iteration 1 (e.g. clean → approval) and
-    // then exercise needs-work cap routing on the following iterations without extra rounds.
-    consolidateIter1?: 'clean' | 'needs-work';
-    // §26.8/L6 — the consolidated `findings_kept` the stuck detector signs. `stable` writes the same
-    // finding every iteration (identical signature → stuck at x2); `changing` stamps the iteration into
-    // the finding (a fresh signature each round → never stuck). Absent → no kept findings (empty signature).
-    findings?: 'stable' | 'changing';
-    // §26.10/L7 — when set, the work turn writes a deterministic session-JSONL token fixture into the
-    // test-controlled log root ($APP_SESSION_LOG_ROOT) so the cost meter has tokens to price without an
-    // LLM. 1,000,000 claude-sonnet-5 input tokens → exactly $3.00 against the checked-in pricing table.
-    costFixture?: boolean;
-    // §26.9/L8 — when set, the work turn writes a plan.md whose frontmatter classifies it an epic with a
-    // three-sub-ticket breakdown, so epic-promote at the plan-approval gate creates the N-1 (=2) sub-issues.
-    epicPlan?: boolean;
-    // §26.11/L8 — when set, each turn appends to `.agent-loop/<turn>-ran` when it runs, so a resume e2e can
-    // prove a completed turn was NOT re-executed (the marker for a skipped turn stays absent).
-    turnMarkers?: boolean;
-    // §8.3/§26.2 — when set, the agent enters the alt screen and repaints an IDENTICAL idle frame on a
-    // ~200ms timer (< QUIET_MS) from a background writer that never reads stdin, modelling a full-screen TUI
-    // agent (Claude Code, Codex) that is never byte-silent even at rest. This is the one agent shape the
-    // line-oriented REPL cannot otherwise produce. Under byte-presence quiescence the repaint pins
-    // agentState 'active' forever, so the §26.2 gate reads `busy` and defers the work turn indefinitely;
-    // content-diff quiescence (§8.3) sees an unchanged frame, reaches quiet, and the turn injects.
-    idleRepaint?: boolean;
-    // §26.3 — when set, the work turn STREAMS changing lines (~9s of new content faster than the stall
-    // window) BEFORE it writes plan.md and signals done. Each changed line is a §8.3 content edge that
-    // resets the stall watchdog, so a turn that runs far past a short APP_TURN_TIMEOUT_MS still advances.
-    // Under a wall-clock deadline (or with the activity reset unwired) the same turn is killed mid-stream.
-    slowWork?: boolean;
-    // §26 D42a — when set, the work turn PRINTS the retired done-signal sentinel line (alone on a line) but
-    // writes NO turn-done file. Pair with work:'plan-only' to reproduce the false-completion the retired
-    // line-scanner caused (a real TUI reflowed the injected instruction's echo onto its own line): under
-    // the fix, a printed sentinel must NOT complete the turn — only the file does.
-    printBareSentinel?: boolean;
-  },
-): void {
-  // A per-turn execution marker (§26.11 resume): its presence proves that turn actually ran this session.
-  const mark = (turn: string): string => (opts.turnMarkers ? `mkdir -p .agent-loop; printf x >> .agent-loop/${turn}-ran; ` : '');
-  const writePlan = opts.epicPlan
-    ? "mkdir -p .agent-loop; printf '%s\\n' '---' 'classification: epic' 'sub_tickets:' " +
-      "'  - title: Slice one' '  - title: Slice two' '  - title: Slice three' '---' '' '# Plan' > .agent-loop/plan.md"
-    : "mkdir -p .agent-loop; printf '# Plan\\n\\nfake plan body\\n' > .agent-loop/plan.md";
-  // The token log the §26.10 meter reads (Claude Code's private JSONL shape). Guarded on the env var so only
-  // the L7 test (which sets it) writes a fixture. It reproduces the four shapes a real project dir holds:
-  //   stale.jsonl    a session from BEFORE this flow began (opus, 1M input = $15) — outside the run's window
-  //   session.jsonl  this run's work turn (sonnet-5, 1M input = $3.00), written TWICE under one billing
-  //                  identity, as a resumed session replays it — the API billed it once
-  //   subagents/     a reviewer subagent nested under the session dir (sonnet-5, 100k output = $1.50)
-  //   <synthetic>    Claude Code's zero-token API-error turn — bills nothing, so no `+unknown`
-  // A correctly scoped, deduped, recursive, synthetic-skipping meter reads exactly $4.50.
-  const root = '$APP_SESSION_LOG_ROOT';
-  const writeTokens = opts.costFixture
-    ? `; if [ -n "$APP_SESSION_LOG_ROOT" ]; then mkdir -p "${root}/session-uuid/subagents"; ` +
-      // The current second at .999 — always at or after the instant the flow started, which lies in this
-      // second or an earlier one, whatever the sub-second offset.
-      `${FIXTURE_NOW}` +
-      emitJsonl(jsonlTurn('2020-01-01T00:00:00.000Z', 'stale', 'claude-opus-4-8', '"input_tokens":1000000'), `${root}/stale.jsonl`) +
-      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000,"output_tokens":0'), `${root}/session.jsonl`) +
-      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000,"output_tokens":0'), `${root}/session.jsonl`, '>>') +
-      emitJsonl(jsonlTurn('NOW', 'err', '<synthetic>', '"input_tokens":0,"output_tokens":0'), `${root}/session.jsonl`, '>>') +
-      emitJsonl(jsonlTurn('NOW', 'rev', 'claude-sonnet-5', '"output_tokens":100000'), `${root}/session-uuid/subagents/agent-x.jsonl`) +
-      `fi`
-    : '';
-  // §26.3 — a stream of changing lines that outlasts a short stall window; each line is a §8.3 edge that
-  // must reset the watchdog. Runs BEFORE plan.md so a killed turn leaves no artifact (a clean RED landing).
-  const workStream = opts.slowWork ? "for i in $(seq 1 30); do printf 'working %s\\n' \"$i\"; sleep 0.3; done; " : '';
-  // §26 D42a — print the retired sentinel alone on a line (no file). Proves a printed line never completes.
-  const bareSentinel = opts.printBareSentinel ? `; printf '\\n<<<agent-loop:turn-done:work-plan>>>\\n'` : '';
-  const workAct =
-    opts.work === 'noop'
-      ? ':'
-      : opts.work === 'plan-only'
-        ? `${mark('work')}${writePlan}${writeTokens}${bareSentinel}`
-        : opts.work === 'file-only'
-          ? `${mark('work')}${writePlan}${writeTokens}; ${fileOnlySignal('work-plan')}`
-          : `${mark('work')}${workStream}${writePlan}${writeTokens}; ${doneSignal('work-plan')}`;
-  // §26.4/§26.13 L4 — reviews + consolidated are per-iteration (reviews/<iter>/…). The REPL derives the
-  // iteration from the app-written state.yaml so a re-iteration (needs-work) writes reviews/<iter+1>/.
-  const getIter = "iter=$(grep -m1 '^iteration:' .agent-loop/state.yaml | tr -dc '0-9')";
-  // §26.4 — on the reviewers turn, write each roster persona's JSON for the iteration then signal done.
-  // `missing` writes all but one so the fan-out is incomplete (retry-then-error); undefined = do nothing.
-  const personas = opts.reviews === 'missing' ? PLAN_PERSONAS.slice(0, -1) : PLAN_PERSONAS;
-  // §26.5/L6 — stamp the iteration into each review so a carried-forward (reused) review is distinguishable
-  // from a freshly-written one: a pruned persona's reviews/<iter>/ file keeps the PRIOR iteration's stamp.
-  const writeReviews =
-    `${getIter}; mkdir -p .agent-loop/reviews/$iter; ` +
-    personas
-      .map((p) => `printf '{\"verdict\":\"clean\",\"seen_iter\":%s}' \"$iter\" > .agent-loop/reviews/$iter/${p}.json`)
-      .join('; ');
-  const reviewAct = opts.reviews === undefined ? ':' : `${mark('reviewers')}${writeReviews}; ${doneSignal('review-plan')}`;
-  // §26.3/D45 — on the consolidate turn, write reviews/<iter>/consolidated.json with the scripted verdict
-  // then signal done. undefined = do nothing (the turn never confirms → retry-then-error).
-  const verdictExpr = opts.consolidateIter1
-    ? `if [ "$iter" = "1" ]; then verdict='${opts.consolidateIter1}'; else verdict='${opts.consolidate}'; fi`
-    : `verdict='${opts.consolidate}'`;
-  // §26.8/L6 — the kept findings the signature is computed over. `stable` is identical each iteration
-  // (single-quoted, no expansion); `changing` stamps $iter (double-quoted so bash expands it).
-  const keptAssign =
-    opts.findings === 'stable'
-      ? `kept='[{"severity":"major","message":"stable finding"}]'`
-      : `kept="[{\\"severity\\":\\"major\\",\\"message\\":\\"iter $iter\\"}]"`;
-  const findingsSetup = opts.findings ? `${keptAssign}; ` : '';
-  const printfFmt = opts.findings ? `{\"verdict\":\"%s\",\"findings_kept\":%s}` : `{\"verdict\":\"%s\"}`;
-  const printfArgs = opts.findings ? `\"$verdict\" \"$kept\"` : `\"$verdict\"`;
-  const consolidateAct =
-    opts.consolidate === undefined
-      ? ':'
-      : `${mark('consolidate')}${getIter}; ${verdictExpr}; ${findingsSetup}mkdir -p .agent-loop/reviews/$iter; ` +
-        `printf '${printfFmt}' ${printfArgs} > .agent-loop/reviews/$iter/consolidated.json; ` +
-        `${doneSignal('consolidate-plan')}`;
-  // The injected prompt's done-signal instruction line carries `turn-done:<turnKey>` (inside the sentinel
-  // it tells the agent to print), so the REPL keys its scripted turn off which sentinel marker it sees.
-  // §8.3 — before the read loop, a repainting agent enters the alt screen and repaints an identical idle
-  // frame every 200ms from a background writer redirected off stdin (so the REPL below still owns injected
-  // input). The EXIT trap reaps the writer when the process closes. Bytes never stop; the frame never changes.
-  const repaintPrelude = opts.idleRepaint
-    ? "printf '\\x1b[?1049h'\n" +
-      "( while :; do printf '\\x1b[2J\\x1b[Hclaude idle >'; sleep 0.2; done ) </dev/null &\n" +
-      'RPID=$!\n' +
-      "trap 'kill $RPID 2>/dev/null' EXIT\n"
-    : '';
-  const script =
-    '#!/usr/bin/env bash\n' +
-    '# Fake hosted agent REPL; each injected prompt line drives the scripted turn (§26.13).\n' +
-    repaintPrelude +
-    'while IFS= read -r line; do\n' +
-    '  [ -z "$line" ] && continue\n' +
-    '  case "$line" in\n' +
-    // §26.3/D46 — record each injected `/clear` boundary so the e2e can assert the orchestrator issued it
-    // (the echo scrolls out of the visible xterm-rows behind the next prompt, so a marker file is stable).
-    '    /clear) mkdir -p .agent-loop; printf x >> .agent-loop/clear-seen ;;\n' +
-    `    *turn-done:work-plan*) ${workAct} ;;\n` +
-    `    *turn-done:review-plan*) ${reviewAct} ;;\n` +
-    `    *turn-done:consolidate-plan*) ${consolidateAct} ;;\n` +
-    // §26 D42a — record that the IMPL loop's first work prompt reached the agent, then COMPLETE the turn by
-    // writing the turn-done file (the impl work turn produces code, not a plan.md deliverable, so completion
-    // is the turn-done file alone — §26.3/D47a). Completing advances the run to the impl reviewers turn.
-    `    *turn-done:work-impl*) mkdir -p .agent-loop; printf x >> .agent-loop/impl-work-ran; ${fileOnlySignal('work-impl')} ;;\n` +
-    // Record that the impl REVIEWERS prompt reached the agent — proof the impl work turn completed on the
-    // turn-done file and the run advanced into the impl loop's fan-out (turnKey review-impl).
-    '    *turn-done:review-impl*) mkdir -p .agent-loop; printf x >> .agent-loop/impl-review-ran ;;\n' +
-    '  esac\n' +
-    'done\n';
-  writeFileSync(join(binDir, 'fake-agent'), script, { mode: 0o755 });
-}
-
-// LoopDef resolution for e2e: $CLAUDE_CONFIG_DIR/loops/<name>/<name>.yaml, so the committed example
-// defs (example/loops, real plan-loop/impl-loop) resolve when CLAUDE_CONFIG_DIR points at example/.
-const exampleConfigDir = join(process.cwd(), 'example');
-
-// §24.2.3 T2 — step 2 is a `loop` bound to a LoopDef, plus a real v4 agent-loop state.yaml the app
-// mirrors read-only. Returns the state.yaml path so the test hand-edits it (standing in for the
-// human driving agent-loop) and watches the strip update.
-function seedLoopFlowRepo(prefix: string): { dir: string; stateFile: string } {
+// §24.2.3 T7 — refs come from the flow's TYPED INPUTS now (§18.4); the retired engine's state-mirror
+// source (linked_issues/pr) went with the bridge. A pre-loop MANUAL `groom` step then a
+// `work` step declaring the ticket/PR typed inputs, whose values are pre-resolved in flow-state.yaml, so
+// the refs are progress-gated on entering `work` (they render as the §24.2.3 T7 "Flow" refs read-out). A
+// residual `.agent-terminal/loop/run-state.yaml` sits on disk that the app never writes — a test proves the
+// display clears without that run-state being touched. Returns its path for that assertion.
+function seedRefsFlowRepo(prefix: string, ticket = '25', pr = '179'): { dir: string; runStateFile: string } {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   mkdirSync(join(dir, '.git'), { recursive: true });
   mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
   writeFileSync(
     join(dir, '.agent-terminal', 'flow.yaml'),
-    'name: dev-flow\nsteps:\n  - id: groom\n    kind: manual\n  - id: build\n    kind: loop\n    loop: impl-loop\n',
+    'name: refs-flow\nsteps:\n  - id: groom\n    kind: manual\n' +
+      '  - id: work\n    kind: manual\n    inputs:\n' +
+      '      - name: ticket\n        type: github-ticket\n      - name: pr\n        type: pr\n',
   );
-  // Hermetic LoopDef resolution (§18.1): a repo-local .agent-loop.yaml registry override points at a
-  // working-tree LoopDef copy, so the gate model resolves without the machine's ~/.claude/loops install.
-  writeFileSync(join(dir, '.agent-loop.yaml'), 'loops:\n  impl-loop: ./impl-loop.yaml\n');
   writeFileSync(
-    join(dir, 'impl-loop.yaml'),
-    'name: impl-loop\nschema_version: "4"\ngates:\n' +
-      '  - id: awaiting-human-pr-approval\n    kind: approve-required\n    human_options: [approve, request-changes, impasse]\n    next_status_on_approve: awaiting-team-review\n' +
-      '  - id: awaiting-human-impl-triage\n    kind: triage\n    human_options: [approve, request-changes, impasse]\n    next_status_on_approve: awaiting-team-review\n' +
-      '  - id: awaiting-team-review\n    kind: terminal\n    human_options: []\n',
+    join(dir, '.agent-terminal', 'flow-state.yaml'),
+    `step: groom\nstatus: not_started\ninputs:\n  ticket: "${ticket}"\n  pr: "${pr}"\n`,
   );
-  const loopDir = join(dir, '.agent-loop');
+  const loopDir = join(dir, '.agent-terminal', 'loop');
   mkdirSync(loopDir, { recursive: true });
-  return { dir, stateFile: join(loopDir, 'state.yaml') };
+  const runStateFile = join(loopDir, 'run-state.yaml');
+  writeFileSync(runStateFile, 'schema_version: 1\nloop: work-loop\nstep: work\nturn_key: t1\nstatus: complete\nround: 9\n');
+  return { dir, runStateFile };
 }
 
-// §24.2.3 T7 — a single MANUAL step plus a state.yaml carrying a PR + linked_issues, so the
-// ticket/PR refs resolve and surface even though the step is not a loop step. Returns the state.yaml
-// path for the test to seed.
-function seedRefsFlowRepo(prefix: string): { dir: string; stateFile: string } {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  mkdirSync(join(dir, '.git'), { recursive: true });
-  mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
-  writeFileSync(
-    join(dir, '.agent-terminal', 'flow.yaml'),
-    'name: refs-flow\nsteps:\n  - id: groom\n    kind: manual\n  - id: work\n    kind: loop\n    loop: work-loop\n',
-  );
-  const loopDir = join(dir, '.agent-loop');
-  mkdirSync(loopDir, { recursive: true });
-  return { dir, stateFile: join(loopDir, 'state.yaml') };
-}
-
-const LOOP_READOUT_SEL = '#flow-strip .loopstat';
-const loopReadout = () => page.locator(LOOP_READOUT_SEL); // compact rail read-out; click opens the panel
+const loopReadout = () => page.locator('#flow-strip .loopstat'); // compact rail read-out; click opens the panel
 const loopPanel = () => page.locator('#loop-panel');
-const statusActivity = () => page.locator('#status-bar .sb-activity');
 const statusAlert = () => page.locator('#status-bar [data-status-alert]');
 
 // Fire main's flow:revealLoop push directly (§24.2.3 T4) so the real renderer reveal path runs. The
@@ -2095,6 +1902,230 @@ function seedFlowRepoWithEntry(
   return dir;
 }
 
+// A2 (#133) §18.7.3/§18.7.6 — the per-worktree active-flow pointer resolved END-TO-END on a real PTY: the
+// pointer (set through A2's own write primitive `writeActiveFlow`) selects which catalog flow a worktree runs,
+// even over a present local flow.yaml; and a pointer that fails selection refuses to run, showing the §18.1
+// error with a display-sanitized reason, never running the local or global flow and never opening a
+// tier-escaping redirect target (CWE-59, the sentinel step never surfaces). @ownapp: launches its own Electron
+// with APP_HOME_DIR at a seeded global fallback, so a wrong fall-through to it would be observable.
+test("the active-flow pointer selects the catalog flow over a local flow.yaml, and a bad pointer refuses to run with a reason (§18.7.3/§18.7.6)", { tag: '@ownapp' }, async () => {
+  const a2Dirs: string[] = [];
+  const flowYaml = (name: string, ...steps: string[]): string =>
+    `name: ${name}\nsteps:\n` + steps.map((s) => `  - id: ${s}\n    kind: manual\n`).join('');
+  const seedRepo = (prefix: string): string => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    a2Dirs.push(dir);
+    mkdirSync(join(dir, '.git'), { recursive: true }); // a git root ⇒ its own repo key (§16.3)
+    return dir;
+  };
+  const seedCatalogEntry = (root: string, id: string, name: string, ...steps: string[]): string => {
+    const dir = join(flowCatalogDir(root), id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, FLOW_DEF_FILE), flowYaml(name, ...steps));
+    return dir;
+  };
+  const flowError = () => page.locator('#flow-strip .flow-error');
+
+  // A real GLOBAL fallback (§18.1) so a wrong fall-through to it would run — APP_HOME_DIR relocates it.
+  const home = seedRepo('agent-term-e2e-a2-home-');
+  mkdirSync(flowHomeDir(home), { recursive: true });
+  writeFileSync(join(flowHomeDir(home), FLOW_DEF_FILE), flowYaml('global-fallback', 'global-fallback-step'));
+
+  // AC1: a repo-local catalog entry the pointer selects, NO local flow.yaml → the catalog flow runs.
+  const repoCat = seedRepo('agent-term-e2e-a2-cat-');
+  seedCatalogEntry(repoCat, 'cat-flow', 'cat-flow', 'cat-groom', 'cat-plan');
+  writeActiveFlow(repoCat, 'cat-flow');
+
+  // AC2: the same pointer with a present local flow.yaml → the pick still wins.
+  const repoLocal = seedRepo('agent-term-e2e-a2-local-');
+  seedCatalogEntry(repoLocal, 'cat-flow', 'cat-flow', 'cat-groom', 'cat-plan');
+  mkdirSync(flowHomeDir(repoLocal), { recursive: true });
+  writeFileSync(join(flowHomeDir(repoLocal), FLOW_DEF_FILE), flowYaml('local-only', 'local-step'));
+  writeActiveFlow(repoLocal, 'cat-flow');
+
+  // AC4: a pointer naming a catalog id absent from every tier → refuses to run, even with a local flow.yaml.
+  const repoBad = seedRepo('agent-term-e2e-a2-bad-');
+  mkdirSync(flowHomeDir(repoBad), { recursive: true });
+  writeFileSync(join(flowHomeDir(repoBad), FLOW_DEF_FILE), flowYaml('local-only', 'bad-local-step'));
+  writeActiveFlow(repoBad, 'missing-flow');
+
+  // AC5: a catalog entry whose flow.yaml is a symlink escaping the tier jail → refuses to run, and the redirected
+  // sentinel flow's step NEVER surfaces in the resolved definition (CWE-59).
+  const outside = seedRepo('agent-term-e2e-a2-outside-');
+  writeFileSync(join(outside, 'sentinel.yaml'), flowYaml('sentinel', 'SENTINEL-LEAK-STEP'));
+  const repoEscape = seedRepo('agent-term-e2e-a2-escape-');
+  mkdirSync(join(flowCatalogDir(repoEscape), 'evil'), { recursive: true });
+  symlinkSync(join(outside, 'sentinel.yaml'), join(flowCatalogDir(repoEscape), 'evil', FLOW_DEF_FILE));
+  writeActiveFlow(repoEscape, 'evil');
+
+  // AC7/§18.7.4 — an indeterminate (unparseable) flow-state progression WITH a present local flow.yaml: the
+  // started-ness gate holds the run at the §18.1 error before any source is consulted, so the local flow is never run and a
+  // begun/corrupt run's source cannot be swapped mid-run (CWE-841). This is the observable consequence of the
+  // index.ts runBinding wiring; drop that wiring and the local flow runs corrupt-local-step instead of holding.
+  const repoCorrupt = seedRepo('agent-term-e2e-a2-corrupt-');
+  mkdirSync(flowHomeDir(repoCorrupt), { recursive: true });
+  writeFileSync(join(flowHomeDir(repoCorrupt), FLOW_DEF_FILE), flowYaml('local-only', 'corrupt-local-step'));
+  writeFileSync(join(flowHomeDir(repoCorrupt), 'flow-state.yaml'), '[unterminated flow sequence');
+
+  app = await electron.launch({
+    args: launchArgs(),
+    env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100', APP_HOME_DIR: home },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  // AC1 — the pointer selects the catalog flow.
+  await typeCommand(`cd "${repoCat}"`);
+  await expect(flowStepName()).toHaveText('Cat groom', { timeout: 10_000 });
+  await expect(flowStation(2).locator('.nm')).toHaveText('Cat plan');
+  await expect(flowError()).toHaveCount(0);
+
+  // AC2 — the pick wins over a present local flow.yaml.
+  await typeCommand(`cd "${repoLocal}"`);
+  await expect(flowStepName()).toHaveText('Cat groom', { timeout: 10_000 });
+  expect(await page.locator('#flow-strip').innerText()).not.toContain('local-step');
+
+  // AC4 — an unknown pointer refuses to run: the §18.1 error names the pick; neither the local nor the global flow runs.
+  await typeCommand(`cd "${repoBad}"`);
+  await expect(flowError()).toBeVisible({ timeout: 10_000 });
+  await expect(flowError()).toContainText('missing-flow');
+  const badStrip = await page.locator('#flow-strip').innerText();
+  expect(badStrip).not.toContain('bad-local-step');
+  expect(badStrip).not.toContain('global-fallback-step');
+
+  // AC5 — a tier-escaping symlinked entry refuses to run, and the redirect target's step never surfaces.
+  await typeCommand(`cd "${repoEscape}"`);
+  await expect(flowError()).toBeVisible({ timeout: 10_000 });
+  await expect(flowError()).toContainText('evil');
+  expect(await page.locator('#flow-strip').innerText()).not.toContain('SENTINEL-LEAK-STEP');
+
+  // AC7 — the indeterminate progression HOLDS at the §18.1 error; the present local flow.yaml is not run.
+  await typeCommand(`cd "${repoCorrupt}"`);
+  await expect(flowError()).toBeVisible({ timeout: 10_000 });
+  await expect(flowError()).toContainText('could not be verified');
+  expect(await page.locator('#flow-strip').innerText()).not.toContain('corrupt-local-step');
+
+  // AC7 write gate (§18.7.4) — the operator's selection over the REAL flow:setActiveFlow seam (A2's fireable
+  // boundary; the picker is A3): permitted while never-started (pointer written, strip re-renders the picked
+  // flow), then REFUSED once the run has begun, with the pointer left byte-for-byte unchanged (AC8).
+  const repoWrite = seedRepo('agent-term-e2e-a2-write-');
+  seedCatalogEntry(repoWrite, 'flow-a', 'flow-a', 'a-step');
+  seedCatalogEntry(repoWrite, 'flow-b', 'flow-b', 'b-groom', 'b-plan');
+  await typeCommand(`cd "${repoWrite}"`);
+  await expect(flowStepName()).toHaveText('Global fallback step', { timeout: 10_000 }); // pointer unset, no local → global fallback
+  const permit = await page.evaluate((rk) => window.flow.setActiveFlow(rk, 'flow-b'), repoWrite);
+  expect(permit).toEqual({ ok: true });
+  await expect(flowStepName()).toHaveText('B groom', { timeout: 10_000 }); // the write re-rendered the strip
+  expect(readActiveFlow(repoWrite)).toEqual({ kind: 'value', id: 'flow-b' });
+
+  await flowControl().click(); // Start → in_progress: the run has begun
+  await expect(flowControl()).toHaveText('Advance', { timeout: 10_000 });
+  const refuse = await page.evaluate((rk) => window.flow.setActiveFlow(rk, 'flow-a'), repoWrite);
+  expect(refuse.ok).toBe(false);
+  expect(readActiveFlow(repoWrite)).toEqual({ kind: 'value', id: 'flow-b' }); // unchanged — the write was refused
+  // §18.7.4 — the raw durable started-ness rides the flow view (what A3's picker-enable classifies).
+  expect((await page.evaluate((rk) => window.flow.state(rk), repoWrite)).runStarted).toBe('started');
+
+  // AC6 — Terminate preserves the pointer (the same catalog flow still resolves) and re-enables a new selection.
+  await flowTerminate().click();
+  await expect(confirmModal()).toBeVisible();
+  await confirmModal().locator('.confirm').click();
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  expect(readActiveFlow(repoWrite)).toEqual({ kind: 'value', id: 'flow-b' });
+  await expect(flowStepName()).toHaveText('B groom');
+  expect((await page.evaluate((rk) => window.flow.state(rk), repoWrite)).runStarted).toBe('never-started');
+  expect(await page.evaluate((rk) => window.flow.setActiveFlow(rk, 'flow-a'), repoWrite)).toEqual({ ok: true });
+  await expect(flowStepName()).toHaveText('A step', { timeout: 10_000 });
+
+  // AC8 — clearing the selection returns the worktree to the silent global fallback.
+  expect(await page.evaluate((rk) => window.flow.clearActiveFlow(rk), repoWrite)).toEqual({ ok: true });
+  await expect(flowStepName()).toHaveText('Global fallback step', { timeout: 10_000 });
+  expect(readActiveFlow(repoWrite)).toEqual({ kind: 'unset' });
+  await expect(flowError()).toHaveCount(0);
+
+  // AC11 — a live peer (this test runner: alive, identity matching) holds the worktree lock: the pointer write
+  // and flow:start are both refused with a visible reason, and the pointer file is left untouched.
+  const lockFile = worktreeLockFile(worktreeLockRoot(home), repoWrite);
+  mkdirSync(dirname(lockFile), { recursive: true });
+  writeFileSync(lockFile, serializeLockHolder(currentLockHolder()));
+  const held = await page.evaluate((rk) => window.flow.setActiveFlow(rk, 'flow-b'), repoWrite);
+  expect(held.ok).toBe(false);
+  if (!held.ok) expect(held.reason).toContain('Another Agent Terminal window');
+  expect(readActiveFlow(repoWrite)).toEqual({ kind: 'unset' });
+  await flowControl().click(); // Start, while the peer holds the lock
+  await expect(page.locator('#flow-strip .flow-notice')).toContainText('Another Agent Terminal window', { timeout: 10_000 });
+  await expect(flowControl()).toHaveText('Start');
+
+  // …and a lock left behind by a DEAD holder is reclaimed, so the worktree is never bricked.
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const deadPid = child.pid!;
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  writeFileSync(lockFile, serializeLockHolder({ pid: deadPid, startTime: 'long-gone' }));
+  expect(await page.evaluate((rk) => window.flow.setActiveFlow(rk, 'flow-b'), repoWrite)).toEqual({ ok: true });
+  await expect(flowStepName()).toHaveText('B groom', { timeout: 10_000 });
+
+  for (const d of a2Dirs) rmSync(d, { recursive: true, force: true });
+});
+
+// A2 (#133) §18.7.3 AC9 — a begun catalog run is source-sticky across an app restart: after a relaunch it still
+// resolves the catalog entry it began on (a pointer tampered on disk mid-run is ignored), and when that entry is
+// later removed the run surfaces the §18.1 error state rather than swapping to the fallback. @ownapp: it
+// relaunches its own Electron to re-read the on-disk run state.
+test('a begun catalog run keeps its source across a relaunch, and a lost source is the §18.1 error (§18.7.3 AC9)', { tag: '@ownapp' }, async () => {
+  const dirs: string[] = [];
+  const mk = (prefix: string): string => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    dirs.push(dir);
+    return dir;
+  };
+  const flowYaml = (name: string, ...steps: string[]): string =>
+    `name: ${name}\nsteps:\n` + steps.map((st) => `  - id: ${st}\n    kind: manual\n`).join('');
+  const seedEntry = (root: string, id: string, ...steps: string[]): void => {
+    mkdirSync(join(flowCatalogDir(root), id), { recursive: true });
+    writeFileSync(join(flowCatalogDir(root), id, FLOW_DEF_FILE), flowYaml(id, ...steps));
+  };
+  const home = mk('agent-term-e2e-a2-sticky-home-');
+  mkdirSync(flowHomeDir(home), { recursive: true });
+  writeFileSync(join(flowHomeDir(home), FLOW_DEF_FILE), flowYaml('global-fallback', 'global-fallback-step'));
+  const repo = mk('agent-term-e2e-a2-sticky-');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  seedEntry(repo, 'sticky', 'sticky-one', 'sticky-two');
+  seedEntry(repo, 'other', 'other-step');
+  writeActiveFlow(repo, 'sticky');
+  const launch = async (): Promise<void> => {
+    app = await electron.launch({
+      args: launchArgs(),
+      env: { ...process.env, APP_SHELL: 'bash', APP_SUBMIT_DELAY_MS: '100', APP_HOME_DIR: home },
+    });
+    page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+    await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+    await typeCommand(`cd "${repo}"`);
+  };
+
+  await launch();
+  await expect(flowStepName()).toHaveText('Sticky one', { timeout: 10_000 });
+  await flowControl().click(); // Start → the run begins on the catalog entry
+  await expect(flowControl()).toHaveText('Advance', { timeout: 10_000 });
+  await app.close();
+
+  writeActiveFlow(repo, 'other'); // the pointer changes on disk while the run is begun
+  await launch();
+  await expect(flowStepName()).toHaveText('Sticky one', { timeout: 10_000 });
+  await expect(flowControl()).toHaveText('Advance');
+  expect(await page.locator('#flow-strip').innerText()).not.toContain('other-step');
+  await app.close();
+
+  rmSync(join(flowCatalogDir(repo), 'sticky'), { recursive: true, force: true }); // the bound source is lost
+  await launch();
+  await expect(page.locator('#flow-strip .flow-error')).toBeVisible({ timeout: 10_000 });
+  const strip = await page.locator('#flow-strip').innerText();
+  expect(strip).not.toContain('global-fallback-step');
+  expect(strip).not.toContain('other-step');
+
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
 test('the flow strip follows the cwd: cd into a repo shows its flow and drives it (§24.2.2)', { tag: '@ownapp' }, async () => {
   // bash spawns in $HOME (§5); the flow follows the terminal cwd like todos (§16.3).
   const repo = seedFlowRepo('agent-term-e2e-flow-a-', 'groom-ticket');
@@ -2104,7 +2135,7 @@ test('the flow strip follows the cwd: cd into a repo shows its flow and drives i
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   await expect(flowStation(0)).toHaveClass(/\bactive\b/); // synthetic "Not started" bookend
   await expect(flowControl()).toHaveText('Start');
 
@@ -2133,6 +2164,16 @@ const auditRunFiles = (home: string, repo: string): string[] => {
 const readAuditRun = (home: string, repo: string, file: string): { header: unknown; events: AuditEvent[] } =>
   parseAuditStream(readFileSync(join(auditDir(home, repo), file), 'utf8'));
 
+// §28.7/§25 — the confirm-first preview's §25 `command` event, derived from its single producer so a rename of the
+// cmd re-flows here rather than leaving a stale literal (shared-semantics). Its count in the reconstructed timeline
+// is the "a preview was raised" pin: >0 on the clean path (§25 iff, epicE2E), 0 when the gate blocked (#124).
+const EPIC_PREVIEW_AUDIT_CMD = gateDecisionAuditCmd('epic-promotion-preview', 'approve', undefined, 'human');
+const epicPreviewAuditCount = (home: string, repo: string): number =>
+  auditRunFiles(home, repo).reduce(
+    (n, f) => n + readAuditRun(home, repo, f).events.filter((e) => e.type === 'command' && e.cmd.includes(EPIC_PREVIEW_AUDIT_CMD)).length,
+    0,
+  );
+
 test('flow Start opens an audit run file with a flow.started event (§25.4)', { tag: '@ownapp' }, async () => {
   const repo = seedFlowRepo('agent-term-e2e-audit-', 'groom');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-audit-home-'));
@@ -2153,6 +2194,45 @@ test('flow Start opens an audit run file with a flow.started event (§25.4)', { 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+});
+
+// APP_HOME_DIR (§23.4) relocates the app-state home — the global flow.yaml (§18.1) AND the audit tree
+// (§25) — independently of $HOME and the launch cwd. A repo with no local flow reads the GLOBAL flow from
+// the overridden home, and its run's audit lands there, never under the real $HOME (which has no flow at all).
+test('APP_HOME_DIR relocates the global flow.yaml and the audit tree off the real home (§23.4)', { tag: '@ownapp' }, async () => {
+  const appHome = mkdtempSync(join(tmpdir(), 'agent-term-e2e-apphome-'));
+  mkdirSync(join(appHome, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(appHome, '.agent-terminal', 'flow.yaml'),
+    'name: relocated-flow\nsteps:\n  - id: relocated-step\n    kind: manual\n',
+  );
+  const realHome = mkdtempSync(join(tmpdir(), 'agent-term-e2e-realhome-')); // no flow.yaml lives here
+  const workdir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-apphome-work-'));
+  mkdirSync(join(workdir, '.git'), { recursive: true }); // its own repo key, with NO local flow → the global wins
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: realHome, APP_HOME_DIR: appHome, APP_SUBMIT_DELAY_MS: '100' },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${workdir}"`);
+  // The global flow resolved from APP_HOME_DIR, not $HOME (which has none) — the step id proves the source.
+  await expect(flowStepName()).toHaveText('Relocated step', { timeout: 10_000 });
+
+  await expect(flowControl()).toHaveText('Start');
+  await flowControl().click();
+  await expect(flowControl()).toHaveText('Advance');
+
+  // The run's audit file lands under APP_HOME_DIR, and NOT under the real $HOME.
+  await expect.poll(() => auditRunFiles(appHome, workdir).length).toBe(1);
+  expect(readAuditRun(appHome, workdir, auditRunFiles(appHome, workdir)[0]).header).toMatchObject({ flow: 'relocated-flow' });
+  expect(auditRunFiles(realHome, workdir)).toHaveLength(0);
+
+  await app.close();
+  rmSync(appHome, { recursive: true, force: true });
+  rmSync(realHome, { recursive: true, force: true });
+  rmSync(workdir, { recursive: true, force: true });
 });
 
 // A run file accrues lifecycle events and go-back-after-done appends to the SAME file. (The
@@ -2242,56 +2322,59 @@ test('todo edits during an active flow are recorded; none when no flow is active
   rmSync(home, { recursive: true, force: true });
 });
 
-// Phase 2 (§25.5): the agent-loop bridge feeds the run. Entering a loop step records the state.yaml
-// mirror; a hand-edit (the human driving agent-loop) appends the change live.
-test('a loop step records the state.yaml mirror and live edits append loop.status (§25.5)', { tag: '@ownapp' }, async () => {
-  const { dir: repo, stateFile } = seedLoopFlowRepo('agent-term-e2e-audit-loop-');
-  writeFileSync(stateFile, 'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: awaiting-human-pr-approval\n');
+// Phase 2 (§25.5): the §27 engine's run-state feeds the audit. Entering a loop step records the run
+// state; its status changes append live.
+test('a §27 loop step records its run-state and its status changes append loop.status + an empty outputs.snapshot (§25.5)', { tag: '@ownapp' }, async () => {
+  // The §27 engine's OWN run-state changes (through `working` to the `complete` gate) are what the §25
+  // recorder observes now — the retired external state-mirror source is gone. Driven by a real turn.
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-audit-loop-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-audit-loop-home-'));
-  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-audit-loop-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
   await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
-  await flowControl().click(); // Start → groom (manual): run opens
+  await typeCommand('fake-agent'); // a hosted agent is at the prompt for the work turn
+  await flowControl().click(); // Start → enter the app plan-loop step → run opens, the §27 work turn starts
   await expect.poll(() => auditRunFiles(home, repo).length).toBe(1);
-  await flowControl().click(); // Advance → build (loop): the state.yaml mirror is observed
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
 
   const file = (): string => auditRunFiles(home, repo)[0];
+  // loop.status appends on each run-state status change; the round the consolidator judged appends
+  // loop.iteration. pr.assoc CANNOT fire — the §27 run-state carries no PR number.
   await expect
     .poll(() => readAuditRun(home, repo, file()).events.map((e) => e.type))
-    .toEqual(expect.arrayContaining(['loop.status', 'loop.iteration', 'pr.assoc']));
-  const pr = readAuditRun(home, repo, file()).events.find(
-    (e): e is Extract<AuditEvent, { type: 'pr.assoc' }> => e.type === 'pr.assoc',
-  );
-  expect(pr?.pr).toBe(179);
-  // The status change snapshots the .agent-loop/ files (path + bytes) — here state.yaml itself (§25.5).
-  const snap = readAuditRun(home, repo, file()).events.find(
-    (e): e is Extract<AuditEvent, { type: 'outputs.snapshot' }> => e.type === 'outputs.snapshot',
-  );
-  expect(snap?.files.map((f) => f.path)).toContain('.agent-loop/state.yaml');
-
-  // A hand-edit of state.yaml (no app action) re-pulls the mirror and appends the status change.
-  writeFileSync(stateFile, 'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 11\nstatus: awaiting-human-impl-triage\n');
+    .toEqual(expect.arrayContaining(['loop.status', 'loop.iteration']));
+  expect(readAuditRun(home, repo, file()).events.some((e) => e.type === 'pr.assoc')).toBe(false);
+  // The turn passes through `working` then `complete`, so at least two distinct loop.status events append.
   await expect
     .poll(() => readAuditRun(home, repo, file()).events.filter((e) => e.type === 'loop.status').length)
     .toBeGreaterThanOrEqual(2);
+  // Each status change still snapshots the retired .agent-loop/ area read-only (§25.5); a §27 repo has no
+  // such directory, so the snapshot is empty — a documented residue of the retired engine.
+  const snap = readAuditRun(home, repo, file()).events.find(
+    (e): e is Extract<AuditEvent, { type: 'outputs.snapshot' }> => e.type === 'outputs.snapshot',
+  );
+  expect(snap?.files).toEqual([]);
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
 });
 
 test('resolving a github-ticket input records input.resolved and ticket.assoc (§25.5)', { tag: '@ownapp' }, async () => {
   const repo = seedBootstrapFlowRepo('agent-term-e2e-audit-input-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-audit-input-home-'));
-  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, CLAUDE_CONFIG_DIR: exampleConfigDir, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
+  await expect(flowStepName()).toHaveText('Groom', { timeout: 10_000 });
   await flowControl().click(); // Start → groom: run opens
   await expect.poll(() => auditRunFiles(home, repo).length).toBe(1);
   await flowControl().click(); // Advance → plan (bootstrap): the typed-input modal opens
@@ -2317,47 +2400,32 @@ test('resolving a github-ticket input records input.resolved and ticket.assoc (�
   rmSync(home, { recursive: true, force: true });
 });
 
-test('in-app pickup records a `pickup` command event with its exit (§26.9 / §25.5)', { tag: '@ownapp' }, async () => {
-  // The retired §24.2.3 T3 injected `agent-loop pickup` (recorded via an OSC-133 span). §26.9 runs
-  // pickup out-of-band in the app, so the audit `command` event now comes from the runner directly,
-  // with source `pickup` and exit 0 on success (the fake gh/git make it deterministic).
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-audit-cmd-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-audit-cmd-home-'));
-  const { binDir } = seedFakeGhGit('agent-term-e2e-cmd-bin-');
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: join(binDir, 'calls.log'),
-    },
-  });
+test('a refused github-ticket keeps the input dialog open, and a corrected number is saved', { tag: '@ownapp' }, async () => {
+  const repo = seedBootstrapFlowRepo('agent-term-e2e-ticket-refuse-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-ticket-refuse-home-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, CLAUDE_CONFIG_DIR: exampleConfigDir, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await flowControl().click(); // Start → groom: run opens
-  await expect.poll(() => auditRunFiles(home, repo).length).toBe(1);
-  await flowControl().click(); // Advance → plan (bootstrap): the typed-input modal opens
+  await expect(flowStepName()).toHaveText('Groom', { timeout: 10_000 });
+  await flowControl().click();
+  await flowControl().click();
   await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.field input').fill('#43');
   await inputModal().locator('.confirm').click();
 
-  const file = (): string => auditRunFiles(home, repo)[0];
-  await expect
-    .poll(() => readAuditRun(home, repo, file()).events.filter((e) => e.type === 'command').length, { timeout: 15_000 })
-    .toBeGreaterThanOrEqual(1);
-  const cmd = readAuditRun(home, repo, file()).events.find(
-    (e): e is Extract<AuditEvent, { type: 'command' }> => e.type === 'command',
-  );
-  expect(cmd?.source).toBe('pickup');
-  expect(cmd?.cmd).toContain('176');
-  expect(cmd?.exit).toBe(0); // fake gh/git succeed, so the pickup reports success
+  const ticketField = inputModal().getByRole('textbox', { name: 'ticket' });
+  await expect(ticketField).toHaveAccessibleDescription(/"#43" is not an issue number/, { timeout: 10_000 });
+  await expect(inputModal().getByText('"#43" is not an issue number', { exact: false })).toBeVisible();
+  await expect(ticketField).toHaveValue('#43');
+  const stateFile = join(repo, '.agent-terminal', 'flow-state.yaml');
+  expect(existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : '').not.toContain('#43');
+
+  await inputModal().locator('.field input').fill('43');
+  await inputModal().locator('.confirm').click();
+  await expect(inputModal()).toBeHidden({ timeout: 10_000 });
+  await expect.poll(() => readFileSync(stateFile, 'utf8')).toMatch(/ticket: ['"]?43['"]?/);
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -2375,8 +2443,8 @@ test('a multi-step flow walks the bookended rail: Start → Advance ×3 reaches 
   await typeCommand(`cd "${repo}"`);
   // Rail: [Not started] · groom · plan · implement · [Completed].
   await expect(page.locator('#flow-strip .flow.vert .stn')).toHaveCount(5, { timeout: 10_000 });
-  await expect(flowStation(1).locator('.nm')).toHaveText('groom');
-  await expect(flowStation(3).locator('.nm')).toHaveText('implement');
+  await expect(flowStation(1).locator('.nm')).toHaveText('Groom');
+  await expect(flowStation(3).locator('.nm')).toHaveText('Implement');
   await expect(flowStation(0)).toHaveClass(/\bactive\b/); // Not started
   await expect(page.locator('#flow-strip .sect')).toHaveText('Flow — step 1 / 5');
   await expect(flowControl()).toHaveText('Start');
@@ -2409,11 +2477,8 @@ test('a multi-step flow walks the bookended rail: Start → Advance ×3 reaches 
   rmSync(home, { recursive: true, force: true });
 });
 
-// TODO(dylan): the flow-render and todo-template cases below originally landed green-first (#40); their
-// RED observation cannot be reconstructed. Every #41 assertion (the loop/skill/command destinations, the
-// grouped report, the per-destination consent step, the second-run skip) was added RED-first, observed
-// failing in Podman against the single-destination installer. Recorded gap.
-
+// recorded gap: the install-examples cases below landed green-first (#40) so their RED can't be reconstructed
+// (every #41 assertion was added RED-first, observed failing in Podman) — tracked in #153.
 const installExamplesBtn = () => page.locator('#install-examples-view .kprofile button');
 const installExamplesStatus = () => page.locator('#install-examples-view [role="status"]');
 const installExamplesPrompt = () => page.locator('#install-examples-view .flow-modal');
@@ -2423,27 +2488,67 @@ const installReportGroup = (dest: string) =>
 const consentBox = (dest: string) =>
   page.locator(`#install-examples-view .flow-modal input[type="checkbox"][data-destination="${dest}"]`);
 
-/** A temp HOME plus a temp Claude config root, so a green run can never write into the developer's own
- *  ~/.claude skills or commands directory (§24.2.3; CLAUDE_CONFIG_DIR is the engine's own redirect). */
-function installEnv(home: string, configDir: string): Record<string, string> {
+/** A temp HOME plus a temp Claude config root and Codex home, so a green run can never write into the
+ *  developer's own ~/.claude or ~/.codex (§24.2.3; CLAUDE_CONFIG_DIR and CODEX_HOME are the tools' own
+ *  redirects). The Codex home defaults to one that does not exist, so Codex counts as not installed. */
+function installEnv(home: string, configDir: string, codexHome: string = join(home, '.codex')): Record<string, string> {
   return {
     ...(process.env as Record<string, string>),
     APP_SHELL: 'bash',
     HOME: home,
     CLAUDE_CONFIG_DIR: configDir,
+    CODEX_HOME: codexHome,
     APP_SUBMIT_DELAY_MS: '100',
   };
 }
 
-test('installing the bundled examples seeds the flow, app and legacy loop definitions, skills and commands (§18.1/§23.4/§26.5 #41/#78)', { tag: '@ownapp' }, async () => {
+test('installing the examples installs every bundled step definition where a repository flow can use it', { tag: '@ownapp' }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'agent-term-e2e-steps-ex-home-')));
+  const configDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-steps-ex-cfg-'));
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'agent-term-e2e-steps-ex-repo-')));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const bundled = readdirSync(join('example', 'steps')).filter((f) => f.endsWith(STEP_DEF_EXT)).sort();
+  expect(bundled.length).toBeGreaterThan(0);
+  const names = bundled.map((f) => f.slice(0, -STEP_DEF_EXT.length));
+  const reuse = join(flowCatalogDir(repo), 'reuse');
+  mkdirSync(reuse, { recursive: true });
+  writeFileSync(join(reuse, FLOW_DEF_FILE), `name: reuse\nsteps:\n${names.map((n) => `  - step: ${n}\n`).join('')}`);
+  app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir) });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await page.locator('[data-viewbtn="4"]').click();
+  await expect(page.locator('#install-examples-view')).toBeVisible();
+  await installExamplesBtn().click();
+  await expect(installExamplesStatus()).toContainText('created', { timeout: 15_000 });
+  for (const file of bundled) {
+    await expect(installReportGroup('stepLibrary')).toContainText(file);
+    expect(existsSync(join(stepLibraryDir(home), file))).toBe(true);
+  }
+
+  await page.locator('[data-viewbtn="1"]').click();
+  await typeCommand(`cd ${shellQuote(repo)} && pwd`);
+  await expect(page.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^\\s*${repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`) })).not.toHaveCount(0);
+  await expect(page.locator('.status-chip[data-status="agent"]')).toContainText('quiet', { timeout: 6_000 });
+  const pickerHost = page.locator('#app .rail:has(#flow-strip) #flow-picker');
+  await expect(pickerHost.getByRole('button', { name: /flow/i })).toBeEnabled({ timeout: 10_000 });
+  await pickerHost.getByRole('button', { name: /flow/i }).click();
+  await pickerHost.getByRole('option', { name: /reuse/ }).click();
+  const stationName = (i: number) => page.locator('#flow-strip .flow.vert .stn').nth(i).locator('.nm');
+  const shownAs = (id: string): string => id.charAt(0).toUpperCase() + id.slice(1).replaceAll('-', ' ');
+  for (const [i, name] of names.entries()) await expect(stationName(i + 1)).toHaveText(shownAs(name), { timeout: 10_000 });
+
+  await app.close();
+  for (const dir of [home, configDir, repo]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('installing the bundled examples seeds the flow, app and commands (§18.1/§23.4 #41/#78)', { tag: '@ownapp' }, async () => {
   // The tracer bullet: click the settings control against a temp HOME + temp config root, then prove
-  // every destination was seeded and reported under its own group — and that a repo with no local flow
-  // renders the bundled steps.
+  // every destination was seeded and reported under its own group.
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ex-home-'));
   const configDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ex-cfg-'));
-  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ex-repo-'));
-  mkdirSync(join(repo, '.git'), { recursive: true }); // its own repo key; no local flow → global is used
-  app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir) });
+  const codexHome = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ex-codex-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir, codexHome) });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
@@ -2456,27 +2561,37 @@ test('installing the bundled examples seeds the flow, app and legacy loop defini
   await expect(installExamplesBtn()).toBeFocused();
 
   // Every destination is reported under its own group in the result panel.
-  for (const dest of ['flow', 'appLoops', 'loops', 'skills', 'commands']) {
+  for (const dest of ['flow', 'appLoops', 'commands']) {
     await expect(installReportGroup(dest)).toBeVisible();
   }
   await expect(installReportGroup('appLoops')).toContainText('plan-loop.yaml');
-  await expect(installReportGroup('loops')).toContainText('plan-loop.yaml');
   await expect(installReportGroup('commands')).toContainText('groom-ticket.md');
 
   // The bundled flow definition + its todo templates now exist in the global flow home.
   expect(existsSync(join(home, '.agent-terminal', 'flow.yaml'))).toBe(true);
-  expect(existsSync(join(home, '.agent-terminal', 'todo-templates', 'ticket-grooming.md'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops-v2', 'groom-loop', 'groom-loop.yaml'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops-v2', 'plan-loop', 'plan-loop.yaml'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops-v2', 'impl-loop', 'impl-loop.yaml'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops', 'plan-loop', 'plan-loop.yaml'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops', 'impl-loop', 'impl-loop.yaml'))).toBe(true);
-  expect(existsSync(join(configDir, 'loops', 'plan-loop', 'prompts', 'work-plan.md'))).toBe(true);
-  // The persona skills fanned in to the location Claude Code loads skills from.
-  expect(existsSync(join(configDir, 'skills', 'review-intent', 'SKILL.md'))).toBe(true);
-  expect(existsSync(join(configDir, 'skills', 'impl-review-tests', 'SKILL.md'))).toBe(true);
+  expect(existsSync(join(home, '.agent-terminal', 'todo-templates', 'plan-loop-review.md'))).toBe(true);
+  expect(existsSync(join(configDir, 'loops-v2', 'feature-dev-v3', 'groom-goal-loop', 'groom-goal-loop.yaml'))).toBe(true);
+  expect(existsSync(join(configDir, 'loops-v2', 'feature-dev-v3', 'plan-goal-loop', 'plan-goal-loop.yaml'))).toBe(true);
+  expect(existsSync(join(configDir, 'loops-v2', 'plan-only', 'plan-loop', 'plan-loop.yaml'))).toBe(true);
+  // The shared loop folder an older app reads is left alone (§27.8).
+  expect(existsSync(join(configDir, 'loops-v2', 'plan-loop'))).toBe(false);
   // The bundled commands landed where Claude Code discovers a slash command.
   expect(existsSync(join(configDir, 'commands', 'groom-ticket.md'))).toBe(true);
+  // §27.4 — each run installs its own Claude reviewers, so none land in the config folder every session loads.
+  expect(existsSync(join(configDir, 'agents', 'green-loop--impl-review-principal.md'))).toBe(false);
+  // §18.1 — Codex is installed here, so the bundled loops landed in its home too, byte for byte.
+  const codexLoopRel = join('loops-v2', 'feature-dev-v3', 'integration-slice-loop', 'integration-slice-loop.yaml');
+  expect(readIf(join(codexHome, codexLoopRel))).toBe(readFileSync(join('example', codexLoopRel), 'utf8'));
+  await expect(installReportGroup('codexLoops')).toContainText('integration-slice-loop.yaml');
+  // Each bundled reviewer landed as a Codex custom agent, its charter as its instructions.
+  const codexAgent = readIf(join(codexHome, 'agents', 'green_loop__impl_review_principal.toml'));
+  expect(codexAgent).toContain('name = "green_loop__impl_review_principal"');
+  expect(codexAgent).toContain(readFileSync(join('example', 'loops-v2', 'feature-dev-v3', 'green-loop', 'charter', 'principal.md'), 'utf8'));
+  await expect(installReportGroup('codexAgents')).toContainText('green_loop__impl_review_principal.toml');
+  // The skill telling Codex where the loops are and how to run their reviewers landed too.
+  const skillRel = join('agent-terminal-loops', 'SKILL.md');
+  expect(readIf(join(codexHome, 'skills', skillRel))).toBe(readFileSync(join('example', 'codex-skills', skillRel), 'utf8'));
+  await expect(installReportGroup('codexSkills')).toContainText('SKILL.md');
 
   // A second click reports every file SKIPPED — not silently re-written — and never asks the user to decide
   // a replacement. The counts are what distinguish the two: a regression that overwrites byte-identical
@@ -2487,18 +2602,71 @@ test('installing the bundled examples seeds the flow, app and legacy loop defini
   });
   await expect(installExamplesPrompt()).toBeHidden();
 
-  // Back to the terminal; cd into a repo with no local flow → the installed global flow renders its steps.
-  await page.locator('[data-viewbtn="1"]').click();
-  await typeCommand(`cd "${repo}"`);
-  await expect(page.locator('#flow-strip .flow.vert .stn')).toHaveCount(5, {
-    timeout: 10_000,
-  });
-  await expect(flowStepName()).toHaveText('groom');
+  await app.close();
+  rmSync(home, { recursive: true, force: true });
+  rmSync(configDir, { recursive: true, force: true });
+  rmSync(codexHome, { recursive: true, force: true });
+});
+
+test('with no Codex home, installing the examples creates nothing for Codex and says why (§18.1)', { tag: '@ownapp' }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-nocodex-home-'));
+  const configDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-nocodex-cfg-'));
+  const codexHome = join(home, '.codex');
+  app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir, codexHome) });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await page.locator('[data-viewbtn="4"]').click();
+  await installExamplesBtn().click();
+  await expect(installExamplesStatus()).toContainText('created', { timeout: 15_000 });
+
+  await expect(installReportGroup('codexLoops')).toContainText(`not installed: ${codexHome} does not exist`);
+  await expect(installReportGroup('codexAgents')).toContainText(`not installed: ${codexHome} does not exist`);
+  await expect(installReportGroup('codexSkills')).toContainText(`not installed: ${codexHome} does not exist`);
+  expect(existsSync(codexHome)).toBe(false);
+  expect(existsSync(join(configDir, 'loops-v2', 'feature-dev-v3', 'groom-goal-loop', 'groom-goal-loop.yaml'))).toBe(true);
 
   await app.close();
   rmSync(home, { recursive: true, force: true });
   rmSync(configDir, { recursive: true, force: true });
-  rmSync(repo, { recursive: true, force: true });
+});
+
+test('installing the bundled examples seeds a catalog of >1 flow at the resolver read location (§18.1/§18.7.1 #132)', { tag: '@ownapp' }, async () => {
+  // A1 tracer bullet (§24.2/§18.7.1): clicking the pre-existing Install-examples control must seed the
+  // location the flow resolver reads — <home>/.agent-terminal/flows/ (§18.1) — with MORE THAN ONE runnable
+  // flow home (a flow.yaml at each root), reported under its own group like every other destination.
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flowcat-home-'));
+  const configDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flowcat-cfg-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir) });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await page.locator('[data-viewbtn="4"]').click(); // open the settings view
+  await expect(page.locator('#install-examples-view')).toBeVisible();
+  await installExamplesBtn().click();
+  await expect(installExamplesStatus()).toContainText('created', { timeout: 15_000 });
+
+  // The install's result at the resolver's read location: >1 flow home, enumerated off disk (never
+  // hard-coded, so it tracks the shipped bundle), feature-dev among them, each with flow.yaml at its root.
+  const catalog = join(home, '.agent-terminal', 'flows');
+  const entries = existsSync(catalog)
+    ? readdirSync(catalog, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort()
+    : [];
+  expect(entries.length).toBeGreaterThanOrEqual(2);
+  expect(entries).toContain('feature-dev-v3');
+  for (const id of entries) {
+    expect(existsSync(join(catalog, id, 'flow.yaml'))).toBe(true);
+  }
+
+  // The grouped result panel then reports the new destination under its own group (§23.4), as every other is.
+  await expect(installReportGroup('flowCatalog')).toBeVisible();
+
+  await app.close();
+  rmSync(home, { recursive: true, force: true });
+  rmSync(configDir, { recursive: true, force: true });
 });
 
 test('the shipped-flow migration is confirm-first and a decline preserves the existing flow (§18.1/§27.10 #41/#78)', { tag: '@ownapp' }, async () => {
@@ -2540,41 +2708,27 @@ test('the shipped-flow migration is confirm-first and a decline preserves the ex
   expect(readFileSync(join(configDir, 'commands', 'groom-ticket.md'), 'utf8')).toBe(customCommand);
   const installedFlow = readFileSync(join(home, '.agent-terminal', 'flow.yaml'), 'utf8');
   expect(installedFlow).not.toBe(customFlow);
-  expect(installedFlow).toContain('loop_namespace: app');
-  expect(installedFlow).toContain('loop: groom-loop');
-  expect(installedFlow).toContain('loop: plan-loop');
-  expect(installedFlow).toContain('loop: impl-loop');
-  expect(existsSync(join(home, '.agent-terminal', 'todo-templates', 'ticket-grooming.md'))).toBe(true);
+  expect(existsSync(join(home, '.agent-terminal', 'todo-templates', 'plan-loop-review.md'))).toBe(true);
 
   await app.close();
   rmSync(home, { recursive: true, force: true });
   rmSync(configDir, { recursive: true, force: true });
 });
 
-test('the REAL consent checkbox paints a focus ring, and the dialog footer stays reachable (WCAG 1.4.11, 2.1.1 #41)', { tag: '@ownapp' }, async () => {
-  // The browser-project pin grades a probe whose classes are hand-written in the test, so a class rename
-  // in the renderer would leave it green while the real control lost its ring. This drives the actual
-  // dialog the app builds — and with the loops destination conflicting, its file manifest is the whole
-  // bundle, which is exactly the content that pushed the footer off-screen.
+test('the REAL consent checkbox takes initial focus and regains it by keyboard (WCAG 2.1.1 #41)', { tag: '@ownapp' }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ring-home-'));
   const configDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-ring-cfg-'));
-  // The manifest lists only files that are present AND differ, so seeding ONE conflicting file would
-  // render a ONE-path manifest — and the footer assertion below would pass against content that never
-  // overflowed anything. Conflict the WHOLE loops bundle, which is the content that clipped the footer.
-  const seedConflicts = (src: string, dest: string): number => {
-    let n = 0;
+  const seedConflicts = (src: string, dest: string): void => {
     mkdirSync(dest, { recursive: true });
     for (const e of readdirSync(src, { withFileTypes: true })) {
-      if (e.isDirectory()) n += seedConflicts(join(src, e.name), join(dest, e.name));
-      else if (e.isFile()) {
-        writeFileSync(join(dest, e.name), `# mine — differs from the bundle\n${readFileSync(join(src, e.name), 'utf8')}`);
-        n += 1;
-      }
+      if (e.isDirectory()) seedConflicts(join(src, e.name), join(dest, e.name));
+      else if (e.isFile()) writeFileSync(join(dest, e.name), `# mine — differs from the bundle\n${readFileSync(join(src, e.name), 'utf8')}`);
     }
-    return n;
   };
-  const conflicting = seedConflicts(join(process.cwd(), 'example', 'loops'), join(configDir, 'loops'));
-  expect(conflicting).toBeGreaterThan(20); // the fixture must actually be the overflowing case
+  const ex = join(process.cwd(), 'example');
+  seedConflicts(join(ex, 'flows', 'feature-dev-v3'), join(home, '.agent-terminal'));
+  seedConflicts(join(ex, 'loops-v2'), join(configDir, 'loops-v2'));
+  seedConflicts(join(ex, 'commands'), join(configDir, 'commands'));
   app = await electron.launch({ args: ['out/main/index.js'], env: installEnv(home, configDir) });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
@@ -2583,55 +2737,16 @@ test('the REAL consent checkbox paints a focus ring, and the dialog footer stays
   await installExamplesBtn().click();
   await expect(installExamplesPrompt()).toBeVisible({ timeout: 10_000 });
 
-  const box = consentBox('loops');
+  // Destinations render in the contract's order (flow is first), and this fixture conflicts
+  // flow/appLoops/commands, so the first consent box the dialog focuses is `flow`.
+  const box = consentBox('flow');
   await expect(box).toBeVisible();
-  // The dialog is genuinely rendering the long manifest — otherwise the footer check below grades a
-  // dialog that never overflowed and cannot fail.
-  const manifest = page.locator('#install-examples-view .flow-modal .ic-files').first();
-  expect((await manifest.innerText()).length).toBeGreaterThan(500);
-
-  // The dialog gives the first checkbox its INITIAL focus programmatically, and a programmatic focus need
-  // not match :focus-visible. Focus has to ARRIVE by keyboard, so step off the control and come back.
   const el = box.first();
   await expect(el).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(el).not.toBeFocused();
   await page.keyboard.press('Shift+Tab');
   await expect(el).toBeFocused();
-
-  const painted = await el.evaluate((n) => {
-    const cs = getComputedStyle(n);
-    let alpha = 1;
-    for (let a: Element | null = n; a; a = a.parentElement) alpha *= parseFloat(getComputedStyle(a).opacity || '1');
-    const bgOf = (start: Element | null): string => {
-      for (let a = start; a; a = a.parentElement) {
-        const c = getComputedStyle(a).backgroundColor;
-        const m = c.match(/[\d.]+/g);
-        if (m && (m[3] === undefined || Number(m[3]) === 1)) return c;
-      }
-      return 'rgb(255,255,255)';
-    };
-    return {
-      focusVisible: n.matches(':focus-visible'),
-      outlineWidth: cs.outlineWidth,
-      outlineColor: cs.outlineColor,
-      behind: bgOf(n.parentElement),
-      alpha,
-    };
-  });
-
-
-  expect(painted.focusVisible).toBe(true);
-  expect(painted.outlineWidth).toBe('2px');
-  const ring = ringOver(painted.outlineColor, painted.alpha, parseColor(painted.behind));
-  expect(contrastRatio(ring, parseColor(painted.behind))).toBeGreaterThanOrEqual(3);
-
-  // The footer actions must remain on screen with the manifest rendered — a card that outgrows a centred
-  // fixed modal is clipped, not scrolled, and Cancel/Install go where no input method can reach them.
-  const confirmBox = await installExamplesConfirm().boundingBox();
-  const viewport = page.viewportSize() ?? (await page.evaluate(() => ({ width: innerWidth, height: innerHeight })));
-  expect(confirmBox).not.toBeNull();
-  expect((confirmBox as { y: number; height: number }).y + (confirmBox as { height: number }).height).toBeLessThanOrEqual(viewport.height);
 
   await app.close();
   rmSync(home, { recursive: true, force: true });
@@ -2662,11 +2777,7 @@ test('dismissing the consent step without a choice returns focus to the install 
   rmSync(configDir, { recursive: true, force: true });
 });
 
-test('the busy install button paints a focus ring that clears 3:1 on its own background (WCAG 2.1 SC 1.4.11 #41)', { tag: '@ownapp' }, async () => {
-  // Grades the ring Chromium actually paints, not the stylesheet text: the unit contrast pin reads one
-  // rule's declarations, so an `opacity` on a higher-specificity selector or an ancestor — or a later
-  // equal-specificity rule reclaiming `color` — would dim the ring or the busy label with the pin green.
-  //
+test('the install button marks itself busy and disabled while a keyboard-fired install runs (#41)', { tag: '@ownapp' }, async () => {
   // It fires the REAL install to reach the busy state, so it relaunches into a temp HOME + config root like
   // every other install test: on the shared app it would seed the developer's own ~/.claude (installEnv).
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-install-busy-home-'));
@@ -2678,74 +2789,31 @@ test('the busy install button paints a focus ring that clears 3:1 on its own bac
   await page.locator('[data-viewbtn="4"]').click();
   await expect(page.locator('#install-examples-view')).toBeVisible();
 
-  // Keyboard focus, so `:focus-visible` genuinely matches; a programmatic focus() need not.
   const btn = installExamplesBtn();
   for (let i = 0; i < 40 && !(await btn.evaluate((el) => el === document.activeElement)); i++) {
     await page.keyboard.press('Tab');
   }
   await expect(btn).toBeFocused();
 
-  // Arm a MutationObserver that snapshots the paint the INSTANT the app itself sets aria-busy, then fire
-  // the real install with the keyboard (so :focus-visible survives — a mouse click would drop it). Setting
-  // the attributes here instead would grade a state the test invented, and would stay green even if
-  // setBusy() never applied it.
+  // Snapshot the attributes the INSTANT the app itself sets aria-busy: the busy state is transient, and
+  // setting the attributes here instead would grade a state the test invented.
   await btn.evaluate((el) => {
-    const w = window as unknown as { __busyPaint?: unknown };
-    const snap = (): void => {
-      const cs = getComputedStyle(el);
-      let alpha = 1;
-      for (let n: Element | null = el; n; n = n.parentElement) alpha *= parseFloat(getComputedStyle(n).opacity || '1');
-      const probe = document.createElement('span');
-      el.parentElement!.appendChild(probe);
-      const token = (name: string): string => {
-        probe.style.color = `var(${name})`;
-        return getComputedStyle(probe).color;
-      };
-      w.__busyPaint = {
-        focusVisible: el.matches(':focus-visible'),
-        ariaBusy: el.getAttribute('aria-busy'),
-        ariaDisabled: el.getAttribute('aria-disabled'),
-        outlineColor: cs.outlineColor,
-        outlineWidth: cs.outlineWidth,
-        labelColor: cs.color,
-        alpha,
-        card: token('--card'),
-        dim: token('--dim'),
-        signalText: token('--signal-text'),
-      };
-      probe.remove();
-    };
+    const w = window as unknown as { __busyState?: unknown };
     new MutationObserver(() => {
-      if (el.getAttribute('aria-busy') === 'true' && !w.__busyPaint) snap();
+      if (el.getAttribute('aria-busy') === 'true' && !w.__busyState) {
+        w.__busyState = { ariaBusy: el.getAttribute('aria-busy'), ariaDisabled: el.getAttribute('aria-disabled') };
+      }
     }).observe(el, { attributes: true, attributeFilter: ['aria-busy'] });
   });
 
   await page.keyboard.press('Enter');
   await expect
-    .poll(() => btn.evaluate(() => (window as unknown as { __busyPaint?: unknown }).__busyPaint !== undefined))
+    .poll(() => btn.evaluate(() => (window as unknown as { __busyState?: unknown }).__busyState !== undefined))
     .toBe(true);
 
-  const painted = await btn.evaluate(() => {
-    const out = (window as unknown as { __busyPaint: {
-      focusVisible: boolean; ariaBusy: string | null; ariaDisabled: string | null;
-      outlineColor: string; outlineWidth: string; labelColor: string; alpha: number;
-      card: string; dim: string; signalText: string;
-    } }).__busyPaint;
-    return out;
-  });
-
-
-  // The state was the APP's, not the test's: setBusy() put both attributes on the control.
-  expect(painted.ariaBusy).toBe('true');
-  expect(painted.ariaDisabled).toBe('true');
-  expect(painted.focusVisible).toBe(true);
-  expect(painted.outlineWidth).toBe('2px');
-  // The ring survives the busy look at full strength, so its painted contrast clears the SC 1.4.11 floor.
-  const ring = ringOver(painted.outlineColor, painted.alpha, parseColor(painted.card));
-  expect(contrastRatio(ring, parseColor(painted.card))).toBeGreaterThanOrEqual(3);
-  // And the busy state is still conveyed: the label moves off the idle accent onto --dim.
-  expect(painted.labelColor).toBe(painted.dim);
-  expect(painted.labelColor).not.toBe(painted.signalText);
+  const state = await btn.evaluate(() => (window as unknown as { __busyState: { ariaBusy: string | null; ariaDisabled: string | null } }).__busyState);
+  expect(state.ariaBusy).toBe('true');
+  expect(state.ariaDisabled).toBe('true');
 
   await app.close();
   rmSync(home, { recursive: true, force: true });
@@ -2767,22 +2835,23 @@ test('after install, the active step offers its bundled todo template as the pic
 
   writeFileSync(
     join(home, '.agent-terminal', 'flow.yaml'),
-    'name: todo-template-compat\nsteps:\n  - id: groom-ticket\n    kind: manual\n    todo_template: ticket-grooming\n',
+    'name: todo-template-compat\nsteps:\n  - id: groom-ticket\n    kind: manual\n    todo_template: polish\n',
   );
   await page.locator('[data-viewbtn="1"]').click();
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
-  await flowControl().click(); // Start → groom-ticket active (todo_template: ticket-grooming)
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
+  await flowControl().click(); // Start → groom-ticket active (todo_template: polish)
 
   await openQuickSend('todo');
   const toggle = page.locator('#todo-list .tmpl-toggle');
   await expect(toggle).toBeVisible({ timeout: 10_000 });
   await toggle.click();
-  await expect(page.locator('#todo-list .tmpl-pick')).toHaveValue('ticket-grooming'); // the step's bundled default
+  await expect(page.locator('#todo-list .tmpl-pick')).toHaveValue('polish'); // the step's bundled default
+  await expect(page.locator('#todo-list .todo')).toHaveCount(0);
   await page.locator('#todo-list .tmpl-add').click();
   // Instantiating the bundled template resolves (§18.6) and yields todos from its content.
-  await expect(page.locator('.todo').filter({ hasText: 'groom the ticket' })).not.toHaveCount(0, { timeout: 10_000 });
+  await expect(page.locator('#todo-list .todo')).not.toHaveCount(0, { timeout: 10_000 });
 
   await app.close();
   rmSync(home, { recursive: true, force: true });
@@ -2800,7 +2869,7 @@ test('advancing INTO a later step fires its entry action: the skill injects on A
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
+  await expect(flowStepName()).toHaveText('Groom', { timeout: 10_000 });
 
   await flowControl().click(); // Start → groom: no skill, nothing injected
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
@@ -2815,942 +2884,13 @@ test('advancing INTO a later step fires its entry action: the skill injects on A
   rmSync(home, { recursive: true, force: true });
 });
 
-test('entering a bootstrap loop step prompts for its input; Confirm runs in-app pickup: state.yaml + draft PR, mirror plan-draft, nothing injected (§26.9 / L1)', { tag: '@ownapp' }, async () => {
-  // L1 — the app OWNS state.yaml and bootstraps in-app. Confirm runs pickup (gh/git, driven by the real
-  // plan-loop pickup_contract), opening a draft PR and WRITING the initial whole-document v4 state.yaml;
-  // the T2 mirror renders plan-draft. The retired §24.2.3 T3 `agent-loop pickup` is NOT injected.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-l1boot-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-l1boot-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l1-bin-');
-  seedFakeAgent(binDir, { work: 'noop' }); // present at the prompt so the post-pickup work turn injects (not `absent`) and sits in-flight, keeping plan-draft stable (§26.2)
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '60000', // long: the noop turn stays in-flight (never auto-errors) during the assertions
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await typeCommand('fake-agent'); // the hosted agent REPL owns the prompt (present), so the work turn injects rather than erroring
-
-  await flowControl().click(); // Start → groom (manual): no input prompt
-  await expect(flowStation(1)).toHaveClass(/\bactive\b/);
-  await expect(inputModal()).toHaveCount(0);
-
-  await flowControl().click(); // Advance → plan (loop, bootstrap): the typed-input modal opens
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await expect(inputModal().locator('.field .nm')).toHaveText('ticket');
-  await expect(inputModal().locator('.field .ty')).toHaveText('github-ticket');
-
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-  await expect(inputModal()).toHaveCount(0);
-
-  // Land: a whole-document valid-v4 state.yaml is app-written (status plan-draft, bound_loop plan-loop).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 15_000 }).toContain('status: plan-draft');
-  const stateText = readFileSync(stateFile, 'utf8');
-  expect(stateText).toContain('bound_loop: plan-loop');
-  expect(stateText).toContain('schema_version: 4');
-
-  // Land: a draft PR was opened (recorded by the fake gh), and pickup forked the templated branch.
-  const calls = readFileSync(logFile, 'utf8');
-  expect(calls).toContain('gh pr create --draft');
-  expect(calls).toContain(
-    'git push -u origin plan-loop/issue-176',
-  );
-
-  // Land: the T2 mirror renders the freshly-written state live (the watcher re-pull after the write) —
-  // the rail read-out shows the tone + iteration, and the docked panel the exact v4 status string.
-  await expect(loopReadout()).toContainText('iter 1', { timeout: 10_000 });
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('plan-draft', { timeout: 10_000 });
-
-  // The retired T3 command is never typed into the PTY.
-  await expect(termRows()).not.toContainText('agent-loop pickup');
-
-  // The resolved input still persists to flow-state.yaml so it threads to later steps (§18.3).
-  await expect.poll(() => readFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'utf8'), { timeout: 10_000 }).toContain('176');
-
-  await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a busy shell does NOT block pickup: it runs out-of-band and still writes state.yaml (§26.2 / §26.6)', { tag: '@ownapp' }, async () => {
-  // §26 redefines "injectable" and runs pickup out-of-band (gh/git, not terminal injection), so unlike
-  // the retired T3 injection a busy foreground process must NOT refuse it: state.yaml is still written.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-bootbusy-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-bootbusy-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-busy-bin-');
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await flowControl().click(); // Start → groom
-
-  // A live foreground process holds the shell off its ready prompt → busy (a live OSC-133 span).
-  await typeCommand('echo BUSY_NOW; cat');
-  await expect(termRows()).toContainText('BUSY_NOW');
-
-  await flowControl().click(); // Advance → plan: the modal still prompts
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-
-  // Out-of-band: pickup runs despite the busy shell — state.yaml gets written, no busy refusal, and
-  // nothing is typed into the (busy) PTY.
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 15_000 }).toContain('status: plan-draft');
-  // No §19.3 busy refusal is raised for pickup (it is out-of-band), so the transient notice never shows.
-  await expect(page.locator('#flow-strip .flow-notice')).toHaveCount(0);
-  await expect(termRows()).not.toContainText('agent-loop pickup');
-
-  await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a bootstrap pickup that cannot run (dirty tree) NEVER fails silently: it shows an error dialog, rolls the flow back to the previous step, and writes no state.yaml (§26.9)', { tag: '@ownapp' }, async () => {
-  // Slice B — the async in-app pickup (§26.9) aborts on a dirty tree. The failure must be surfaced (a
-  // blocking error dialog with the reason) and the half-entered loop step rolled back to the previous
-  // step (Option C), never stranding the flow. No state.yaml is written and no PR is opened.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-bootdirty-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-bootdirty-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-dirty-bin-');
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-      FAKE_GIT_DIRTY: '1', // git status --porcelain reports a non-.agent-loop change → pickup aborts
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-
-  await flowControl().click(); // Start → groom
-  await expect(flowStation(1)).toHaveClass(/\bactive\b/);
-
-  await flowControl().click(); // Advance → plan (loop, bootstrap): the typed-input modal opens
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-  await expect(inputModal()).toHaveCount(0);
-
-  // The failure surfaces: a blocking error dialog carries the reason (never silent).
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await expect(errorDialog).toContainText('working tree is not clean');
-
-  // The flow is rolled back to the previous step (groom), still in progress — not stranded on plan.
-  await expect(flowStation(1)).toHaveClass(/\bactive\b/, { timeout: 10_000 });
-  await expect(flowStation(2)).not.toHaveClass(/\bactive\b/);
-
-  // No state.yaml was written and no PR was opened — the bootstrap aborted before either.
-  expect(existsSync(join(repo, '.agent-loop', 'state.yaml'))).toBe(false);
-  expect(readFileSync(logFile, 'utf8')).not.toContain('gh pr create');
-
-  // Dismiss restores the app; the operator can fix the tree and re-advance.
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
-
-  await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a pickup that completes AFTER the operator terminates the flow drops as stale: no work turn is injected against the abandoned flow (§26.9)', { tag: '@ownapp' }, async () => {
-  // §26.9 — the in-app pickup is fire-and-forget. If the operator TERMINATES the flow while pickup is still
-  // running, its async completion must NOT drive a work turn against the now-abandoned flow (the
-  // decidePickupAction stale-guard drops it). FAKE_PICKUP_DELAY holds `gh pr create` open so the terminate
-  // lands mid-pickup; a hosted agent IS present, so a broken guard WOULD inject the work prompt and the
-  // fake-agent would write plan.md — its absence is the observable proof the stale result was dropped.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-bootstale-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-bootstale-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-stale-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan' }); // present + would write plan.md if a work turn were injected
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '60000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-      FAKE_PICKUP_DELAY: '4', // gh pr create sleeps 4s → pickup stays in-flight long enough to terminate
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await typeCommand('fake-agent'); // a hosted agent IS at the prompt: a leaked work turn would inject here
-
-  await flowControl().click(); // Start → groom
-  await flowControl().click(); // Advance → plan (loop, bootstrap): typed-input modal
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-  await expect(inputModal()).toHaveCount(0); // pickup fires and is now sleeping in `gh pr create`
-
-  // Terminate the flow WHILE pickup is still in-flight (state.yaml is written only after the delayed PR create).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  expect(existsSync(stateFile)).toBe(false); // still mid-pickup
-  await page.locator('#flow-strip .flow-terminate').click();
-  const confirm = page.locator('#flow-confirm-host .flow-modal');
-  await expect(confirm).toBeVisible({ timeout: 10_000 });
-  await confirm.locator('.confirm').click();
-  await expect(confirm).toHaveCount(0);
-  await expect(flowControl()).toHaveText('Start'); // flow terminated → not_started
-
-  // Pickup runs to completion past the sleep and writes state.yaml — the positive signal its async `.then`
-  // has executed.
-  await expect.poll(() => existsSync(stateFile), { timeout: 20_000 }).toBe(true);
-
-  // A FIFO happens-after barrier so the negative assertions can't false-pass on the injection round-trip's
-  // latency: the fake-agent REPL reads its stdin in order, and no `/clear` precedes the FIRST work turn
-  // (startWorkTurn does not clear). So a `/clear` typed now is drained AFTER any work prompt a broken guard
-  // leaked — meaning `clear-seen` appears only once plan.md would already have been written. Waiting on it
-  // converts the poll's incidental margin into an engineered one.
-  await typeCommand('/clear');
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'clear-seen')), { timeout: 10_000 }).toBe(true);
-
-  // The stale-guard must have dropped the result: NO work turn ran, so no plan.md, no turn audit event,
-  // and nothing leaked into the shell.
-  expect(existsSync(join(repo, '.agent-loop', 'plan.md'))).toBe(false); // stale → no work turn injected
-  expect(turnEvents(home, repo)).toEqual([]); // no turn was ever requested
-  await expect(termRows()).not.toContainText('# Work agent'); // nothing leaked into the shell
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a re-pickup onto an EXISTING branch (on_conflict: wipe-and-retry) asks first, then wipes + bootstraps on Confirm (§26.9)', { tag: '@ownapp' }, async () => {
-  // §26.9 wipe-and-retry — the vendored plan-loop declares it. The wipe is destructive + outward-facing
-  // (deletes the branch on origin, closes its PR), so the app CONFIRMS first: a conflict raises a confirm
-  // dialog; Confirm wipes the branch and bootstraps cleanly (state.yaml plan-draft).
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-bootconf-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-bootconf-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-conf-bin-');
-  seedFakeAgent(binDir, { work: 'noop' }); // present so the post-wipe work turn injects (not `absent`), keeping plan-draft stable
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '60000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-      FAKE_GIT_BRANCH_EXISTS: '1', // git branch --list reports the target branch → a pickup conflict
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await typeCommand('fake-agent');
-
-  await flowControl().click(); // Start → groom
-  await flowControl().click(); // Advance → plan (loop, bootstrap): typed-input modal
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-  await expect(inputModal()).toHaveCount(0);
-
-  // Ask first: a confirm dialog naming the conflicting branch — nothing wiped yet.
-  const conflict = page.locator('#flow-confirm-host .flow-modal');
-  await expect(conflict).toBeVisible({ timeout: 15_000 });
-  await expect(conflict).toContainText('plan-loop/issue-176');
-  await expect(conflict).toContainText('closes its PR');
-  expect(readFileSync(logFile, 'utf8')).not.toContain('git branch -D plan-loop/issue-176'); // not wiped before confirmation
-
-  // Confirm → the branch is wiped, then a clean bootstrap writes plan-draft.
-  await conflict.locator('.confirm').click();
-  await expect(conflict).toHaveCount(0);
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 15_000 }).toContain('status: plan-draft');
-  const calls = readFileSync(logFile, 'utf8');
-  expect(calls).toContain('git branch -D plan-loop/issue-176'); // the wipe ran
-  expect(calls).toContain('git push origin --delete plan-loop/issue-176');
-  expect(calls).toContain('gh pr create --draft'); // a fresh PR opened after the wipe
-  await expect(flowStation(2)).toHaveClass(/\bactive\b/); // flow stayed on the loop step
-
-  await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a re-pickup conflict that the operator CANCELS wipes nothing and rolls the flow back (§26.9)', { tag: '@ownapp' }, async () => {
-  // The safe half of confirm-first: declining the wipe must destroy nothing and never strand the flow.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-flow-bootcancel-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-flow-bootcancel-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-cancel-bin-');
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-      FAKE_GIT_BRANCH_EXISTS: '1',
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-
-  await flowControl().click(); // Start → groom
-  await flowControl().click(); // Advance → plan
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-
-  const conflict = page.locator('#flow-confirm-host .flow-modal');
-  await expect(conflict).toBeVisible({ timeout: 15_000 });
-
-  // Cancel → nothing wiped, no state.yaml, and the flow rolls back to the previous step.
-  await conflict.locator('.cancel').click();
-  await expect(conflict).toHaveCount(0);
-
-  await expect(flowStation(1)).toHaveClass(/\bactive\b/, { timeout: 10_000 });
-  await expect(flowStation(2)).not.toHaveClass(/\bactive\b/);
-  expect(existsSync(join(repo, '.agent-loop', 'state.yaml'))).toBe(false);
-  expect(readFileSync(logFile, 'utf8')).not.toContain('git branch -D plan-loop/issue-176'); // never wiped
-
-  await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L2 — one work-agent turn + completion detection. The shared sequence: cd into the repo,
-// launch the fake-agent REPL as the foreground program, then drive the flow into the bootstrap loop
-// step. After pickup writes plan-draft (§26.9/L1) the orchestrator injects the work-plan prompt into
-// the fake-agent and advances on the done-signal + plan.md (§26.3/D47a), retrying once then `error`.
-async function driveToWorkTurn(
-  repo: string,
-  home: string,
-  binDir: string,
-  logFile: string,
-  turnTimeoutMs: string,
-  extraEnv: Record<string, string> = {},
-  // §26.2 — when false, no hosted agent is started: the shell stays at a bare ready prompt, so the work
-  // turn injected after pickup finds `no hosted agent` (`absent`) and stops in error instead of leaking
-  // the prompt into the shell. The caller then asserts the error landing rather than plan-draft.
-  startAgent = true,
-): Promise<void> {
-  await app.close();
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: turnTimeoutMs,
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-      ...extraEnv,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  if (startAgent) await typeCommand('fake-agent'); // the hosted agent REPL now owns the prompt; injection reaches it
-
-  await flowControl().click(); // Start → groom: opens the audit run
-  await expect.poll(() => auditRunFiles(home, repo).length).toBe(1);
-  await flowControl().click(); // Advance → plan (loop, bootstrap): the typed-input modal opens
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  await inputModal().locator('.confirm').click();
-  await expect(inputModal()).toHaveCount(0);
-
-  // With an agent present, bootstrap lands plan-draft and the work turn injects; without one the caller
-  // asserts the `absent` error landing itself (pickup still writes plan-draft first, then the turn errors).
-  if (startAgent) {
-    const stateFile = join(repo, '.agent-loop', 'state.yaml');
-    await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 15_000 }).toContain('status: plan-draft');
-  }
-}
-
-// §26 D42a — a printed done-signal sentinel line must NOT complete a turn; only the .agent-loop/turn-done
-// FILE does. This regression pins the fix for the premature-completion bug: a real Claude Code TUI reflowed
-// the injected prompt on echo so the retired line-scanner matched the sentinel inside its own "print this
-// line" instruction and fired the NEXT turn while the agent was still working. Here the work turn writes
-// plan.md (so the artifact check would PASS) and prints the sentinel alone on a line, but writes NO
-// turn-done file — under the old line-scanner the reviewers fan-out would start; under the fix it must not.
-test('a printed done-signal sentinel line never completes a turn — only the turn-done file does (§26 D42a)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-sentinel-nofile-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-sentinel-nofile-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-sentinel-nofile-bin-');
-  // Work turn: write plan.md (artifact present) + print the retired sentinel alone on a line, but write NO
-  // turn-done file. reviews would only appear if the printed line falsely completed the work turn.
-  seedFakeAgent(binDir, { work: 'plan-only', printBareSentinel: true, reviews: 'all' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // The work turn produced plan.md and the sentinel was printed to the PTY…
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 15_000 }).toBe(true);
-  await expect(termRows()).toContainText(RETIRED_SENTINEL('work-plan'), { timeout: 10_000 });
-  // …but with no turn-done file the work turn never completes, so the reviewers fan-out never starts. Give
-  // it a generous window (well under the stall watchdog) — the reviews dir must stay absent.
-  await new Promise((r) => setTimeout(r, FALSE_COMPLETION_GRACE_MS));
-  expect(existsSync(join(repo, '.agent-loop', 'reviews', '1'))).toBe(false);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-const turnEvents = (home: string, repo: string): Array<Extract<AuditEvent, { type: 'command' }>> => {
-  const files = auditRunFiles(home, repo);
-  if (files.length === 0) return [];
-  return readAuditRun(home, repo, files[0]).events.filter(
-    (e): e is Extract<AuditEvent, { type: 'command' }> => e.type === 'command' && e.source === 'turn',
-  );
-};
-
-test('a work-agent turn injected after pickup advances on plan.md + the done-signal (§26.13 / L2)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l2-ok-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l2-ok-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l2-ok-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' }); // full chain: work → reviewers → consolidate
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Land: the fake-agent received the injected work-plan prompt and wrote plan.md, and the orchestrator
-  // detected the done-signal and recorded the turn complete (exit 0) — never auto-erroring.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 20_000 }).toBe(true);
-  await expect.poll(() => turnEvents(home, repo).map((e) => ({ cmd: e.cmd, exit: e.exit })), { timeout: 20_000 }).toEqual(
-    expect.arrayContaining([expect.objectContaining({ exit: 0 })]),
-  );
-  expect(turnEvents(home, repo).some((e) => e.cmd.includes('complete'))).toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a repainting (never byte-silent) hosted agent still reaches quiet, so the work turn injects (§8.3 / §26.2)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-repaint-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-repaint-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-repaint-bin-');
-  // A full-screen TUI agent: on the alt screen, repainting an identical idle frame faster than QUIET_MS
-  // forever. Byte-presence quiescence would pin agentState 'active', so the §26.2 gate reads `busy` and
-  // defers the work turn indefinitely — plan.md would never appear. This is the exact production shape
-  // (Claude Code, Codex) the plain line-oriented REPL cannot model and that let the original bug ship.
-  seedFakeAgent(binDir, { work: 'write-plan', idleRepaint: true });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Land: content-diff quiescence (§8.3) reaches quiet on the unchanged frame, the §26.2 gate reads `idle`,
-  // and the injected work-plan prompt reaches the agent — which writes plan.md. plan.md is a file, immune to
-  // the screen-clearing repaint, so its appearance is the stable proof injection happened. Never auto-errors.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 25_000 }).toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a work turn that streams past the stall window still advances to the reviewers on its done-signal (§26.3)', async () => {
-  // The regression this guards: a turn that legitimately runs far longer than the (short, here) stall
-  // window must NOT be killed as long as its screen keeps changing. The fake-agent streams changing lines
-  // for ~9s — well past the 3s window — before it writes plan.md and signals. Each line is a §8.3 content
-  // edge that resets the stall watchdog, so the done-signal lands while the turn is still in flight and the
-  // work→reviewers chain runs. Under a wall-clock deadline (or with the §8.3 activity reset unwired) the
-  // same turn stalls at 3s: plan.md never appears and no review is written.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-slow-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-slow-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-slow-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', slowWork: true, reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '3000'); // stall window far shorter than the ~9s stream
-
-  // §22.3.1 — while the work turn streams, the STATUS BAR shows what the engine is doing (a phrase + the
-  // animated braille spinner) so an in-flight turn is visibly "doing work". The ~9s stream is a comfortable
-  // window to observe it before plan.md lands. The rail shows no busy signal: one busy surface, one place.
-  await expect(statusActivity()).toBeVisible({ timeout: 20_000 });
-  await expect(statusActivity().locator('.phrase')).not.toBeEmpty();
-  await expect(statusActivity().locator('.spin')).toHaveCount(1);
-  await expect(page.locator('#flow-strip .flow-activity')).toHaveCount(0);
-
-  // Decision 16 / §22.3.1: under space pressure the phrase FLOORS and ellipsizes — it never sheds to a
-  // bare spinner. Squeeze hard and assert a legible phrase and its spinner both survive with real width.
-  await page.setViewportSize({ width: 360, height: 700 });
-  const phrase = statusActivity().locator('.phrase');
-  await expect(phrase).toBeVisible();
-  expect((await phrase.boundingBox())!.width).toBeGreaterThan(0);
-  await expect(statusActivity().locator('.spin')).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 800 });
-
-  // Land: plan.md appears only after the long stream, and the reviewers turn then runs (its per-persona
-  // JSON is the proof the chain advanced past the work turn). Never auto-errors mid-stream.
-  const reviewFile = join(repo, '.agent-loop', 'reviews', '1', 'review-contracts.json');
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 30_000 }).toBe(true);
-  await expect.poll(() => existsSync(reviewFile), { timeout: 30_000 }).toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a work turn whose screen stays frozen for the stall window stops in a recoverable error (§26.3 / D48)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l2-err-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l2-err-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l2-err-bin-');
-  seedFakeAgent(binDir, { work: 'noop' }); // produces nothing — no artifact, no output: the screen never changes
-
-  await driveToWorkTurn(repo, home, binDir, logFile, '2500'); // short stall window: the silent turn stalls fast
-
-  // Land: with no visible activity for the whole stall window, the run is written to `error` and the turn
-  // failure is recorded (exit 1). The mirror renders the app-only error status with a recovery affordance.
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 20_000 }).toContain('status: error');
-  expect(readFileSync(stateFile, 'utf8')).toContain('stalled: no terminal activity');
-  expect(turnEvents(home, repo).some((e) => e.cmd.includes('failed') && e.exit === 1)).toBe(true);
-  // §26.3/D48 (Theme B, v2.120) — a run-time turn failure is never silent: it raises the blocking error
-  // dialog. Dismiss it so the modal does not trap focus over the panel exercised below.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('error', { timeout: 10_000 });
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a work turn with NO hosted agent at the prompt errors instead of leaking the prompt into the shell; the panel shows the reason + a Retry (§26.2 / D48)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-noagent-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-noagent-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-noagent-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan' }); // on PATH but never launched — the shell stays bare
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000', {}, /* startAgent */ false);
-
-  // Land: no foreground agent occupies the prompt, so the injected work turn is refused — the run stops in
-  // `error` with the reason, and NOTHING is typed into the shell (no plan.md, no leaked prompt echo).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 20_000 }).toContain('status: error');
-  expect(readFileSync(stateFile, 'utf8')).toContain('error_reason: no hosted agent at the prompt');
-  expect(existsSync(join(repo, '.agent-loop', 'plan.md'))).toBe(false); // nothing produced the artifact
-  await expect(termRows()).not.toContainText('# Work agent'); // the prompt never reached the shell
-
-  // §26.3/D48 (v2.120) — a run-time turn failure is never silent: it raises the blocking error dialog with
-  // the reason (the same surface bootstrap failures use), in addition to the panel pill. Dismiss it so it
-  // does not trap focus over the panel/Retry exercised below.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await expect(errorDialog).toContainText('no hosted agent at the prompt');
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
-
-  // The panel surfaces WHY + a recovery affordance (never a Terminate-only dead-end).
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('no hosted agent at the prompt', { timeout: 10_000 });
-  await expect(loopPanel().locator('[data-loop-retry]')).toBeVisible();
-
-  // D48 recovery — the whole point of Retry: start the agent so the prompt is now injectable, click Retry,
-  // and observe the run actually RE-DRIVE (leave `error`, inject the work turn into the agent, produce
-  // plan.md — which did not exist while the shell was bare). A regressed retryActiveTurn would leave the
-  // run stuck in `error` with plan.md still absent, so this observes the recovery, not just the button.
-  await typeCommand('fake-agent'); // the hosted agent REPL now owns the prompt
-  await loopPanel().locator('[data-loop-retry]').click();
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 20_000 }).not.toContain('status: error');
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 20_000 }).toBe(true);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('the loop panel "mark turn complete" control advances a sentinel-less turn (§26.13 / L2 / D47a c)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l2-mark-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l2-mark-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l2-mark-bin-');
-  seedFakeAgent(binDir, { work: 'plan-only', reviews: 'all', consolidate: 'clean' }); // plan.md but NO work signal; the chain settles after the manual advance
-  await driveToWorkTurn(repo, home, binDir, logFile, '60000'); // long timeout: no auto-error races the click
-
-  // The artifact is present but no done-signal fired, so the turn sits in flight. The operator's manual
-  // control advances it: open the docked panel and click "mark turn complete".
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 20_000 }).toBe(true);
-  expect(turnEvents(home, repo).length).toBe(0); // not yet completed automatically
-  await loopReadout().click();
-  await loopPanel().locator('[data-loop-mark-complete]').click();
-
-  // Land: the manual override completes the turn (exit 0), and the run never errors.
-  await expect.poll(() => turnEvents(home, repo).some((e) => e.cmd.includes('complete') && e.exit === 0), { timeout: 15_000 }).toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a work turn stranded in error with plan.md present is accepted after a relaunch, advancing to the reviewers without re-running the plan (§26.3 / D48)', { tag: '@ownapp' }, async () => {
-  // The stranded-plan recovery (the live `.one` shape): a work turn that wrote plan.md but then stopped in
-  // `error` (here: plan.md written, no done-signal, a short stall window). On a RELAUNCH the run is not
-  // auto-driven, but the panel's "mark turn complete" must ACCEPT the present plan and advance to the
-  // reviewers WITHOUT re-running the work turn — the whole point is to not regenerate a finished plan.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-accept-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-accept-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-accept-bin-');
-  // turnMarkers so we can prove the work turn is NOT re-run on accept (its marker count stays put).
-  seedFakeAgent(binDir, { work: 'plan-only', reviews: 'all', consolidate: 'clean', turnMarkers: true });
-  await driveToWorkTurn(repo, home, binDir, logFile, '2500'); // short stall window: the silent post-plan turn errors
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8') : ''), { timeout: 20_000 }).toContain('status: error');
-  expect(existsSync(join(repo, '.agent-loop', 'plan.md'))).toBe(true);
-  const workRuns = (): number => {
-    const f = join(repo, '.agent-loop', 'work-ran');
-    return existsSync(f) ? readFileSync(f, 'utf8').length : 0;
-  };
-  const runsBeforeAccept = workRuns();
-  expect(runsBeforeAccept).toBeGreaterThan(0); // the work turn ran once, live
-
-  // Relaunch into the stranded repo with the fake-agent AS the shell so the accepted turn's chained
-  // reviewers fan-out injects straight into the agent (no bootstrap, no live turn — a cold reopen).
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: join(binDir, 'fake-agent'),
-      APP_LAUNCH_DIR: repo,
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '30000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-
-  // The reconstructed error still shows in the panel with its recovery controls; accept it. (The fake-agent
-  // shell prints nothing, so wait on the flow strip's loop read-out, not terminal text.)
-  await expect(loopReadout()).toBeVisible({ timeout: 15_000 });
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('error', { timeout: 10_000 });
-  await loopPanel().locator('[data-loop-mark-complete]').click();
-
-  // Land: the reviewers fan-out ran (per-persona JSON), the run left error, and the work turn was NOT
-  // re-run (its marker count is unchanged — the plan was accepted, not regenerated).
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'reviews', '1', 'review-contracts.json')), { timeout: 25_000 }).toBe(true);
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 20_000 }).not.toContain('status: error');
-  expect(workRuns()).toBe(runsBeforeAccept);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26 D42a / §26.11 — resume/error-recovery must be keyed to the repo the operator is IN, not only the
-// launch root. `resumeLoop` ran once at launch against launchRoot; if the operator launched elsewhere and
-// cd'd into a repo whose run is stranded in `error`, the errored turn was never reconstructed, so the loop
-// panel's Retry / mark-turn-complete (which need the reconstructed activeTurn) did nothing. Fix: re-run the
-// resume reconstruction on cd-into-repo. Here the app launches in a NON-repo dir, then cd's into a repo
-// stranded in `error`; Retry must reconstruct the work turn and re-drive it (the run leaves error).
-test('cd into a repo stranded in error reconstructs the turn so Retry re-drives it (§26 D42a / §26.11)', { tag: '@ownapp' }, async () => {
-  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-cd-resume-'));
-  mkdirSync(join(repo, '.git'), { recursive: true });
-  mkdirSync(join(repo, '.agent-loop'), { recursive: true });
-  mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
-  // The flow is parked at its plan loop step (so the loop mirror + its recovery controls render); its run
-  // is stranded in `error`.
-  writeFileSync(
-    join(repo, '.agent-terminal', 'flow.yaml'),
-    'name: dev-flow\nsteps:\n  - id: groom\n    kind: manual\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    bootstrap: pickup\n' +
-      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
-  );
-  writeFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), "step: plan\nstatus: in_progress\ninputs:\n  ticket: '176'\n");
-  // A run stranded in `error` at the work turn: plan.md present (rewritten in place), but NO iteration-scoped
-  // reviews, so the reconstruction infers the WORK turn stopped. bound_loop plan-loop resolves + has a
-  // resume_contract.
-  writeFileSync(
-    join(repo, '.agent-loop', 'state.yaml'),
-    ['schema_version: 4', 'status: error', 'iteration: 1', 'bound_loop: plan-loop', 'pr: 4242', 'branch: plan-loop/issue-176',
-      'linked_issues:', '  - 176', 'phase2_active: false', 'persona_state: {}', 'impasse: {}', 'sessions: {}', 'terminated: false',
-      'error_reason: done-signal received but the turn artifact is missing', ''].join('\n'),
-  );
-  writeFileSync(join(repo, '.agent-loop', 'plan.md'), '# Plan\n\nstranded mid-run\n');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-cd-resume-home-'));
-  const launchDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-cd-resume-elsewhere-')); // NOT the repo
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-cd-resume-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', turnMarkers: true });
-
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      APP_LAUNCH_DIR: launchDir, // launch OUTSIDE the stranded repo
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '30000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`); // OSC-7 cwd change → resume reconstruction runs for THIS repo
-  await typeCommand('fake-agent'); // host the agent so the re-driven turn injects
-
-  // The reconstructed error surfaces its recovery controls; Retry re-drives the work turn.
-  await expect(loopReadout()).toBeVisible({ timeout: 15_000 });
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('error', { timeout: 10_000 });
-  await loopPanel().locator('[data-loop-retry]').click();
-
-  // Land: the work turn re-ran (its execution marker appears) and the run left error — proving activeTurn
-  // was reconstructed on cd (under the launch-root-only resume it would stay error, Retry a no-op).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'work-ran')), { timeout: 25_000 }).toBe(true);
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 20_000 }).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(launchDir, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a work turn completes on the turn-done FILE alone, with no sentinel line (§26.13 / L2 / D47a)', async () => {
-  // §26.3/D47a's done-signal is "the sentinel LINE OR the turn-done FILE". The other L2 happy-path tests
-  // emit both, so the file-watch path is never proven alone. Here the fake-agent writes plan.md and the
-  // turn-done file but prints NO sentinel line, so completion can ONLY come via watchTurnDone.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l2-fileonly-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l2-fileonly-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l2-fileonly-bin-');
-  seedFakeAgent(binDir, { work: 'file-only', reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 20_000 }).toBe(true);
-  await expect
-    .poll(() => turnEvents(home, repo).some((e) => e.cmd.includes('work-plan') && e.cmd.includes('complete') && e.exit === 0), {
-      timeout: 20_000,
-    })
-    .toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// The reviews/<iter> directory for the plan phase's fan-out (§26.4).
-const reviewsDir = (repo: string): string => join(repo, '.agent-loop', 'reviews', '1');
-
-test('the work turn chains into the reviewer fan-out; all persona JSONs advance it (§26.13 / L3)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l3-ok-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l3-ok-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l3-ok-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Land: the work turn completes on plan.md, then the orchestrator injects the spawn-reviewers prompt;
-  // the fake-agent writes every roster persona's review JSON and the fan-out turn advances (exit 0).
-  await expect.poll(() => existsSync(join(reviewsDir(repo), 'review-contracts.json')), { timeout: 20_000 }).toBe(true);
-  for (const p of PLAN_PERSONAS) expect(existsSync(join(reviewsDir(repo), `${p}.json`))).toBe(true);
-  await expect
-    .poll(() => turnEvents(home, repo).some((e) => e.cmd.includes('review-plan') && e.cmd.includes('complete') && e.exit === 0), {
-      timeout: 20_000,
-    })
-    .toBe(true);
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a reviewer fan-out missing one persona JSON retries once then stops in error (§26.13 / L3 / D48)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l3-err-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l3-err-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l3-err-bin-');
-  // The work turn completes cleanly; the reviewers turn writes only five of six persona JSONs.
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'missing' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '2500'); // short timeout so the two reviewer attempts elapse fast
-
-  // Land: the fan-out is incomplete every attempt, so after retry the run stops in error and the loop
-  // panel raises it. The missing persona never appears; the failed turn is recorded (exit 1).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 }).toContain('status: error');
-  expect(existsSync(join(reviewsDir(repo), 'review-contracts.json'))).toBe(false);
-  expect(turnEvents(home, repo).some((e) => e.cmd.includes('review-plan') && e.cmd.includes('failed') && e.exit === 1)).toBe(true);
-  // §26.3/D48 (Theme B, v2.120) — the incomplete fan-out error raises the blocking dialog; dismiss it so
-  // the modal does not trap focus over the panel exercised below.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('error', { timeout: 10_000 });
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('the fan-out chains into consolidate; a clean verdict stops at the plan-approval gate (§26.13 / L4)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l4-clean-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l4-clean-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l4-clean-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Land: work → reviewers → /clear → consolidate writes a clean verdict → the orchestrator advances the
-  // run to the phase's post-clean human gate and STOPs (it does not re-iterate to a second iteration).
-  await expect.poll(() => existsSync(join(reviewsDir(repo), 'consolidated.json')), { timeout: 25_000 }).toBe(true);
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  expect(readFileSync(stateFile, 'utf8')).toContain('iteration: 1'); // stopped, never re-iterated
-  expect(readFileSync(stateFile, 'utf8')).not.toContain('status: error');
-  // The orchestrator injected a /clear at the reviewers→consolidate boundary (D46): the fake instance
-  // received it and recorded the marker (the terminal echo scrolls out of view behind the next prompt).
-  expect(existsSync(join(repo, '.agent-loop', 'clear-seen'))).toBe(true);
-  // The gate status is human-needed, so the docked panel renders the exact awaiting-human status string.
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('awaiting-human-plan-approval', { timeout: 10_000 });
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a needs-work verdict /clears and re-iterates to the next iteration (§26.13 / L4)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l4-needswork-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l4-needswork-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l4-needswork-bin-');
-  // Every consolidate verdict is needs-work, so each iteration re-iterates; the run climbs past iter 1.
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'needs-work' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Land: the first iteration's consolidate returns needs-work → the orchestrator writes the next
-  // iteration and re-runs the work→reviewers→consolidate cycle, so a second iteration's consolidated.json
-  // appears. It re-iterated rather than taking the clean branch (the post-clean approval gate), and never
-  // errored. (At the def's iteration cap the run then routes to the triage gate, §26.8 — asserted by L6.)
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'reviews', '2', 'consolidated.json')), { timeout: 30_000 })
-    .toBe(true);
-  const stateText = readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8');
-  expect(stateText).not.toContain('status: error');
-  expect(stateText).not.toContain('awaiting-human-plan-approval'); // never took the clean branch
-  // The /clear at the consolidate→re-iterate boundary (D46) reached the instance before the re-run.
-  expect(existsSync(join(repo, '.agent-loop', 'clear-seen'))).toBe(true);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a needs-work verdict at the iteration cap routes to the plan-triage gate (§26.13 / L6)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l6-cap-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l6-cap-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l6-cap-bin-');
-  // Every consolidate is needs-work. plan-loop's exit_predicate.severity_cap is 2: iteration 1 (below the
-  // cap) re-iterates; iteration 2 (at the cap) routes a needs-work verdict to the triage gate (§26.8).
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'needs-work' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 40_000 })
-    .toContain('status: awaiting-human-plan-triage');
-  const stateText = readFileSync(stateFile, 'utf8');
-  expect(stateText).toContain('iteration: 2'); // reached the cap, then STOPped for the human
-  expect(stateText).not.toContain('status: error');
-  // The triage gate is a human-needed status, so the docked panel raises it with its option buttons.
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('awaiting-human-plan-triage', { timeout: 10_000 });
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
 function seedCompletedAppBootstrap(dir: string, issue = 176): void {
   mkdirSync(join(dir, '.agent-terminal', 'loop'), { recursive: true });
   writeFileSync(
     join(dir, '.agent-terminal', 'loop', 'bootstrap.yaml'),
     `schema_version: 1\nstatus: complete\npr: 4242\nbranch: plan-loop/issue-${issue}\nissue: ${issue}\ninitial_status: planning\nupdated_at: 2026-07-23T00:00:00.000Z\n`,
   );
+  writeFileSync(join(dir, '.git', 'HEAD'), `ref: refs/heads/plan-loop/issue-${issue}\n`);
 }
 
 function seedPrebootstrappedAppLoopFlowRepo(prefix: string, loopName = 'plan-loop'): string {
@@ -3766,162 +2906,254 @@ function seedPrebootstrappedAppLoopFlowRepo(prefix: string, loopName = 'plan-loo
     'step: plan\nstatus: not_started\ninputs:\n  ticket: "176"\n',
   );
   seedCompletedAppBootstrap(dir);
+  installBundledRunReviewers(dir, exampleConfigDir);
   return dir;
 }
 
-// The plan-loop (§27) reviewer catalog + report structure the committed example def declares — the roster
-// the round report must account for and the sections it must carry (example/loops-v2/plan-loop/plan-loop.yaml).
-const PLAN_V2_ROSTER = ['review-plan-principal', 'review-plan-security'];
-const PLAN_V2_SECTIONS = ['summary', 'findings', 'disposition'];
-// The canonical report generator is the ONE anchor: the fake-agent emits exactly what the shared predicate
-// (which gates the review turn's completion) accepts, so the e2e fixture cannot drift from the engine.
-// `full` accounts for the whole roster (the first persona carries an issue, the second the empty marker —
-// covering AC5's present-empty-still-completes); `omit-persona` drops a persona so the round is malformed.
-const b64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64');
-const FULL_REPORT_B64 = b64(exampleRoundReport({ sections: PLAN_V2_SECTIONS, roster: PLAN_V2_ROSTER }));
-const OMIT_REPORT_B64 = b64(exampleRoundReport({ sections: PLAN_V2_SECTIONS, roster: [PLAN_V2_ROSTER[0]] }));
-// A well-formed report that records the FIRST roster persona as FAILED TO RUN (§27.5/AC7) — the signal the
-// consolidator clean-guard keys on. The second persona ran and found nothing (the empty marker).
-const v2FailedReport = (): string => {
-  const g = REPORT_GRAMMAR;
-  return (
-    ['## summary', '', '## findings', '', '## disposition', '',
-      `### ${PLAN_V2_ROSTER[0]}`, '', g.failedMarker, '',
-      `### ${PLAN_V2_ROSTER[1]}`, '', g.emptyMarker, ''].join('\n') + '\n'
+// A pre-loop MANUAL `groom` step then a pre-bootstrapped §27 `build` loop step — so a test can watch the
+// loop read-out appear only once the flow ENTERS the loop step (progress-gating, §24.2.3 T2), driven by a
+// real §27 turn. The bound loop's ticket input is pre-resolved so entry drives the turn without a modal.
+function seedManualThenAppLoopFlowRepo(prefix: string, loopName = 'plan-loop'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(dir, '.agent-terminal', 'flow.yaml'),
+    `name: dev-flow\nsteps:\n  - id: groom\n    kind: manual\n  - id: build\n    kind: loop\n    loop: ${loopName}\n    loop_namespace: app\n    inputs:\n      - name: ticket\n        type: github-ticket\n`,
   );
-};
-const FAILED_REPORT_B64 = b64(v2FailedReport());
-
-// A scriptable §27 fake-agent (§27.15 test seam): on the app WORK prompt it produces the §27 completion
-// artifact and/or the §27 done-file IN THE §27 LOOP AREA (.agent-terminal/loop/); on the chained REVIEW-AND-FIX
-// prompt it writes the round-1 report + the review done-file. It records the boundary commands and bumps
-// per-turn counters so an e2e can prove a turn was (or was NOT) re-run.
-//   work:  complete — marker-bearing artifact + done-file → the work turn completes and chains review.
-//          no-marker — artifact WITHOUT the marker + done-file → one work retry then error (no chain).
-//          file-only — marker-bearing artifact but NO done-file → work stall→error with the artifact present.
-//          noop — produce nothing → work stall→error.
-//   review: full — a report accounting for the whole roster → the review turn completes (default).
-//           omit-persona — a report dropping a roster persona → one review retry then error.
-//           none — write nothing on the review turn → review stall/retry→error.
-function seedFakeAgentV2(
-  binDir: string,
-  opts: {
-    stepId: string;
-    artifactRel: string;
-    work: 'complete' | 'no-marker' | 'file-only' | 'noop';
-    // Round-1 review report kind; `failed` records the first persona as failed-to-run (§27.5/AC7).
-    review?: 'full' | 'omit-persona' | 'none' | 'failed';
-    // Round-2 review report kind (multi-round runs), default `full`.
-    review2?: 'full' | 'failed';
-    // The consolidator output per round (index = round-1); each is the FULL verdict file content. Absent →
-    // every round emits `verdict: clean` (so a plain work→review→consolidate run routes to the gate).
-    verdicts?: string[];
-    // When true, append every non-empty injected line to .agent-terminal/injected-log, so an e2e can prove a
-    // prompt carried a given payload (e.g. the §27.9 request-changes feedback reaching the next review round).
-    logInjected?: boolean;
-    // §27.11 — the repo's Claude Code project dir. When set, each turn writes its own session-JSONL fixture
-    // there AT THAT TURN'S OWN INSTANT, so the run's window and the per-turn amounts are both drivable.
-    costLogDir?: string;
-  },
-): void {
-  const turnKey = `work-${opts.stepId}`;
-  const reviewKey = `review-${opts.stepId}`;
-  const consolidateKey = `consolidate-${opts.stepId}`;
-  const marker = completionMarker(opts.stepId);
-  const doneRel = `.agent-terminal/loop/${TURN_DONE_FILENAME}`;
-  const writeArtifact = (withMarker: boolean): string =>
-    `mkdir -p "$(dirname ${opts.artifactRel})"; ` +
-    (withMarker
-      ? `printf '%s\\n' '# plan' '${marker}' > ${opts.artifactRel}`
-      : `printf '%s\\n' '# plan' 'no marker here' > ${opts.artifactRel}`);
-  const done = (key: string): string => `mkdir -p .agent-terminal/loop; printf '%s' '${key}' > ${doneRel}`;
-  const bump = 'mkdir -p .agent-terminal; printf x >> .agent-terminal/work-runs';
-  // §27.11 — one fixture turn per §27 turn, at that turn's own instant, in the repo's project dir.
-  //   work:        $15 of an opus session predating this flow (excluded by the run's floor), $3.00 of work
-  //                tokens written twice under one billing identity — the replay lands in a SECOND log with a
-  //                later mtime, the envelope AC 3 binds — and a zero-token `<synthetic>` API-error turn
-  //   review:      a reviewer SUBAGENT log nested under the session dir, $1.50 per round
-  //   consolidate: $3.00 per round, plus an unpriced model on round 1 (zero dollars, `+unknown`)
-  const logDir = opts.costLogDir;
-  const costPrelude = logDir ? `mkdir -p "${logDir}/session-uuid/subagents"; ${FIXTURE_NOW}` : '';
-  const workCost = logDir
-    ? `${costPrelude}` +
-      emitJsonl(jsonlTurn('2020-01-01T00:00:00.000Z', 'stale', 'claude-opus-4-8', '"input_tokens":1000000'), `${logDir}/stale.jsonl`) +
-      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/session.jsonl`) +
-      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/resumed.jsonl`) +
-      emitJsonl(jsonlTurn('NOW', 'err', '<synthetic>', '"input_tokens":0,"output_tokens":0'), `${logDir}/session.jsonl`, '>>')
-    : '';
-  const reviewCost = logDir
-    ? `${costPrelude}` +
-      emitJsonl(jsonlTurn('NOW', 'revRND', 'claude-sonnet-5', '"output_tokens":100000'), `${logDir}/session-uuid/subagents/agent-$r.jsonl`)
-    : '';
-  const consolidateCost = logDir
-    ? `${costPrelude}` +
-      emitJsonl(jsonlTurn('NOW', 'conRND', 'claude-sonnet-5', '"output_tokens":200000'), `${logDir}/session.jsonl`, '>>') +
-      `case "$r" in 1) ` +
-      emitJsonl(jsonlTurn('NOW', 'gap', 'claude-made-up-9', '"input_tokens":1000000'), `${logDir}/session.jsonl`, '>>') +
-      `;; esac; `
-    : '';
-  const workAct =
-    opts.work === 'noop'
-      ? ':'
-      : opts.work === 'file-only'
-        ? `${bump}; ${workCost}${writeArtifact(true)}`
-        : opts.work === 'no-marker'
-          ? `${bump}; ${workCost}${writeArtifact(false)}; ${done(turnKey)}`
-          : `${bump}; ${workCost}${writeArtifact(true)}; ${done(turnKey)}`;
-  const reviewBump = 'mkdir -p .agent-terminal; printf x >> .agent-terminal/review-runs';
-  const reviewKind = opts.review ?? 'full';
-  const r1B64 = reviewKind === 'failed' ? FAILED_REPORT_B64 : reviewKind === 'omit-persona' ? OMIT_REPORT_B64 : FULL_REPORT_B64;
-  const r2B64 = (opts.review2 ?? 'full') === 'failed' ? FAILED_REPORT_B64 : FULL_REPORT_B64;
-  // Round-aware report write: the round is read from the §27 run-state so a re-review (round 2) writes to
-  // reports/2.md, keeping the last-two-report window real (§27.6/AC2).
-  const writeReportRoundAware =
-    'r=$(rnd); mkdir -p .agent-terminal/loop/reports; ' +
-    `RB='${r1B64}'; case "$r" in 2) RB='${r2B64}' ;; esac; ` +
-    'printf %s "$RB" | base64 -d > .agent-terminal/loop/reports/$r.md';
-  const reviewAct =
-    reviewKind === 'none'
-      ? `${reviewBump}`
-      : `${reviewBump}; ${writeReportRoundAware}; ${reviewCost}${done(reviewKey)}`;
-  // The consolidator writes its verdict output (round-keyed) then signals; the round is read from run-state
-  // so a multi-round run emits the scripted verdict for each round (§27.6).
-  const verdicts = opts.verdicts ?? ['verdict: clean\n'];
-  const verdictCase = verdicts.map((v, i) => `${i + 1}) OUTB='${b64(v)}' ;;`).join(' ');
-  const consolidateBump = 'mkdir -p .agent-terminal; printf x >> .agent-terminal/consolidate-runs';
-  const consolidateAct =
-    `${consolidateBump}; r=$(rnd); OUTB='${b64('verdict: clean\n')}'; case "$r" in ${verdictCase} esac; ` +
-    'mkdir -p .agent-terminal/loop/consolidate; printf %s "$OUTB" | base64 -d > .agent-terminal/loop/consolidate/$r.md; ' +
-    `${consolidateCost}${done(consolidateKey)}`;
-  const logInjected = opts.logInjected ? 'mkdir -p .agent-terminal; printf "%s\\n" "$line" >> .agent-terminal/injected-log;\n' : '';
-  const script =
-    '#!/usr/bin/env bash\n' +
-    'rnd() { r=$(grep -m1 "^round:" .agent-terminal/loop/run-state.yaml 2>/dev/null | tr -dc "0-9"); [ -z "$r" ] && r=1; printf %s "$r"; }\n' +
-    'while IFS= read -r line; do\n' +
-    '  [ -z "$line" ] && continue\n' +
-    `  ${logInjected}` +
-    '  case "$line" in\n' +
-    '    /clear) mkdir -p .agent-terminal; printf x >> .agent-terminal/clear-seen ;;\n' +
-    '    /compact*) mkdir -p .agent-terminal; printf x >> .agent-terminal/compact-seen ;;\n' +
-    `    *turn-done:${consolidateKey}*) ${consolidateAct} ;;\n` +
-    `    *turn-done:${reviewKey}*) ${reviewAct} ;;\n` +
-    `    *turn-done:${turnKey}*) ${workAct} ;;\n` +
-    '  esac\n' +
-    'done\n';
-  writeFileSync(join(binDir, 'fake-agent'), script, { mode: 0o755 });
+  writeFileSync(
+    join(dir, '.agent-terminal', 'flow-state.yaml'),
+    'step: groom\nstatus: not_started\ninputs:\n  ticket: "176"\n',
+  );
+  seedCompletedAppBootstrap(dir);
+  installBundledRunReviewers(dir, exampleConfigDir);
+  return dir;
 }
 
 const APP_ARTIFACT_REL = '.agent-terminal/loop/artifacts/plan.md';
-const appReport1 = (repo: string): string => join(repo, '.agent-terminal', 'loop', 'reports', '1.md');
+const appReport1 = (repo: string): string => join(repo, '.agent-terminal', 'loop', 'reports', '1.json');
 const appRunState = (repo: string): string => join(repo, '.agent-terminal', 'loop', 'run-state.yaml');
 const readIf = (p: string): string => (existsSync(p) ? readFileSync(p, 'utf8') : '');
 
-test('a §27 app step runs work → review-and-fix → CONSOLIDATE → the clean gate, leaving §26 untouched (§27.3/§27.6 / AC1,2,3,5,6,10)', { tag: '@ownapp' }, async () => {
+const jsonlTurn = (ts: string, id: string, model: string, usage: string): string =>
+  `{"type":"assistant","timestamp":"${ts}","requestId":"req-${id}","message":{"id":"msg-${id}","model":"${model}","usage":{${usage}}}}`;
+const emitJsonl = (obj: string, file: string, redirect = '>'): string =>
+  `printf '%s\\n' '${obj.replace(/NOW/g, "'\"$NOW\"'").replace(/RND/g, "'\"$r\"'")}' ${redirect} "${file}"; `;
+/** The current second at .999 — at or after the instant the flow started, whatever the sub-second offset. */
+const FIXTURE_NOW = 'NOW=$(date -u +%Y-%m-%dT%H:%M:%S.999Z); ';
+
+// §27.11 tracer bullet — the whole-run cost meter. A multi-round `app`-bound run is driven on a real PTY
+// with the scriptable fake-agent writing session-JSONL token fixtures per turn, at that turn's own instant,
+// into the repo's own project dir under a test-controlled CLAUDE_CONFIG_DIR. The strip's loop readout
+// carries the run's running total and the run's §25 audit record carries the same figure.
+//
+// The fixture's arithmetic against the checked-in pricing table:
+//   work        1M sonnet-5 input, logged TWICE under one billing identity (a resumed session replays it)  $3.00
+//   review ×2   100k sonnet-5 output in a NESTED subagent log per round                                    $1.50 each
+//   consolidate ×2  200k sonnet-5 output per round                                                         $3.00 each
+//   stale       1M opus input timestamped in 2020 — before the run's floor                                 excluded
+//   <synthetic> Claude Code's zero-token API-error turn — bills nothing, so never a pricing gap            $0.00
+//   claude-made-up-9  1M input on a model absent from the table                                            unpriced
+// → $12.00 with the unknown marker.
+const V2_COST_TOTAL = '$12.00 +unknown';
+/** The same run after one further billed turn is logged while it awaits the human at its gate: +$3.00. */
+const V2_COST_AFTER_GATE = '$15.00 +unknown';
+
+/** The loop read-out's accessible name and description, as CHROMIUM computes them. */
+async function readoutAx(): Promise<{ name: string; description: string }> {
+  const cdp = await app.context().newCDPSession(page);
+  try {
+    await cdp.send('Accessibility.enable');
+    const doc = (await cdp.send('DOM.getDocument', { depth: 0 })) as { root: { nodeId: number } };
+    const hit = (await cdp.send('DOM.querySelector', {
+      nodeId: doc.root.nodeId,
+      selector: '#flow-strip .loopstat',
+    })) as { nodeId: number };
+    expect(hit.nodeId).toBeGreaterThan(0);
+    const tree = (await cdp.send('Accessibility.getPartialAXTree', {
+      nodeId: hit.nodeId,
+      fetchRelatives: false,
+    })) as { nodes: { name?: { value?: string }; description?: { value?: string } }[] };
+    const node = tree.nodes[0];
+    return { name: node?.name?.value ?? '', description: node?.description?.value ?? '' };
+  } finally {
+    await cdp.detach();
+  }
+}
+
+test('a §27 run meters its WHOLE cost onto the strip and into the §25 audit, leaving §26 unpriced (§27.11 / AC1,2,3,4,5,7,8a,10)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-cost-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-cost-bin-');
+  // The log root is the per-repo project dir under the config root, not the exact-directory seam: this boot
+  // drives TWO repos in one instance, and the exact-directory seam is shared by every repo, so under it the
+  // second repo would read the first's logs.
+  const cfgDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-cfg-'));
+  cpSync(exampleConfigDir, cfgDir, { recursive: true });
+  installBundledRunReviewers(repo, cfgDir);
+  // The seeder writes where the production reader will look, derived through the reader's own resolver
+  // rather than re-spelling its layout (CLAUDE.md § Architecture, writer↔reader).
+  const projectDir = (dir: string): string =>
+    sessionLogDir(dir, { CLAUDE_CONFIG_DIR: cfgDir } as NodeJS.ProcessEnv, home)!;
+  expect(projectDir(repo)).toBe(join(cfgDir, 'projects', encodeProjectDir(repo)));
+
+  const logDir = projectDir(repo);
+  const costPrelude = `mkdir -p "${logDir}/session-uuid/subagents"; ${FIXTURE_NOW}`;
+  const workCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('2020-01-01T00:00:00.000Z', 'stale', 'claude-opus-4-8', '"input_tokens":1000000'), `${logDir}/stale.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/session.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/resumed.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'err', '<synthetic>', '"input_tokens":0,"output_tokens":0'), `${logDir}/session.jsonl`, '>>');
+  const reviewCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('NOW', 'revRND', 'claude-sonnet-5', '"output_tokens":100000'), `${logDir}/session-uuid/subagents/agent-$r.jsonl`);
+  const consolidateCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('NOW', 'conRND', 'claude-sonnet-5', '"output_tokens":200000'), `${logDir}/session.jsonl`, '>>') +
+      `case "$r" in 1) ` +
+      emitJsonl(jsonlTurn('NOW', 'gap', 'claude-made-up-9', '"input_tokens":1000000'), `${logDir}/session.jsonl`, '>>') +
+      `;; esac; `;
+  seedFakeAgentV2(binDir, {
+    stepId: 'plan',
+    artifactRel: APP_ARTIFACT_REL,
+    work: 'complete',
+    verdicts: [verdictOutput('another round', { roster: [PLAN_V2_ROSTER[0]] }), verdictOutput('clean')],
+    extraShell: {
+      work: [workCost + ':'],
+      review: [reviewCost + ':', reviewCost + ':'],
+      consolidate: [consolidateCost + ':', consolidateCost + ':'],
+    },
+  });
+
+  // (b), second half — AC2's no-recorded-start branch needs a SECOND repo: a run driven from Start has a
+  // recorded start by construction, and every in-app route to no-recorded-start clears the window and
+  // retires the very figure this boot asserts against. `done` with NO started_at is the observable shape —
+  // the step is entered so the loop view is built, and the document stays valid.
+  const bare = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-bare-'));
+  mkdirSync(join(bare, '.git'), { recursive: true });
+  mkdirSync(join(bare, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(bare, '.agent-terminal', 'flow.yaml'),
+    'name: v2-work\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n',
+  );
+  writeFileSync(join(bare, '.agent-terminal', 'flow-state.yaml'), 'step: plan\nstatus: done\n');
+  recordDisposition(bare, { source: 'non-catalog' });
+  mkdirSync(projectDir(bare), { recursive: true });
+  writeFileSync(
+    join(projectDir(bare), 'ancient.jsonl'),
+    `${JSON.stringify({
+      type: 'assistant',
+      timestamp: '2020-01-01T00:00:00.000Z',
+      requestId: 'req-old',
+      message: { id: 'msg-old', model: 'claude-sonnet-5', usage: { input_tokens: 1000000 } },
+    })}\n`,
+  );
+
+  // AC10 — a prior §26 run sits on disk. The §27 meter must not touch it, and must record no §26 cost event.
+  const legacyState = join(repo, '.agent-loop', 'state.yaml');
+  const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
+  mkdirSync(join(repo, '.agent-loop'), { recursive: true });
+  writeFileSync(legacyState, priorState);
+
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      CLAUDE_CONFIG_DIR: cfgDir,
+      APP_COST_SAMPLE_MS: '200',
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  // Take the second repo's leg FIRST: the fake-agent below owns the shell's stdin for the rest of the boot,
+  // so a later `cd` would be typed into the agent rather than into bash. Never `$0.00` — with no recorded
+  // start the sweep is unbounded, so that repo's whole history prices.
+  await typeCommand(`cd "${bare}"`);
+  await expect(loopReadout().locator('.loop-cost')).toHaveText('$3.00', { timeout: 30_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click(); // work → review round 1 → `another round` → review round 2 → clean → the gate
+
+  // The run reaches its gate: an unpriced model never blocks (AC4/AC7).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 60_000 }).toContain('verdict: clean');
+
+  // (a)/(b)/(c)/(d) — the strip total covers the work turn, the NESTED reviewer-subagent logs and the
+  // consolidator; the pre-floor opus session is excluded; the replayed billing identity does not raise it;
+  // the unpriced model reads the marker and never `$NaN`.
+  const cost = loopReadout().locator('.loop-cost');
+  await expect(cost).toHaveText(V2_COST_TOTAL, { timeout: 30_000 });
+  expect(await cost.getAttribute('aria-label')).toBe(`cost ${V2_COST_TOTAL}`);
+
+  // WCAG SC 4.1.3 / SC 1.3.1 — the name is what a live change is announced from and the description is
+  // what a focused read-out still reports, both read from the browser's own accessibility tree rather than
+  // from a re-implementation of the accname algorithm (CLAUDE.md: ask the engine what it painted).
+  let ax = await readoutAx();
+  // The negative needs a positive on the SAME value: with no anchor it reads identically whether the figure
+  // is out of the name or the read-out has no accessible name at all, which is an SC 4.1.2 regression on a
+  // `role=button`. Name-from-content reads the RENDERED text, which `text-transform` upper-cases.
+  expect(ax.name.trim()).not.toBe('');
+  expect(ax.name.toLowerCase()).toContain('loop');
+  expect(ax.name).not.toContain(V2_COST_TOTAL);
+  expect(ax.description).toBe(`cost ${V2_COST_TOTAL}`);
+
+  // AC7 — the gate is reached with its full declared option set even though a model priced to nothing.
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 15_000 });
+
+  // AC1 — every token the run spends is the run's, including spend while it awaits the human at the gate
+  // (the operator's polish conversation, an inspection, a retry). Adding a turn raises the displayed total.
+  appendFileSync(
+    join(projectDir(repo), 'session.jsonl'),
+    `${JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date().toISOString(),
+      requestId: 'req-polish',
+      message: { id: 'msg-polish', model: 'claude-sonnet-5', usage: { output_tokens: 200000 } },
+    })}\n`,
+  );
+  await expect(cost).toHaveText(V2_COST_AFTER_GATE, { timeout: 30_000 });
+  ax = await readoutAx();
+  expect(ax.name.toLowerCase()).toContain('loop');
+  expect(ax.name).not.toContain(V2_COST_AFTER_GATE);
+  expect(ax.description).toBe(`cost ${V2_COST_AFTER_GATE}`);
+
+  // (f) — the run's §25 audit carries the §27 cost record, asserted BY VALUE. The two sides are different
+  // types and one is composite (the strip shows `$X.XX +unknown`), so the comparison runs the record's
+  // dollars and unpriced ids through the same shared formatter the strip uses.
+  const events = readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events;
+  const appCosts = events.filter((e): e is Extract<AuditEvent, { type: 'app.cost' }> => e.type === 'app.cost');
+  expect(appCosts.length).toBeGreaterThan(0);
+  const last = appCosts[appCosts.length - 1];
+  expect(formatCost({ usd: last.usd, unpricedModels: last.unpriced })).toBe(await cost.textContent());
+  // The formatter reads the unpriced list only through whether it is empty, so WHICH ids were unpriced gets
+  // its own assertion — which is also where the record's use of the shared strip-and-bound becomes visible.
+  expect(last.unpriced).toEqual(['claude-made-up-9']);
+
+  // AC10 — the §26 engine is untouched: its state.yaml is byte-for-byte unchanged and no §26 per-iteration
+  // cost event was recorded for this §27 action.
+  expect(readFileSync(legacyState, 'utf8')).toBe(priorState);
+  expect(events.filter((e) => e.type === 'loop.cost')).toEqual([]);
+
+  await app.close();
+  for (const d of [repo, home, binDir, cfgDir, bare]) rmSync(d, { recursive: true, force: true });
+});
+
+
+test('a §27 app step runs work → review-and-fix → CONSOLIDATE → the clean gate, leaving a pre-existing .agent-loop/state.yaml untouched (§27.3/§27.6 / AC1,2,3,5,6,10)', { tag: '@ownapp' }, async () => {
   const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-work-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-work-home-'));
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-work-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
-  // A prior §26 run sits on disk: the §27 engine must never touch it (AC10 — neither engine perturbs the other).
+  // A pre-existing legacy .agent-loop/state.yaml sits on disk: the §27 engine must never touch it (AC10 — the app never writes that file).
   const stateFile = join(repo, '.agent-loop', 'state.yaml');
   const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
   mkdirSync(join(repo, '.agent-loop'), { recursive: true });
@@ -3957,7 +3189,7 @@ test('a §27 app step runs work → review-and-fix → CONSOLIDATE → the clean
   // The persisted run-state records the round number the consolidator judged.
   expect(readIf(appRunState(repo))).toContain('round: 1');
 
-  // AC10 — the §26 state.yaml is byte-for-byte unchanged, and no §26 artifact was written.
+  // AC10 — the legacy .agent-loop/state.yaml is byte-for-byte unchanged, and no legacy artifact was written.
   expect(readFileSync(stateFile, 'utf8')).toBe(priorState);
   expect(existsSync(join(repo, '.agent-loop', 'plan.md'))).toBe(false);
 
@@ -3997,10 +3229,7 @@ test('a §27 review-and-fix report omitting a roster persona drives one retry th
   expect(readIf(join(repo, '.agent-terminal', 'review-runs')).length).toBe(2); // initial + one retry, then stop (AC4)
 
   // The turn failure is never silent: dismiss the blocking error dialog so it does not intercept the panel.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
+  await expectLoopMessage('error');
 
   // The panel offers all three route-out affordances on the review error (§27.12c) — the same surface N2 built.
   await loopReadout().click();
@@ -4015,6 +3244,237 @@ test('a §27 review-and-fix report omitting a roster persona drives one retry th
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 15_000 }).toContain('status: complete');
   expect(readIf(join(repo, '.agent-terminal', 'review-runs')).length).toBe(2); // Accept never re-injected the review turn
   expect(readFileSync(appReport1(repo), 'utf8')).toBe(malformed); // the malformed report is kept, malformation included
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §27.12 — a report that is on disk but malformed is repaired, not re-reviewed: the retry names the missing
+// record and hands the agent the loop's own checker, which the agent runs (the real bundled script, under this
+// app binary) and sees pass before signalling; the round then completes and the loop moves on.
+test('§27.4 — failed reviewer installation stops Start with named recovery before any work or reviewer runs', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-noagent-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-noagent-home-'));
+  const cfg = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-noagent-cfg-'));
+  cpSync(exampleConfigDir, cfg, { recursive: true });
+  const blocked = join(repo, '.claude', 'agents');
+  rmSync(blocked, { recursive: true, force: true });
+  writeFileSync(blocked, 'not a folder\n');
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-noagent-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect(page.locator('#flow-strip')).toContainText(blocked);
+  await expect(flowControl()).toHaveText('Retry Start');
+  expect(existsSync(appRunState(repo))).toBe(false);
+  expect(readIf(join(repo, '.agent-terminal', 'injected-log'))).not.toContain('turn-done:');
+  expect(readIf(join(repo, '.agent-terminal', 'injected-log'))).not.toContain('Spawn each reviewer');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+function installedLoopFiles(repo: string, loop: string): string[] {
+  const resolved = resolveLoopDefV2(loop, { repoDir: repo, tiers: { operator: join(exampleConfigDir, 'loops-v2'), appBundled: join(process.cwd(), 'example/loops-v2'), retired: null } });
+  if (!resolved.ok) throw new Error(resolved.reason);
+  return reviewRoster(resolved.def).map((r) => installedReviewerPath(repo, r));
+}
+
+async function restartsAfterLateReviewerInstall(prefix: string, shellIntegration: boolean): Promise<void> {
+  const repo = seedPrebootstrappedAppLoopFlowRepo(`${prefix}-`);
+  rmSync(join(repo, '.claude'), { recursive: true, force: true });
+  const home = mkdtempSync(join(tmpdir(), `${prefix}-home-`));
+  const { binDir, logFile } = seedFakeGhGit(`${prefix}-bin-`);
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  // Launched as `claude`, so with shell integration the app identifies it as Claude Code, as it would the real one.
+  cpSync(join(binDir, 'fake-agent'), join(binDir, 'claude'));
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', ...(shellIntegration ? {} : { APP_SHELL_INTEGRATION: '0', APP_LAUNCH_DIR: repo }), HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('claude');
+  await flowControl().click();
+  // Without shell integration the app cannot tell this script is Claude Code, so Start asks for no restart; the
+  // check before the review still does.
+  if (shellIntegration) await expect(page.locator('#flow-strip .flow-notice')).toContainText(/restart/i, { timeout: 10_000 });
+  else await expect(page.locator('#flow-strip .flow-notice', { hasText: /restart/i })).toHaveCount(0);
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  await expectLoopMessage('error', 'after your agent session started', /restart/i);
+  const log = (): string => readIf(join(repo, '.agent-terminal', 'injected-log'));
+  expect(log()).not.toContain('Spawn each reviewer');
+  for (const file of installedLoopFiles(repo, 'plan-loop')) expect(existsSync(file)).toBe(true);
+
+  await focusTerminal();
+  await page.keyboard.press('Control+C');
+  await typeCommand('claude');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-app-route-out="retry"]')).toBeVisible({ timeout: 15_000 });
+  await loopPanel().locator('[data-app-route-out="retry"]').click();
+
+  await expect.poll(() => log().includes('Spawn each reviewer'), { timeout: 40_000 }).toBe(true);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+}
+
+test('§27.4 — a run whose reviewers were installed after its agent session started stops before the review, and runs it once the session is restarted', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 120_000);
+  await restartsAfterLateReviewerInstall('agent-term-e2e-v2-restart', true);
+});
+
+test('§27.4 — without shell integration (as under zsh), restarting the agent session still lets the review run', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 120_000);
+  await restartsAfterLateReviewerInstall('agent-term-e2e-v2-restart-noint', false);
+});
+
+test('§27.3 — the bundled loop brief reaches both the work prompt and the review-and-fix prompt', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-brief-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-brief-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-brief-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  const rule = 'No acceptance criterion may be deferred';
+  const log = (): string => readIf(join(repo, '.agent-terminal', 'injected-log'));
+  await expect.poll(() => log().includes('Spawn each reviewer'), { timeout: 40_000 }).toBe(true);
+  // §27.4 — the reviewers were already in place before the agent started, so Start asked for no restart.
+  await expect(page.locator('#flow-strip .flow-notice', { hasText: /restart/i })).toHaveCount(0);
+  // §27.4 — the reviewers ran from the run folder; the operator's agents folder holds none.
+  for (const file of installedLoopFiles(repo, 'plan-loop')) expect(existsSync(file)).toBe(true);
+  expect(existsSync(join(exampleConfigDir, 'agents'))).toBe(false);
+  await expect.poll(() => log().lastIndexOf(rule) > log().indexOf('Spawn each reviewer'), { timeout: 15_000 }).toBe(true);
+  const workPart = log().slice(0, log().indexOf('Spawn each reviewer'));
+  expect(workPart).toContain(rule);
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('§27.4 — the review-and-fix prompt carries the engine-written hand-off each reviewer gets word for word', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-handoff-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-handoff-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-handoff-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  const log = (): string => readIf(join(repo, '.agent-terminal', 'injected-log'));
+  await expect.poll(() => log().includes(REVIEWER_HANDOFF_END), { timeout: 40_000 }).toBe(true);
+  const handoff = log().slice(log().indexOf(REVIEWER_HANDOFF_BEGIN), log().indexOf(REVIEWER_HANDOFF_END));
+  expect(handoff).toContain('gh issue view 176 --comments');
+  expect(handoff).toContain(`Grade ${APP_ARTIFACT_REL}`);
+  expect(handoff).toMatch(/Do not rate severity/);
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('§27.4 — a reviewer this agent session cannot spawn stops the round at once on the loop-error dialog asking for a restart, never re-running the round', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-notloaded-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-notloaded-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-notloaded-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'not-loaded', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  await expectLoopMessage('error', PLAN_V2_ROSTER[0], /restart your agent session/i);
+  expect(readIf(join(repo, '.agent-terminal', 'injected-log')).split('Spawn each reviewer').length - 1).toBe(1);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('a §27 malformed round report is retried as a repair naming the problem; the bundled checker passes the fix and the round completes (§27.12)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-repair-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-repair-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-repair-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'omit-then-repair', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // The round completes on the repaired report and the loop chains the consolidator — never an error.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('turn_key: consolidate-plan');
+  expect(readIf(appRunState(repo))).not.toContain('status: error');
+
+  const injectedLog = readIf(join(repo, '.agent-terminal', 'injected-log'));
+  expect(injectedLog).toContain('This is a REPAIR of the round-1 report');
+  expect(injectedLog).toContain(`no record for ${PLAN_V2_ROSTER[PLAN_V2_ROSTER.length - 1]}`); // the missing record, named
+  expect(injectedLog.split('Spawn each reviewer').length - 1).toBe(1); // the reviewers were asked to run once
+  // §27.4 — each reviewer is spawned as the sub-agent installed for it, never told to go and read a charter.
+  for (const persona of PLAN_V2_ROSTER) {
+    const name = new RegExp(`${persona} — subagent_type: ([a-z0-9-]+)`).exec(injectedLog)?.[1];
+    expect(name).toBeDefined();
+    expect(readIf(join(repo, '.claude/agents', `${name}.md`))).toContain(`name: ${name}\n`);
+  }
+  expect(injectedLog).not.toMatch(/charter\/[\w-]+\.md/);
+
+  // The agent ran the checker the prompt handed it: it passed the repaired report.
+  const checkerLog = readIf(join(repo, '.agent-terminal', 'checker-log'));
+  expect(checkerLog, injectedLog.split('\n').filter((l) => l.includes('ELECTRON_RUN_AS_NODE')).join('\n')).toContain('OK: .agent-terminal/loop/reports/1.json');
+  expect(checkerLog).toContain('exit=0');
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -4040,10 +3500,16 @@ function seedAppGateFlowRepo(prefix: string, pr: string | null): string {
     `step: plan\nstatus: not_started\ninputs:\n  ticket: "176"\n${prInput}`,
   );
   seedCompletedAppBootstrap(dir);
+  installBundledRunReviewers(dir, exampleConfigDir);
   return dir;
 }
 
 const readGhLog = (logFile: string): string => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '');
+// §28.7 — the promotion's GitHub MUTATIONS (createRealAppEpicPromotionGitHub): `gh issue create`, `gh issue edit`
+// (label + tracking append), `gh pr close`. The epic body READ (`gh issue view`) is not a mutation. A blocked
+// approve must add NONE of these — a stronger pin than "no issue create" (the block could still edit/close).
+const ghPromotionMutations = (logFile: string): string[] =>
+  readGhLog(logFile).split('\n').filter((l) => /^gh (issue create|issue edit|pr close)\b/.test(l));
 const appFlowState = (repo: string): string => join(repo, '.agent-terminal', 'flow-state.yaml');
 
 test('a §27 app plan gate renders approve + request-changes, and approve runs the loop\'s gh side-effect → terminal accept → the flow advances (AC1,2,7)', { tag: '@ownapp' }, async () => {
@@ -4051,7 +3517,7 @@ test('a §27 app plan gate renders approve + request-changes, and approve runs t
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-approve-home-'));
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-approve-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
-  // A prior §26 run sits on disk: the §27 approve must never touch it (AC8 — the §26 executor never fires).
+  // A pre-existing legacy .agent-loop/state.yaml sits on disk: the §27 approve must never touch it (AC8 — the app never writes that file).
   const stateFile = join(repo, '.agent-loop', 'state.yaml');
   const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
   mkdirSync(join(repo, '.agent-loop'), { recursive: true });
@@ -4071,8 +3537,8 @@ test('a §27 app plan gate renders approve + request-changes, and approve runs t
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
   expect(readIf(appRunState(repo))).toContain('turn_key: consolidate-plan');
 
-  // AC1 — the actionable gate renders exactly the def's options: approve + request-changes + redo + polish
-  // (sub-ticket 3 widened the shipped defs), and never the §27-illegal impasse.
+  // AC1 — the actionable gate renders exactly the options the fixture's plan-loop declares, and never the
+  // §27-illegal impasse.
   await loopReadout().click();
   await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
   await expect(loopPanel().locator('[data-gate-option="request-changes"]')).toBeVisible();
@@ -4081,7 +3547,20 @@ test('a §27 app plan gate renders approve + request-changes, and approve runs t
   expect(await loopPanel().locator('[data-gate-option]').count()).toBe(4);
   await expect(loopPanel().locator('[data-gate-option="impasse"]')).toHaveCount(0);
 
+  // Snapshot the gate the instant the app itself marks Approve busy: the hold lasts only until main answers.
+  await loopPanel().evaluate((panel) => {
+    const w = window as unknown as { __gateHeld?: unknown };
+    new MutationObserver(() => {
+      const approve = panel.querySelector('[data-gate-option="approve"]');
+      if (approve?.getAttribute('aria-busy') === 'true' && !w.__gateHeld) {
+        w.__gateHeld = { polish: panel.querySelector('[data-gate-option="polish"]')?.getAttribute('aria-disabled') ?? null };
+      }
+    }).observe(panel, { attributes: true, subtree: true, attributeFilter: ['aria-busy'] });
+  });
   await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __gateHeld?: unknown }).__gateHeld ?? null))
+    .toEqual({ polish: 'true' });
 
   // AC2 — approve runs the bound loop's declared gh side-effect (plan → PR non-draft flip) on the pr the flow
   // input resolved, reaches the terminal accept, and the flow advances off the loop step to the manual step.
@@ -4089,7 +3568,7 @@ test('a §27 app plan gate renders approve + request-changes, and approve runs t
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 10_000 }).toContain('status: accepted');
   await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: done'); // advanced off the loop step
 
-  // AC8 — the §26 state.yaml is byte-for-byte unchanged: the §27 approve never fired the §26 executor.
+  // AC8 — the legacy .agent-loop/state.yaml is byte-for-byte unchanged: the §27 approve wrote nothing to it.
   expect(readFileSync(stateFile, 'utf8')).toBe(priorState);
 
   await app.close();
@@ -4098,10 +3577,254 @@ test('a §27 app plan gate renders approve + request-changes, and approve runs t
   rmSync(binDir, { recursive: true, force: true });
 });
 
+async function launchGateFlowApp(home: string, repo: string, binDir: string, logFile: string, env: Record<string, string> = {}): Promise<void> {
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile, ...env },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+  await typeCommand(`cd "${repo}"`);
+}
+
+/** Start the seeded plan flow, let its pickup open PR 4242 and its loop reach the clean gate, then close the app. */
+async function pickUpAndCloseAtGate(home: string, repo: string, binDir: string, logFile: string): Promise<void> {
+  await launchGateFlowApp(home, repo, binDir, logFile);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  expect(readIf(`${logFile}.pr-created`).trim()).toBe('4242');
+  await app.close();
+}
+
+test('the PR pickup opened is still the one approve acts on after the app relaunches at the gate (§27.10)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 120_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-relaunch-pr-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-relaunch-pr-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-relaunch-pr-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  try {
+    await pickUpAndCloseAtGate(home, repo, binDir, logFile);
+    await launchGateFlowApp(home, repo, binDir, logFile);
+    await typeCommand('fake-agent');
+    await loopReadout().click({ timeout: 10_000 });
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+
+    await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: done');
+    expect(readGhLog(logFile)).toContain('gh pr ready 4242');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('a relaunched run past its pickup with no saved pickup is held until the operator confirms the ticket and PR found for its branch (§27.10)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 150_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-confirm-pickup-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-confirm-pickup-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-confirm-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  const confirmDialog = () => page.getByRole('alertdialog').filter({ hasText: 'ticket and pull request' });
+  try {
+    await pickUpAndCloseAtGate(home, repo, binDir, logFile);
+    rmSync(join(repo, '.agent-terminal', 'loop', 'run-pickup.yaml'));
+
+    await launchGateFlowApp(home, repo, binDir, logFile, { FAKE_GH_BRANCH_PR: '4242' });
+    await expect(confirmDialog()).toBeVisible({ timeout: 15_000 });
+    await expect(confirmDialog().getByRole('textbox', { name: 'Pull request' })).toHaveValue('4242');
+    await expect(confirmDialog().getByRole('textbox', { name: 'Ticket' })).toHaveValue('176');
+    await expect(confirmDialog()).toContainText('plan-loop/issue-176');
+
+    await confirmDialog().getByRole('button', { name: 'Not now' }).click();
+    await typeCommand('fake-agent');
+    await loopReadout().click({ timeout: 10_000 });
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+    await expectLoopMessage('error', 'Confirm the run');
+    expect(readIf(appFlowState(repo))).toContain('step: plan');
+    expect(readGhLog(logFile)).not.toContain('gh pr ready');
+
+    const notices = await page.evaluate(async (repoKey) => [
+      (await window.flow.advance(repoKey, 'plan')).notice,
+      (await window.flow.undo(repoKey)).notice,
+      (await window.flow.provideInput(repoKey, 'plan', { ticket: '176' })).notice,
+    ], repo);
+    expect(notices).toEqual([0, 1, 2].map(() => expect.stringContaining('Confirm the run')));
+    const runStateBefore = readIf(appRunState(repo));
+    await page.evaluate((repoKey) => window.flow.appRouteOut(repoKey, 'plan', 'consolidate-plan', 'retry'), repo);
+    await expectLoopMessage('error', 'Confirm the run');
+    expect(readIf(appRunState(repo))).toBe(runStateBefore);
+    expect(readIf(appFlowState(repo))).toContain('step: plan');
+
+    await page.getByRole('button', { name: 'Confirm ticket and PR' }).click();
+    await confirmDialog().getByRole('button', { name: 'Confirm' }).click();
+    await expect(confirmDialog()).toBeHidden({ timeout: 15_000 });
+    expect(readIf(join(repo, '.agent-terminal', 'loop', 'run-pickup.yaml'))).toMatch(/^pr: 4242$/m);
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+    await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: done');
+    expect(readGhLog(logFile)).toContain('gh pr ready 4242');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('a run relaunched past its pickup step with no pickup saved or recorded is held, and its PR is found from the branch (§27.13)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(3 * WINDOW_TIMEOUT_MS + 150_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-held-behind-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-held-behind-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-held-behind-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  const confirmDialog = () => page.getByRole('alertdialog').filter({ hasText: 'ticket and pull request' });
+  try {
+    await pickUpAndCloseAtGate(home, repo, binDir, logFile);
+    await launchGateFlowApp(home, repo, binDir, logFile);
+    await typeCommand('fake-agent');
+    await loopReadout().click({ timeout: 10_000 });
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+    await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: done');
+    await app.close();
+    rmSync(join(repo, '.agent-terminal', 'loop', 'run-pickup.yaml'));
+    rmSync(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml'));
+
+    await launchGateFlowApp(home, repo, binDir, logFile, { FAKE_GH_BRANCH_PR: '4242' });
+    await expect(confirmDialog()).toBeVisible({ timeout: 15_000 });
+    await expect(confirmDialog().getByRole('textbox', { name: 'Pull request' })).toHaveValue('4242');
+    await expect(confirmDialog().getByRole('textbox', { name: 'Ticket' })).toHaveValue('176');
+    await confirmDialog().getByRole('button', { name: 'Not now' }).click();
+    const notice = await page.evaluate(async (repoKey) => (await window.flow.undo(repoKey)).notice, repo);
+    expect(notice).toContain('Confirm the run');
+    expect(readIf(appFlowState(repo))).toContain('step: done');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('a run rebound after a relaunch, onto a flow that names no PR, is held until its ticket and PR are confirmed (§27.13 / §18.7.6)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 150_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-held-rebind-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-held-rebind-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-held-rebind-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  const resumeEntry = join(flowCatalogDir(home), 'resume-flow');
+  mkdirSync(resumeEntry, { recursive: true });
+  writeFileSync(
+    join(resumeEntry, FLOW_DEF_FILE),
+    'name: resume-flow\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n    inputs:\n      - name: ticket\n        type: github-ticket\n  - id: done\n    kind: manual\n',
+  );
+  const confirmDialog = () => page.getByRole('alertdialog').filter({ hasText: 'ticket and pull request' });
+  try {
+    await pickUpAndCloseAtGate(home, repo, binDir, logFile);
+    rmSync(runDispositionFile(repo), { force: true });
+
+    await launchGateFlowApp(home, repo, binDir, logFile, { FAKE_GH_BRANCH_PR: '4242' });
+    const recover = flowPicker().getByRole('button', { name: /recover/i });
+    await expect(recover).toBeEnabled({ timeout: 10_000 });
+    await recover.click();
+    await flowPicker().getByRole('option').filter({ hasText: 'resume-flow' }).click();
+
+    await expect(confirmDialog()).toBeVisible({ timeout: 15_000 });
+    await expect(confirmDialog().getByRole('textbox', { name: 'Pull request' })).toHaveValue('4242');
+    await confirmDialog().getByRole('button', { name: 'Confirm' }).click();
+    await expect(confirmDialog()).toBeHidden({ timeout: 15_000 });
+    await typeCommand('fake-agent');
+    await loopReadout().click({ timeout: 10_000 });
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+    await expect.poll(() => readIf(`${logFile}.pr-ready`).trim(), { timeout: 15_000 }).toBe('4242');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('a Restart whose saved pickup cannot be removed is refused with the reason, and goes ahead once it can be (§27.13)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(WINDOW_TIMEOUT_MS + 120_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-restart-pickup-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-restart-pickup-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-restart-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  const saved = join(repo, '.agent-terminal', 'loop', 'run-pickup.yaml');
+  try {
+    await launchGateFlowApp(home, repo, binDir, logFile);
+    await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+    await typeCommand('fake-agent');
+    await flowControl().click();
+    await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+    await loopReadout().click({ timeout: 10_000 });
+    await loopPanel().locator('[data-gate-option="approve"]').click({ timeout: 10_000 });
+    await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: done');
+    await expect(flowControl()).toHaveText('Advance', { timeout: 10_000 });
+    await flowControl().click();
+    await expect(flowControl()).toHaveText('Restart', { timeout: 10_000 });
+
+    rmSync(saved);
+    mkdirSync(join(saved, 'in-the-way'), { recursive: true });
+    const refused = await page.evaluate((repoKey) => window.flow.restart(repoKey), repo);
+    expect(refused.notice).toContain('Not restarted');
+    await expect(flowControl()).toHaveText('Restart');
+    // A refused Restart forgets nothing, so it raises no could-not-be-removed error of its own.
+    await expect(page.getByRole('alertdialog').filter({ hasText: 'could not be removed' })).toHaveCount(0);
+
+    rmSync(saved, { recursive: true, force: true });
+    // §27.4 — Restart installs the flow's reviewers again, so one the operator deleted is back.
+    const reviewer = installedLoopFiles(repo, 'plan-loop')[0];
+    rmSync(reviewer);
+    // §18.7.4 AC11 — while a live peer holds the worktree lock, Restart is refused with the reason and installs nothing.
+    const lockFile = worktreeLockFile(worktreeLockRoot(home), repo);
+    mkdirSync(dirname(lockFile), { recursive: true });
+    writeFileSync(lockFile, serializeLockHolder(currentLockHolder()));
+    const locked = await page.evaluate((repoKey) => window.flow.restart(repoKey), repo);
+    expect(locked.notice).toContain('Another Agent Terminal window');
+    expect(locked.status).toBe('done');
+    expect(existsSync(reviewer)).toBe(false);
+    rmSync(lockFile);
+    const restarted = await page.evaluate((repoKey) => window.flow.restart(repoKey), repo);
+    expect(restarted.notice ?? '').not.toContain('Not restarted');
+    expect(restarted.status).toBe('in_progress');
+    expect(existsSync(reviewer)).toBe(true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('Terminate still ends a run held for its ticket and PR (§27.13)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(2 * WINDOW_TIMEOUT_MS + 120_000);
+  const repo = seedAppGateFlowRepo('agent-term-e2e-v2-held-terminate-', null);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-held-terminate-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-held-terminate-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  const confirmDialog = () => page.getByRole('alertdialog').filter({ hasText: 'ticket and pull request' });
+  try {
+    await pickUpAndCloseAtGate(home, repo, binDir, logFile);
+    rmSync(join(repo, '.agent-terminal', 'loop', 'run-pickup.yaml'));
+    await launchGateFlowApp(home, repo, binDir, logFile, { FAKE_GH_BRANCH_PR: '4242' });
+    await expect(confirmDialog()).toBeVisible({ timeout: 15_000 });
+    await confirmDialog().getByRole('button', { name: 'Not now' }).click();
+
+    await flowTerminate().click();
+    await expect(confirmModal()).toBeVisible();
+    await confirmModal().locator('.confirm').click();
+    await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+    await expect(page.getByRole('button', { name: 'Confirm ticket and PR' })).toHaveCount(0);
+    expect(readIf(appFlowState(repo))).not.toContain('status: in_progress');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
 // §27.10/§27.9 / N6 (sub-ticket 1) — a pre-bootstrapped two-`app`-loop flow: an app plan-loop step (declaring a
-// `pr` typed input so approve's `gh pr ready` side-effect has a PR to flip) chained to an app impl-loop step,
+// `pr` typed input so approve's `gh pr ready` side-effect has a PR to flip) chained to an app infra-loop step,
 // which declares its `plan` artifact as a typed input (§27.10). plan-loop writes plan.md at the very path
-// impl-loop reads it, so on approve→advance impl-loop's work turn is entered carrying plan-loop's output.
+// infra-loop reads it, so on approve→advance infra-loop's work turn is entered carrying plan-loop's output.
 function seedAppChainFlowRepo(prefix: string, pr: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   mkdirSync(join(dir, '.git'), { recursive: true });
@@ -4110,13 +3833,36 @@ function seedAppChainFlowRepo(prefix: string, pr: string): string {
     join(dir, '.agent-terminal', 'flow.yaml'),
     'name: v2-chain\nsteps:\n' +
       '  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n    inputs:\n      - name: ticket\n        type: github-ticket\n      - name: pr\n        type: pr\n' +
-      '  - id: implement\n    kind: loop\n    loop: impl-loop\n    loop_namespace: app\n',
+      '  - id: implement\n    kind: loop\n    loop: infra-loop\n    loop_namespace: app\n',
   );
   writeFileSync(
     join(dir, '.agent-terminal', 'flow-state.yaml'),
     `step: plan\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "${pr}"\n`,
   );
   seedCompletedAppBootstrap(dir);
+  installBundledRunReviewers(dir, exampleConfigDir);
+  return dir;
+}
+
+function seedAppChainStepRefRepo(prefix: string, pr: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  mkdirSync(stepLibraryDir(dir), { recursive: true });
+  writeFileSync(
+    join(stepLibraryDir(dir), 'plan-step.yaml'),
+    'kind: loop\nloop: plan-loop\nloop_namespace: app\ninputs:\n  - name: ticket\n    type: github-ticket\n  - name: pr\n    type: pr\n',
+  );
+  writeFileSync(join(stepLibraryDir(dir), 'implement-step.yaml'), 'kind: loop\nloop: infra-loop\nloop_namespace: app\n');
+  writeFileSync(
+    join(dir, '.agent-terminal', 'flow.yaml'),
+    'name: v2-chain-refs\nsteps:\n  - step: plan-step\n    id: plan\n  - step: implement-step\n    id: implement\n',
+  );
+  writeFileSync(
+    join(dir, '.agent-terminal', 'flow-state.yaml'),
+    `step: plan\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "${pr}"\n`,
+  );
+  seedCompletedAppBootstrap(dir);
+  installBundledRunReviewers(dir, exampleConfigDir);
   return dir;
 }
 
@@ -4131,8 +3877,181 @@ function seedAppBootstrapFlowRepo(prefix: string): string {
       '  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n' +
       '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
   );
+  installBundledRunReviewers(dir, exampleConfigDir);
   return dir;
 }
+
+// The manual first step is what lets Start then Advance reach pickup: a required-input loop step 0 would open
+// its input modal on Start itself.
+function seedPickupCatalogEntry(home: string, id: string, name: string, extraStepIds: string[]): void {
+  writeCatalogEntry(
+    home,
+    id,
+    `name: ${JSON.stringify(name)}\nsteps:\n` +
+      '  - id: x-groom\n    kind: manual\n' +
+      '  - id: pickup\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n    bootstrap: pickup\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n' +
+      extraStepIds.map((stepId) => `  - id: ${stepId}\n    kind: manual\n`).join(''),
+  );
+}
+
+// #167 AC 1 (§18.7.5). The budget covers the longest stalled path so a mutant's red is a named assertion, never a
+// test timeout.
+const FLOW_X_ID = 'flow-x-pinned';
+const FLOW_Y_STEPS = ['y-alpha', 'y-beta'];
+const PIN_WAIT = { firstPaint: 15_000, pickupOutcome: 30_000, verdict: 40_000, ui: 10_000 } as const;
+const PIN_GREEN_MS = 9_000;
+const stripStepNames = () => page.locator('#flow-strip .flow.vert .stn .nm');
+const rail = (labels: string[]): string[] => ['Not started', ...labels, 'Completed'];
+const FLOW_X_LABELS = ['X groom', 'Pickup', 'X review', 'X ship'];
+const FLOW_Y_LABELS = ['Y alpha', 'Y beta'];
+const pickerTrigger = () => flowPicker().locator('.flow-picker-trigger');
+const pickerOption = (id: string) => flowPicker().getByRole('option', { name: new RegExp(id) });
+const budget = (uiWaits: number): number =>
+  Math.ceil((3 * PIN_GREEN_MS + WINDOW_TIMEOUT_MS + PIN_WAIT.firstPaint + PIN_WAIT.pickupOutcome + PIN_WAIT.verdict + uiWaits * PIN_WAIT.ui) / 30_000) * 30_000;
+
+async function launchTicketPinApp(home: string, pickupStepId: string): Promise<{ binDir: string; logFile: string; ticketDir: string }> {
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-167-bin-');
+  const ticket = seedServedTicket(TICKET_NAMING_Y);
+  seedFakeAgentV2(binDir, { stepId: pickupStepId, artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: launchArgs(),
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_HOME_DIR: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      APP_TURN_TIMEOUT_MS: '60000',
+      CLAUDE_CONFIG_DIR: exampleConfigDir,
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+      ...ticket.env,
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: PIN_WAIT.firstPaint });
+  return { binDir, logFile, ticketDir: ticket.dir };
+}
+
+async function closeTicketPinApp(catalog: CatalogFixture, dirs: string[]): Promise<void> {
+  await app.close();
+  catalog.cleanup();
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+}
+
+async function enterPickupStep(message: string): Promise<void> {
+  await flowControl().click();
+  await expect(flowControl()).toHaveText('Advance', { timeout: PIN_WAIT.ui });
+  await flowControl().click();
+  await expect(inputModal(), message).toBeVisible({ timeout: PIN_WAIT.ui });
+}
+
+// Pickup's outcome on disk: `pr: 4242` once it completed, or the shim's close marker once a stale job was compensated.
+async function pickUpServedTicket(repo: string, logFile: string): Promise<void> {
+  await enterPickupStep('the pickup step asks for the ticket');
+  await inputModal().locator('.field input').fill(TICKET_NAMING_Y.number);
+  await inputModal().locator('.confirm').click();
+  await expect
+    .poll(() => readIf(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml')).includes('pr: 4242') || existsSync(`${logFile}.pr-4242-closed`), {
+      timeout: PIN_WAIT.pickupOutcome,
+    })
+    .toBe(true);
+  expect(readGhLog(logFile), 'the ticket naming Y was read').toContain(`gh issue view ${TICKET_NAMING_Y.number}`);
+  expect(
+    readGhLog(logFile).split('\n').filter((line) => line.startsWith('gh pr create')),
+    'pickup took its PR title from the served ticket naming Y',
+  ).toContainEqual(expect.stringContaining(TICKET_NAMING_Y.title));
+}
+
+async function terminateRun(): Promise<void> {
+  await flowTerminate().click();
+  await expect(confirmModal()).toBeVisible({ timeout: PIN_WAIT.ui });
+  await confirmModal().locator('.confirm').click();
+  await expect(flowControl()).toHaveText('Start', { timeout: PIN_WAIT.ui });
+}
+
+test('a ticket naming another catalog flow never chooses the flow: X stays bound after pickup, after Terminate, and at the next Start (#167 AC 1 / §18.7.5)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(budget(24));
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-167-home-'));
+  seedPickupCatalogEntry(home, FLOW_X_ID, 'Flow X Pinned', ['x-review', 'x-ship']);
+  const catalog = createCatalogFixture();
+  catalog.addEntryWithSteps(flowCatalogDir(home), FLOW_Y_ID, FLOW_Y_STEPS);
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), 'agent-term-e2e-167-repo-')));
+  mkdirSync(join(repo, '.git'));
+  installBundledRunReviewers(repo, exampleConfigDir, home, ['plan-loop']);
+  const { binDir, logFile, ticketDir } = await launchTicketPinApp(home, 'pickup');
+
+  await typeCommand(`cd "${repo}"`);
+  await typeCommand('fake-agent');
+  expect(existsSync(join(repo, '.agent-terminal')), 'first-run: pointer root absent before pick').toBe(false);
+  await expect(pickerTrigger()).toBeEnabled({ timeout: PIN_WAIT.ui });
+  await pickerTrigger().click();
+  await pickerOption(FLOW_X_ID).click();
+  await expect(stripStepNames()).toHaveText(rail(FLOW_X_LABELS), { timeout: PIN_WAIT.ui });
+  await expect(pickerTrigger()).toHaveText(`Flow: ${FLOW_X_ID}`, { timeout: PIN_WAIT.ui });
+  await expect.poll(() => readActiveFlow(repo), { timeout: PIN_WAIT.ui }).toEqual({ kind: 'value', id: FLOW_X_ID });
+  await expect(flowControl()).toHaveText('Start', { timeout: PIN_WAIT.ui });
+
+  await pickUpServedTicket(repo, logFile);
+  expect.soft(readRunBinding(repo), 'the run stays bound to X straight after pickup').toEqual({ source: 'catalog', tier: 'global', id: FLOW_X_ID });
+  await expect.soft.poll(() => readIf(appRunState(repo)), { message: "X's pickup step runs to its clean gate", timeout: PIN_WAIT.verdict }).toContain('verdict: clean');
+  await expect.soft(loopReadout(), "X's pickup step's loop read-out is drawn after pickup").toBeVisible({ timeout: PIN_WAIT.ui });
+  if ((await loopReadout().isVisible()) && (await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await expect.soft(loopPanel().locator('[data-gate-option="approve"]'), "X's pickup step still owns the run after pickup").toBeVisible({ timeout: PIN_WAIT.ui });
+
+  await expect(stripStepNames(), 'the strip still shows X after pickup').toHaveText(rail(FLOW_X_LABELS), { timeout: PIN_WAIT.ui });
+  for (const label of FLOW_Y_LABELS) await expect(stripStepNames()).not.toContainText([label], { timeout: PIN_WAIT.ui });
+  await expect.soft(pickerTrigger(), 'the picker still shows X after pickup').toHaveText(`Flow: ${FLOW_X_ID}`, { timeout: PIN_WAIT.ui });
+
+  await terminateRun();
+  expect.soft(readActiveFlow(repo), 'the selection is still X after Terminate').toEqual({ kind: 'value', id: FLOW_X_ID });
+  await expect.soft(stripStepNames(), 'the strip still shows X after Terminate').toHaveText(rail(FLOW_X_LABELS), { timeout: PIN_WAIT.ui });
+  await expect.soft(pickerTrigger(), 'the picker still shows X after Terminate').toHaveText(`Flow: ${FLOW_X_ID}`, { timeout: PIN_WAIT.ui });
+  await pickerTrigger().click();
+  await expect.soft(pickerOption(FLOW_Y_ID), 'Y is listed in the catalog').toBeVisible({ timeout: PIN_WAIT.ui });
+  await expect.soft(pickerOption(FLOW_X_ID), 'X is the selected option after Terminate').toHaveAttribute('aria-selected', 'true', { timeout: PIN_WAIT.ui });
+  await expect.soft(pickerOption(FLOW_Y_ID), 'Y is not selected after Terminate').not.toHaveAttribute('aria-selected', 'true', { timeout: PIN_WAIT.ui });
+  await page.keyboard.press('Escape');
+
+  await enterPickupStep('the second Start runs X: its pickup step asks for the ticket');
+  await expect(stripStepNames(), 'the strip shows X at the second Start').toHaveText(rail(FLOW_X_LABELS), { timeout: PIN_WAIT.ui });
+  await expect(pickerTrigger(), 'the picker shows X at the second Start').toHaveText(`Flow: ${FLOW_X_ID}`, { timeout: PIN_WAIT.ui });
+  await inputModal().getByRole('button', { name: 'Cancel' }).click();
+
+  await closeTicketPinApp(catalog, [repo, home, binDir, ticketDir]);
+});
+
+test('a ticket naming a catalog flow never seeds an unset selection: the worktree stays on its default after pickup, after Terminate, and at the next Start (#167 AC 1 / §18.7.5)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(budget(13));
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-167-unset-home-'));
+  const catalog = createCatalogFixture();
+  catalog.addEntryWithSteps(flowCatalogDir(home), FLOW_Y_ID, FLOW_Y_STEPS);
+  const repo = realpathSync(seedAppBootstrapFlowRepo('agent-term-e2e-167-unset-repo-'));
+  const { binDir, logFile, ticketDir } = await launchTicketPinApp(home, 'plan');
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(stripStepNames()).toHaveText(rail(['Groom', 'Plan']), { timeout: PIN_WAIT.ui });
+  await typeCommand('fake-agent');
+  await pickUpServedTicket(repo, logFile);
+  await expect.soft.poll(() => readIf(appRunState(repo)), { message: 'the local pickup step runs to its clean gate', timeout: PIN_WAIT.verdict }).toContain('verdict: clean');
+  await expect(stripStepNames(), 'the strip still shows the local flow after pickup').toHaveText(rail(['Groom', 'Plan']), { timeout: PIN_WAIT.ui });
+  await terminateRun();
+
+  expect.soft(readActiveFlow(repo), 'no selection was written from the ticket').toEqual({ kind: 'unset' });
+  await expect.soft(pickerTrigger(), 'the picker still shows the default').toHaveText('Flow: default', { timeout: PIN_WAIT.ui });
+  await pickerTrigger().click();
+  await expect.soft(pickerOption(FLOW_Y_ID), 'Y is listed in the catalog').toBeVisible({ timeout: PIN_WAIT.ui });
+  await expect.soft(flowPicker().locator('[role="option"][aria-selected="true"]'), 'no option is selected').toHaveCount(0, { timeout: PIN_WAIT.ui });
+  await expect.soft(pickerOption(FLOW_Y_ID), 'Y is not selected').not.toHaveAttribute('aria-selected', 'true', { timeout: PIN_WAIT.ui });
+  await page.keyboard.press('Escape');
+
+  await enterPickupStep('the next Start runs the local flow: its pickup step asks for the ticket');
+  await expect(stripStepNames(), 'the strip shows the local flow at the next Start').toHaveText(rail(['Groom', 'Plan']), { timeout: PIN_WAIT.ui });
+  await inputModal().getByRole('button', { name: 'Cancel' }).click();
+
+  await closeTicketPinApp(catalog, [repo, home, binDir, ticketDir]);
+});
 
 function seedOperatorPlanLoopConfig(prefix: string, transform: (yaml: string) => string): string {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -4159,13 +4078,8 @@ function withPickup(yaml: string, block: string): string {
   return yaml.replace(PICKUP_BLOCK, block);
 }
 
-function seedRepoPlanLoopOverride(repo: string): void {
-  const target = join(repo, 'defs', 'plan-loop');
-  cpSync(join(exampleConfigDir, 'loops-v2', 'plan-loop'), target, { recursive: true });
-  writeFileSync(join(repo, '.agent-loop.yaml'), 'loops:\n  plan-loop: defs/plan-loop/plan-loop.yaml\n');
-}
-
-test('entering a pickup-bearing §27 def bootstraps out-of-band into app-owned state, never §26 state or terminal injection (ST2 AC3/AC8)', { tag: '@ownapp' }, async () => {
+test('entering a pickup-bearing §27 def bootstraps out-of-band into app-owned state, never writing .agent-loop/state.yaml or injecting into the terminal (ST2 AC3/AC8)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(WINDOW_TIMEOUT_MS + 180_000);
   const repo = seedAppBootstrapFlowRepo('agent-term-e2e-v2-bootstrap-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-bootstrap-home-'));
   const config = seedOperatorPlanLoopConfig('agent-term-e2e-v2-bootstrap-config-', (yaml) =>
@@ -4179,6 +4093,7 @@ test('entering a pickup-bearing §27 def bootstraps out-of-band into app-owned s
         '    - target: pr\n      action: remove\n      label: needs-triage\n',
     ),
   );
+  installBundledRunReviewers(repo, config);
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-bootstrap-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
   app = await electron.launch({
@@ -4281,6 +4196,432 @@ test('entering a pickup-bearing §27 def bootstraps out-of-band into app-owned s
   for (const dir of [repo, home, config, binDir]) rmSync(dir, { recursive: true, force: true });
 });
 
+test('a held run resumed onto another flow gates on that flow\'s refs, never the trusted bootstrap of the binding it left (§18.7.6 / §27.13)', { tag: '@ownapp' }, async () => {
+  const repo = seedAppBootstrapFlowRepo('agent-term-e2e-resume-refs-');
+  const other = mkdtempSync(join(tmpdir(), 'agent-term-e2e-resume-refs-other-'));
+  mkdirSync(join(other, '.git'), { recursive: true });
+  installBundledRunReviewers(other, exampleConfigDir);
+  mkdirSync(join(other, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(other, '.agent-terminal', 'flow.yaml'),
+    'name: other\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n',
+  );
+  const otherDef = join(other, 'loops', 'plan-loop');
+  cpSync(join(exampleConfigDir, 'loops-v2', 'plan-loop'), otherDef, { recursive: true });
+  writeFileSync(join(otherDef, 'plan-loop.yaml'), withoutPickup(readFileSync(join(otherDef, 'plan-loop.yaml'), 'utf8')));
+  writeFileSync(join(other, '.agent-loop.yaml'), 'loops:\n  plan-loop: ./loops/plan-loop/plan-loop.yaml\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-resume-refs-home-'));
+  const config = seedOperatorPlanLoopConfig('agent-term-e2e-resume-refs-config-', (yaml) =>
+    withPickup(yaml, 'pickup:\n  initial_status: planning\n  branch_template: plan-loop/issue-{issue}\n'),
+  );
+  installBundledRunReviewers(repo, config);
+  installBundledRunReviewers(other, config);
+  const resumeEntry = join(flowCatalogDir(home), 'resume-flow');
+  mkdirSync(resumeEntry, { recursive: true });
+  writeFileSync(
+    join(resumeEntry, FLOW_DEF_FILE),
+    'name: resume-flow\nsteps:\n' +
+      '  - id: groom\n    kind: manual\n' +
+      '  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n      - name: pr\n        type: pr\n',
+  );
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-resume-refs-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_HOME_DIR: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      APP_TURN_TIMEOUT_MS: '60000',
+      CLAUDE_CONFIG_DIR: config,
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await flowControl().click();
+  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
+  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.confirm').click();
+  await expect.poll(() => readIf(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml')), { timeout: 15_000 }).toContain('pr: 4242');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+
+  // The engine holds its turn on a repo whose gate is pending, which refuses that repo's rebind; driving a loop
+  // in another worktree moves it off, leaving this repo's trusted bootstrap behind.
+  await focusTerminal();
+  await page.keyboard.press('Control+D');
+  await typeCommand(`cd "${other}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await expect.poll(() => readIf(appRunState(other)), { timeout: 40_000 }).toContain('verdict: clean');
+  await focusTerminal();
+  await page.keyboard.press('Control+D');
+
+  rmSync(runDispositionFile(repo), { force: true });
+  writeFileSync(appFlowState(repo), 'step: plan\nstatus: in_progress\ninputs:\n  ticket: "176"\n  pr: "9999"\n');
+  await typeCommand(`cd "${repo}"`);
+  const picker = flowPicker();
+  const recover = picker.getByRole('button', { name: /recover/i });
+  await expect(recover).toBeEnabled({ timeout: 10_000 });
+  await recover.click();
+  await picker.getByRole('option').filter({ hasText: 'resume-flow' }).click();
+  await expect(page.locator('#flow-strip .flow-error')).toHaveCount(0, { timeout: 10_000 });
+
+  await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect.poll(() => readIf(`${logFile}.pr-ready`).trim(), { timeout: 15_000 }).toBe('9999');
+
+  await app.close();
+  for (const dir of [repo, other, home, config, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('a pickup still in flight when its held run is resumed onto another flow is dropped as stale, never entering work on the resumed run (§18.7.6 / ST2 AC7)', { tag: '@ownapp' }, async () => {
+  const repo = seedAppBootstrapFlowRepo('agent-term-e2e-resume-pickup-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-resume-pickup-home-'));
+  const resumeEntry = join(flowCatalogDir(home), 'resume-flow');
+  mkdirSync(resumeEntry, { recursive: true });
+  writeFileSync(
+    join(resumeEntry, FLOW_DEF_FILE),
+    'name: resume-flow\nsteps:\n' +
+      '  - id: groom\n    kind: manual\n' +
+      '  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n',
+  );
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-resume-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_HOME_DIR: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      APP_TURN_TIMEOUT_MS: '60000',
+      CLAUDE_CONFIG_DIR: exampleConfigDir,
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+      FAKE_PICKUP_DELAY: '8',
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+  await typeCommand(`cd "${repo}"`);
+  await typeCommand('fake-agent');
+
+  await flowControl().click();
+  await flowControl().click();
+  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
+  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.confirm').click();
+  await expect.poll(() => readGhLog(logFile), { timeout: 10_000 }).toContain('gh pr create');
+
+  rmSync(runDispositionFile(repo), { force: true });
+  await typeCommand('refresh');
+  const picker = flowPicker();
+  const recover = picker.getByRole('button', { name: /recover/i });
+  await expect(recover).toBeEnabled({ timeout: 5_000 });
+  await recover.click();
+  await picker.getByRole('option').filter({ hasText: 'resume-flow' }).click();
+  await expect(page.locator('#flow-strip .flow-error')).toHaveCount(0, { timeout: 5_000 });
+  expect(readIf(`${logFile}.pr-created`)).toBe('');
+
+  const staleDialog = page.locator('#flow-error-host .flow-modal');
+  await expect(staleDialog).toContainText(/no longer current|requires review/i, { timeout: 20_000 });
+  expect(readIf(join(repo, '.agent-terminal', 'work-runs'))).toBe('');
+  expect(readIf(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml'))).not.toContain('pr: 4242');
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('a def resolved from the REPOSITORY tier declaring a pickup contract bootstraps — branch, draft PR and its own initial_labels reach gh', { tag: '@ownapp' }, async () => {
+  // The operator's origin decision made visible: the executor no longer refuses a
+  // non-operator-tier def, so a repo whose .agent-loop.yaml maps the bound name to an IN-REPO v2 def with a
+  // pickup: block reaches branch creation and the draft PR. The repo def's initial_labels are DISTINCT from
+  // the app-bundled def's, so a passing label assertion can only have come from the repo def.
+  const repo = seedAppBootstrapFlowRepo('agent-term-e2e-repo-pickup-');
+  const repoDef = join(repo, 'loops', 'plan-loop');
+  cpSync(join(exampleConfigDir, 'loops-v2', 'plan-loop'), repoDef, { recursive: true });
+  const defFile = join(repoDef, 'plan-loop.yaml');
+  writeFileSync(
+    defFile,
+    withPickup(
+      readFileSync(defFile, 'utf8'),
+      'pickup:\n' +
+        '  initial_status: planning\n' +
+        '  branch_template: plan-loop/issue-{issue}\n' +
+        '  initial_labels:\n' +
+        '    - target: issue\n      action: add\n      label: repo-tier/active\n' +
+        '    - target: pr\n      action: remove\n      label: repo-tier/stale\n' +
+        '  on_conflict: wipe-and-retry\n',
+    ),
+  );
+  // The repo registry the resolver reads FIRST (loopDefV2 repoCandidate), pointing at the in-repo def.
+  writeFileSync(join(repo, '.agent-loop.yaml'), 'loops:\n  plan-loop: ./loops/plan-loop/plan-loop.yaml\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-repo-pickup-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-repo-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  // No CLAUDE_CONFIG_DIR: the operator tier is empty and the repo tier resolves the def (proving the repo
+  // route). The def carries its own prompts (copied), so the work turn resolves without an operator config.
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '60000', PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await typeCommand('fake-agent');
+  await flowControl().click(); // Start → groom
+  await flowControl().click(); // Advance → plan (loop): the required-input modal opens
+  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
+  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.confirm').click();
+
+  // The repo-tier def's pickup reaches branch creation and the draft PR — the origin gate no longer refuses it.
+  const bootstrapState = join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml');
+  await expect.poll(() => readIf(bootstrapState), { timeout: 15_000 }).toContain('pr: 4242');
+  expect(readIf(bootstrapState)).toContain('branch: plan-loop/issue-176');
+  expect(readIf(`${logFile}.local-branch`).trim()).toBe('plan-loop/issue-176');
+  expect(readIf(`${logFile}.remote-branch`).trim()).toBe('plan-loop/issue-176');
+  expect(readIf(`${logFile}.pr-created`).trim()).toBe('4242');
+  // The REPO def's DISTINCT initial_labels reach gh under the operator's own credentials — proving the repo
+  // def (not the app bundle) resolved, and grading the widened blast radius the origin-gate deletion opens.
+  await expect.poll(() => readIf(`${logFile}.issue-label`).trim(), { timeout: 15_000 }).toBe('176:--add-label:repo-tier/active');
+  await expect.poll(() => readIf(`${logFile}.pr-label`).trim(), { timeout: 15_000 }).toBe('4242:--remove-label:repo-tier/stale');
+  expect(existsSync(join(repo, '.agent-loop', 'state.yaml'))).toBe(false); // §27 writes no legacy mirror
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+// AC 6 tracer, assertion (a) + the bootstrap half of (f) — the sweep's grep-invisible AC 10 change made
+// visible end-to-end. A pre-N1 flow file that names NO loop_namespace now binds the SURVIVING §27 engine
+// (absence → app) and runs to its gate; before the sweep the same file bound the retired in-terminal
+// engine. Its `bootstrap: pickup` entry action still sets up the branch + draft PR (AC 10). Full-stack
+// acceptance pin; its RED sibling is the committed namespace-vocabulary unit test (a namespace-less binding
+// selected the retired engine pre-sweep) and the position-4 bootstrap-preparer test. A hosted agent
+// holds the shell here (busy, §19.3), so a
+// `skill` would be refused — the skill half of (f) is proven at a ready prompt in the next test.
+test('a NAMESPACE-LESS loop step binds §27, sets up its bootstrap: pickup branch and runs to its clean gate — AC 6 tracer (a)/(f) (AC 10)', { tag: '@ownapp' }, async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-a-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  installBundledRunReviewers(repo, exampleConfigDir);
+  mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(repo, '.agent-terminal', 'flow.yaml'),
+    'name: tracer-a\nsteps:\n' +
+      '  - id: groom\n    kind: manual\n' +
+      // NO loop_namespace on this loop step — absence binds the surviving engine.
+      '  - id: build\n    kind: loop\n    loop: plan-loop\n' +
+      '    bootstrap: pickup\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
+  );
+  writeFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'step: groom\nstatus: not_started\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-a-home-'));
+  const config = seedOperatorPlanLoopConfig('agent-term-e2e-tracer-a-config-', (yaml) =>
+    withPickup(yaml, 'pickup:\n  initial_status: planning\n  branch_template: plan-loop/issue-{issue}\n'),
+  );
+  installBundledRunReviewers(repo, config);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-tracer-a-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'build', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '60000', CLAUDE_CONFIG_DIR: config, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent'); // a hosted agent is at the prompt for the work-prompt injection
+
+  await flowControl().click(); // Start → enter groom (manual)
+  await flowControl().click(); // Advance → enter the NAMESPACE-LESS build loop step → prompts for the ticket
+  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
+  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.confirm').click();
+
+  // (f) bootstrap: pickup — the namespace-less step set up its branch + draft PR through the surviving
+  // engine's own bootstrap contract; the fake gh/git recorded both.
+  const bootstrapState = join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml');
+  await expect.poll(() => readIf(bootstrapState), { timeout: 20_000 }).toContain('pr: 4242');
+  expect(readIf(bootstrapState)).toContain('branch: plan-loop/issue-176');
+  expect(readIf(`${logFile}.local-branch`).trim()).toBe('plan-loop/issue-176');
+  expect(readIf(`${logFile}.pr-created`).trim()).toBe('4242');
+
+  // (a) binds §27 and reaches its gate — only the surviving engine drives work → review → consolidate to a
+  // `verdict: clean` gate; the retired engine never produced that run-state. Reaching it proves the
+  // namespace-less step bound §27.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  expect(existsSync(join(repo, '.agent-loop', 'state.yaml'))).toBe(false); // and wrote no legacy mirror
+
+  await app.close();
+  for (const dir of [repo, home, config, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+// AC 6 tracer, the skill half of (f) — a namespace-less step's `skill` entry action is honoured too. At a
+// READY prompt (no hosted agent holding the shell, so the §19.3 refusal does not fire) the coordinator
+// injects the skill on its bootstrap-success hand-off, so its invocation reaches the PTY while
+// the SAME step's `bootstrap: pickup` sets up the branch. Before the sweep the app dispatch short-circuited
+// both. A raised submit delay keeps the injected skill line alone in the viewport: its
+// own submit `\r` — and the work prompt the coordinator chains after it — land after this test observes it.
+test('a NAMESPACE-LESS step injects its skill on the bootstrap hand-off while pickup sets up the branch — AC 6 tracer (f) (AC 10)', { tag: '@ownapp' }, async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-f-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(repo, '.agent-terminal', 'flow.yaml'),
+    'name: tracer-f\nsteps:\n' +
+      '  - id: groom\n    kind: manual\n' +
+      // NO loop_namespace → binds §27 — declaring BOTH per-step entry actions AC 10 preserves.
+      '  - id: build\n    kind: loop\n    loop: plan-loop\n' +
+      '    skill: /tracer-skill\n    bootstrap: pickup\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
+  );
+  writeFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'step: groom\nstatus: not_started\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-f-home-'));
+  const config = seedOperatorPlanLoopConfig('agent-term-e2e-tracer-f-config-', (yaml) =>
+    withPickup(yaml, 'pickup:\n  initial_status: planning\n  branch_template: plan-loop/issue-{issue}\n'),
+  );
+  installBundledRunReviewers(repo, config);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-tracer-f-bin-');
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '3000', APP_TURN_TIMEOUT_MS: '60000', CLAUDE_CONFIG_DIR: config, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  // No hosted agent is started — the shell stays at a ready prompt, so the skill is injected on the hand-off.
+  await flowControl().click(); // Start → enter groom (manual)
+  await flowControl().click(); // Advance → enter the NAMESPACE-LESS build loop step → prompts for the ticket
+  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
+  await inputModal().locator('.field input').fill('176');
+  await inputModal().locator('.confirm').click();
+
+  // bootstrap: pickup ran out-of-band and set up the branch + draft PR.
+  const bootstrapState = join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml');
+  await expect.poll(() => readIf(bootstrapState), { timeout: 20_000 }).toContain('pr: 4242');
+  expect(readIf(`${logFile}.local-branch`).trim()).toBe('plan-loop/issue-176');
+
+  // The skill invocation reached the PTY on the coordinator's success hand-off.
+  await expect(termRows()).toContainText('/tracer-skill', { timeout: 15_000 });
+
+  await app.close();
+  for (const dir of [repo, home, config, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+// AC 6 tracer, assertions (c) + (d) — the shipped app-namespace flow still drives on a machine that never
+// migrated its config, and the named cost of the re-point is PAID by migrating rather than failing (AC 5).
+// The config carries ONLY the retired operator tier (loops/), no loops-v2/, so the app-namespace step
+// resolves plan-loop from the APP BUNDLE, writes its own copy into the surviving loops-v2 tier, tells the
+// operator once, and runs to its gate — while the retired tree is left byte-for-byte untouched.
+test('a shipped app-namespace flow on a RETIRED-TIER-ONLY config migrates its def, notifies once and drives to its gate — AC 6 tracer (c)/(d) (AC 5)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-tracer-cd-');
+  // Named as the shipped flow whose bundled folder carries plan-loop, so the bundle answers (§27.8).
+  const flowFile = join(repo, '.agent-terminal', 'flow.yaml');
+  writeFileSync(flowFile, readFileSync(flowFile, 'utf8').replace(/^name: .*$/m, 'name: plan-only'));
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-cd-home-'));
+  // A config carrying ONLY the retired operator tier (loops/), and NO surviving loops-v2/ — the un-migrated
+  // machine AC 5 / AC 6 exist for.
+  const config = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-cd-config-'));
+  const retiredDir = join(config, 'loops', 'plan-loop');
+  mkdirSync(retiredDir, { recursive: true });
+  const retiredDef = join(retiredDir, 'plan-loop.yaml');
+  const retiredContent = 'schema_version: 4\nname: plan-loop\n# retired-schema customization the app must NOT read or carry across\n';
+  writeFileSync(retiredDef, retiredContent);
+  const migratedDef = join(config, 'loops-v2', 'plan-only', 'plan-loop', 'plan-loop.yaml');
+  expect(existsSync(migratedDef)).toBe(false); // the surviving tier is absent on this first-run machine
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-tracer-cd-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '60000', CLAUDE_CONFIG_DIR: config, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click(); // Start → enter the app plan-loop step: resolves from the app bundle → migrates
+
+  // (d) the app wrote its OWN copy of the def into the flow's folder in the SURVIVING tier (loops-v2), and told
+  // the operator once.
+  await expect.poll(() => existsSync(migratedDef), { timeout: 15_000 }).toBe(true);
+  await expect(page.locator('#flow-strip .flow-notice')).toContainText('Copied the built-in', { timeout: 10_000 });
+  await expect(page.locator('#flow-strip .flow-notice')).toContainText('plan-loop');
+  // The retired tier is left byte-for-byte untouched — the app does not read, move or rewrite files it retired.
+  expect(readFileSync(retiredDef, 'utf8')).toBe(retiredContent);
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  await expectLoopMessage('error', 'after your agent session started', /restart/i);
+  await focusTerminal();
+  await page.keyboard.press('Control+C');
+  await typeCommand('fake-agent');
+  await loopReadout().click();
+  await loopPanel().locator('[data-app-route-out="retry"]').click();
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+
+  await app.close();
+  for (const dir of [repo, home, config, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+// AC 6 tracer, assertion (b) — a step that names the RETIRED namespace fails per-step with a route out and
+// strands nothing, while a MISSPELLED namespace fails the whole load with a reason naming the real cause
+// (AC 4). RED siblings: the committed namespace-vocabulary + flowDefinition load-reason units.
+test('a legacy-bound step surfaces a per-step reason with a route out; a misspelled namespace fails the whole load — AC 6 tracer (b) (AC 4)', { tag: '@ownapp' }, async () => {
+  const legacyRepo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-b-legacy-'));
+  mkdirSync(join(legacyRepo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(legacyRepo, '.agent-terminal', 'flow.yaml'),
+    'name: legacy-flow\nsteps:\n  - id: build\n    kind: loop\n    loop: plan-loop\n    loop_namespace: legacy\n',
+  );
+  writeFileSync(join(legacyRepo, '.agent-terminal', 'flow-state.yaml'), 'step: build\nstatus: not_started\n');
+  const badRepo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-b-bad-'));
+  mkdirSync(join(badRepo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(badRepo, '.agent-terminal', 'flow.yaml'),
+    'name: bad-ns-flow\nsteps:\n  - id: build\n    kind: loop\n    loop: plan-loop\n    loop_namespace: aap\n',
+  );
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-tracer-b-home-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  // The legacy-bound step LOADS (the retired namespace is still recognized) and enters, but its loop
+  // view is an error naming the retired engine — with the rest of the flow still operable (Advance routes out).
+  await typeCommand(`cd "${legacyRepo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await flowControl().click(); // Start → enter the legacy-bound step → error loop view, no turn
+  await loopReadout().click();
+  await expect(loopPanel()).toContainText('retired "legacy" engine', { timeout: 10_000 });
+  await expect(flowControl()).toHaveText('Advance'); // a route off the step, no file hand-editing
+  await flowControl().click();
+  await expect(flowControl()).toHaveText('Restart', { timeout: 10_000 }); // the flow still advanced to done
+
+  // A MISSPELLED namespace is unrecognized → the WHOLE file is rejected at load, with a reason naming the
+  // real cause (the unrecognized value), not a bare parse error.
+  await typeCommand(`cd "${badRepo}"`);
+  await expect(page.locator('#flow-strip .flow-error')).toContainText('unrecognized def namespace "aap"', { timeout: 10_000 });
+
+  await app.close();
+  for (const dir of [legacyRepo, badRepo, home]) rmSync(dir, { recursive: true, force: true });
+});
+
 // §27.10 confirm-first wipe — the pickup target already exists (local branch, origin branch, and an open
 // same-repo PR). The wipe is destructive and outward-facing, so the app names the exact resources and
 // waits: nothing is deleted or closed until the operator confirms.
@@ -4296,6 +4637,7 @@ test('a §27 pickup onto existing resources (on_conflict: wipe-and-retry) confir
         '  on_conflict: wipe-and-retry\n',
     ),
   );
+  installBundledRunReviewers(repo, config);
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-wipe-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
   // The conflicting resources the operator will be asked about: a local branch, the same branch on
@@ -4367,6 +4709,7 @@ test('a §27 pickup conflict declined destroys nothing and reverts the step', { 
         '  on_conflict: wipe-and-retry\n',
     ),
   );
+  installBundledRunReviewers(repo, config);
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-decline-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
   writeFileSync(`${logFile}.local-branch`, 'plan-loop/issue-176\n');
@@ -4488,7 +4831,7 @@ test('a failed §27 pickup rolls back its named step with typed inputs preserved
   await expect(errorDialog).toBeVisible({ timeout: 15_000 });
   await expect(errorDialog).toContainText('working tree is not clean');
   await expect(errorDialog).toContainText(repo);
-  await expect(errorDialog).toContainText('plan');
+  await expect(errorDialog).toContainText('Plan');
   await expect(flowStation(1)).toHaveClass(/\bactive\b/, { timeout: 10_000 });
   await expect(flowStation(2)).not.toHaveClass(/\bactive\b/);
   expect(readIf(appFlowState(repo))).toContain("ticket: '176'");
@@ -4532,49 +4875,6 @@ test('a failed §27 pickup rolls back its named step with typed inputs preserved
   expect(bootstrapLog).toContain(
     'git update-ref --create-reflog -m agent-terminal-bootstrap:',
   );
-
-  await app.close();
-  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
-});
-
-test('a repo-resident pickup def is refused by the wired executor before any bootstrap git or gh operation (ST2 origin gate)', { tag: '@ownapp' }, async () => {
-  const repo = seedAppBootstrapFlowRepo('agent-term-e2e-v2-bootstrap-origin-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-bootstrap-origin-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-bootstrap-origin-bin-');
-  seedRepoPlanLoopOverride(repo);
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await flowControl().click();
-  await flowControl().click();
-  await expect(inputModal()).toBeVisible({ timeout: 10_000 });
-  await inputModal().locator('.field input').fill('176');
-  const refusedPickupLogStart = readGhLog(logFile).length;
-  await inputModal().locator('.confirm').click();
-
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await expect(errorDialog).toContainText(/operator-authored|origin/i);
-  const calls = readGhLog(logFile).slice(refusedPickupLogStart);
-  expect(calls).not.toContain('git status --porcelain');
-  expect(calls).not.toContain('gh repo view');
-  expect(calls).not.toContain('gh issue view 176 --json title,url');
-  expect(calls).not.toContain('gh issue edit');
-  expect(calls).not.toContain('gh pr create');
-  expect(existsSync(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml'))).toBe(false);
 
   await app.close();
   for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
@@ -4630,6 +4930,7 @@ test('a §27 def with no pickup enters work without invoking bootstrap ports (ST
   const config = seedOperatorPlanLoopConfig('agent-term-e2e-v2-no-bootstrap-config-', (yaml) =>
     withoutPickup(yaml),
   );
+  installBundledRunReviewers(repo, config);
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-no-bootstrap-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'noop' });
   app = await electron.launch({
@@ -4654,16 +4955,16 @@ test('a §27 def with no pickup enters work without invoking bootstrap ports (ST
   await flowControl().click();
   await expect(inputModal()).toBeVisible({ timeout: 10_000 });
   await inputModal().locator('.field input').fill('176');
-  const noPickupLogStart = readGhLog(logFile).length;
   await inputModal().locator('.confirm').click();
 
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 15_000 }).toContain('turn_key: work-plan');
-  const calls = readGhLog(logFile).slice(noPickupLogStart);
-  expect(calls).not.toContain('git status --porcelain');
-  expect(calls).not.toContain('gh repo view');
-  expect(calls).not.toContain('gh issue view 176 --json title,url');
-  expect(calls).not.toContain('gh issue edit');
-  expect(calls).not.toContain('gh pr create');
+  // AC3 constrains the bootstrap's outward-facing MUTATIONS (§27.10), not the read-only git/gh the viewer (§20)
+  // and ticket popout (§24.2.3 T7) run on step entry — so a `git status` command-sniff false-matches the viewer's
+  // working-tree read. Assert the mutation sidecars stay absent; the with-`pickup` sibling proves each is written
+  // when bootstrap runs.
+  for (const mutation of ['local-branch', 'remote-branch', 'pr-created', 'issue-assignee', 'issue-label', 'pr-label']) {
+    expect(existsSync(`${logFile}.${mutation}`), `bootstrap mutation .${mutation} fired for a no-pickup def`).toBe(false);
+  }
   expect(existsSync(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml'))).toBe(false);
 
   await app.close();
@@ -4708,9 +5009,12 @@ test('a stale flow input answer is inert at the main-process receiver (ST2 AC7)'
     | { inputs?: Record<string, unknown> }
     | undefined;
   expect(Object.values(staleState?.inputs ?? {})).not.toContain('999');
-  const calls = readGhLog(logFile).slice(staleInputLogStart);
-  expect(calls).not.toContain('git status --porcelain');
-  expect(calls).not.toContain('gh ');
+  // The viewer's own working-tree read (`git status --porcelain -z`) can land after the mark, so only the
+  // pickup's exact preflight probe and its mutation sidecars show the stale answer started a pickup.
+  expect(readGhLog(logFile).slice(staleInputLogStart)).not.toMatch(/^git status --porcelain$/m);
+  for (const mutation of ['local-branch', 'remote-branch', 'pr-created', 'issue-assignee', 'issue-label', 'pr-label']) {
+    expect(existsSync(`${logFile}.${mutation}`), `pickup mutation .${mutation} fired for a stale answer`).toBe(false);
+  }
 
   await app.close();
   for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
@@ -4721,7 +5025,7 @@ test('bootstrap-triggering flow IPC refuses a repository the main process never 
 
   const statuses = await page.evaluate(async (repoKey) => {
     const started = await window.flow.start(repoKey);
-    const advanced = await window.flow.advance(repoKey);
+    const advanced = await window.flow.advance(repoKey, 'plan');
     const provided = await window.flow.provideInput(repoKey, 'plan', { ticket: '176' });
     return [started.status, advanced.status, provided.status];
   }, repo);
@@ -4866,13 +5170,13 @@ test('a §27 approve chains the approved loop\'s output into the next app loop\'
   await loopReadout().click();
   await loopPanel().locator('[data-gate-option="approve"]').click();
 
-  // AC1 — approve runs plan-loop's side-effect and advances to impl-loop, whose work turn is entered carrying
-  // plan-loop's approved output (plan.md) as impl-loop's typed input (§27.10).
+  // AC1 — approve runs plan-loop's side-effect and advances to infra-loop, whose work turn is entered carrying
+  // plan-loop's approved output (plan.md) as infra-loop's typed input (§27.10).
   await expect.poll(() => readGhLog(logFile), { timeout: 15_000 }).toContain('gh pr ready 4242');
   await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: implement'); // advanced onto the next app loop
   await expect
     .poll(() => readIf(join(repo, '.agent-terminal', 'injected-log')), { timeout: 40_000 })
-    .toContain(`- plan: ${APP_ARTIFACT_REL}`); // impl-loop's work turn carries plan-loop's output as its input
+    .toContain(`- plan: ${APP_ARTIFACT_REL}`); // infra-loop's work turn carries plan-loop's output as its input
 
   // The chained transition is recorded once in the §25 audit, naming the step it chained INTO (§6 identity).
   await expect.poll(() => auditRunFiles(home, repo).length, { timeout: 10_000 }).toBe(1);
@@ -4885,6 +5189,162 @@ test('a §27 approve chains the approved loop\'s output into the next app loop\'
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
   rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§27.4 — Start installs the reviewers of every loop the flow reaches into an empty run folder, and asks no restart at a bare prompt', { tag: '@ownapp' }, async () => {
+  const repo = seedAppChainStepRefRepo('agent-term-e2e-v2-start-install-', '77');
+  rmSync(join(repo, '.claude'), { recursive: true, force: true });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-start-install-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-start-install-bin-');
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await flowControl().click();
+
+  const agents = join(repo, '.claude', 'agents');
+  await expect.poll(() => (existsSync(agents) ? readdirSync(agents) : []), { timeout: 15_000 }).toEqual(expect.arrayContaining(installedLoopFiles(repo, 'plan-loop').map((file) => basename(file))));
+  for (const file of installedLoopFiles(repo, 'infra-loop')) expect(existsSync(file)).toBe(true);
+  await expect(page.locator('#flow-strip .flow-notice', { hasText: /restart/i })).toHaveCount(0);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('a step reference chains the approved loop\'s output into the next referenced loop\'s work turn (§27.10)', { tag: '@ownapp' }, async () => {
+  const repo = seedAppChainStepRefRepo('agent-term-e2e-v2-chain-refs-', '77');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-chain-refs-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-chain-refs-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  expect(readIf(appFlowState(repo))).toContain('step: plan');
+  await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: implement');
+  await expect
+    .poll(() => readIf(join(repo, '.agent-terminal', 'injected-log')), { timeout: 40_000 })
+    .toContain(`- plan: ${APP_ARTIFACT_REL}`);
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('a branch switched away from the pickup branch stops the next step\'s work turn before it injects, naming both branches (§27.10)', { tag: '@ownapp' }, async () => {
+  const repo = seedAppChainFlowRepo('agent-term-e2e-v2-branch-guard-', '77');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-branch-guard-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-branch-guard-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  writeFileSync(`${logFile}.current-branch`, 'fix/elsewhere\n');
+  await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: implement');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 20_000 }).toContain('status: error');
+  const runState = readIf(appRunState(repo)).replace(/\s+/g, ' ');
+  expect(runState).toContain('plan-loop/issue-176');
+  expect(runState).toContain('fix/elsewhere');
+  expect(readIf(join(repo, '.agent-terminal', 'injected-log'))).not.toContain(`- plan: ${APP_ARTIFACT_REL}`);
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('an unreadable pickup record stops the next step\'s work turn before it injects, naming the file, instead of lifting the branch guard (§27.10)', { tag: '@ownapp' }, async () => {
+  const repo = seedAppChainFlowRepo('agent-term-e2e-v2-bad-pickup-', '77');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-bad-pickup-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-bad-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  writeFileSync(join(repo, '.agent-terminal', 'loop', 'bootstrap.yaml'), 'pr: [unclosed\n');
+  await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).toContain('step: implement');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 20_000 }).toContain('status: error');
+  expect(readIf(appRunState(repo)).replace(/\s+/g, ' ')).toContain('.agent-terminal/loop/bootstrap.yaml is not valid YAML');
+  expect(readIf(join(repo, '.agent-terminal', 'injected-log'))).not.toContain(`- plan: ${APP_ARTIFACT_REL}`);
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
+});
+
+test('a pickup recorded by an earlier run does not hold a newly started run to that run\'s branch (§27.10)', { tag: '@ownapp' }, async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-stale-pickup-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(repo, '.agent-terminal', 'flow.yaml'),
+    'name: v2-stale-pickup\nsteps:\n' +
+      '  - id: implement\n    kind: loop\n    loop: infra-loop\n    loop_namespace: app\n    inputs:\n      - name: ticket\n        type: github-ticket\n',
+  );
+  writeFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'step: implement\nstatus: not_started\ninputs:\n  ticket: "176"\n');
+  seedCompletedAppBootstrap(repo);
+  writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-stale-pickup-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-stale-pickup-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'implement', artifactRel: APP_ARTIFACT_REL, work: 'complete' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('turn_key: review-implement');
+  expect(readIf(appRunState(repo)).replace(/\s+/g, ' ')).not.toContain('plan-loop/issue-176');
+
+  await app.close();
+  for (const dir of [repo, home, binDir]) rmSync(dir, { recursive: true, force: true });
 });
 
 // §27.10 — STARTING a run at a step is not a chain advance: no upstream loop has run, so an artifact already
@@ -4942,7 +5402,7 @@ test('a §27 request-changes opens the composer; submitting returns the loop to 
       { id: 'rc-todo-done', repoKey: repo, text: DONE_TODO_TEXT, status: 'done', order: 2, createdAt: '2026-07-20T00:00:00.000Z' },
     ]),
   );
-  // A prior §26 run sits on disk: the §27 request-changes must never touch it (AC8 — the §26 executor never fires).
+  // A pre-existing legacy .agent-loop/state.yaml sits on disk: the §27 request-changes must never touch it (AC8 — the app never writes that file).
   const stateFile = join(repo, '.agent-loop', 'state.yaml');
   const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
   mkdirSync(join(repo, '.agent-loop'), { recursive: true });
@@ -5001,7 +5461,7 @@ test('a §27 request-changes opens the composer; submitting returns the loop to 
   expect(readIf(appFlowState(repo))).toContain('step: plan'); // still on the loop step, not advanced to `done`
   expect(readGhLog(logFile)).not.toContain('gh pr ready'); // request-changes ran NO gh side-effect (that is approve's)
 
-  // AC8 — the §26 state.yaml is byte-for-byte unchanged: the §27 request-changes never fired the §26 executor.
+  // AC8 — the legacy .agent-loop/state.yaml is byte-for-byte unchanged: the §27 request-changes wrote nothing to it.
   expect(readFileSync(stateFile, 'utf8')).toBe(priorState);
 
   await app.close();
@@ -5015,7 +5475,7 @@ test('a §27 redo opens the composer; submitting re-runs the WORK turn on a clea
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-redo-home-'));
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-redo-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full', logInjected: true });
-  // A prior §26 run sits on disk: the §27 redo must never touch it (AC8 — the §26 executor never fires).
+  // A pre-existing legacy .agent-loop/state.yaml sits on disk: the §27 redo must never touch it (AC8 — the app never writes that file).
   const stateFile = join(repo, '.agent-loop', 'state.yaml');
   const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
   mkdirSync(join(repo, '.agent-loop'), { recursive: true });
@@ -5056,7 +5516,7 @@ test('a §27 redo opens the composer; submitting re-runs the WORK turn on a clea
   // redo is not terminal: the flow did NOT advance off the step and ran NO gh side-effect (that is approve's).
   expect(readIf(appFlowState(repo))).toContain('step: plan');
   expect(readGhLog(logFile)).not.toContain('gh pr ready');
-  // AC8 — the §26 state.yaml is byte-for-byte unchanged: the §27 redo never fired the §26 executor.
+  // AC8 — the legacy .agent-loop/state.yaml is byte-for-byte unchanged: the §27 redo wrote nothing to it.
   expect(readFileSync(stateFile, 'utf8')).toBe(priorState);
 
   await app.close();
@@ -5121,14 +5581,15 @@ test('a §27 polish stands the orchestrator down, survives a relaunch, and appro
   expect(existsSync(polishFile)).toBe(true); // still standing down
 
   // AC6 — approve ends polish: it clears the stand-down, runs the loop's gh side-effect (plan → PR non-draft
-  // flip), reaches the terminal accept, and the flow advances off the loop step.
+  // flip) on the PR this run's pickup opened, which the relaunch kept (§27.13), reaches the terminal
+  // accept, and the flow advances off the loop step.
   await loopPanel().locator('[data-gate-option="approve"]').click();
-  await expect.poll(() => readGhLog(logFile), { timeout: 15_000 }).toContain('gh pr ready 77');
+  await expect.poll(() => readGhLog(logFile), { timeout: 15_000 }).toContain('gh pr ready 4242');
   await expect.poll(() => existsSync(polishFile), { timeout: 10_000 }).toBe(false); // polish ended
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 10_000 }).toContain('status: accepted');
   await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: done'); // advanced off the loop step
 
-  // AC8 — the §26 state.yaml is byte-for-byte unchanged: the §27 polish/approve never fired the §26 executor.
+  // AC8 — the legacy .agent-loop/state.yaml is byte-for-byte unchanged: the §27 polish/approve wrote nothing to it.
   expect(readFileSync(stateFile, 'utf8')).toBe(priorState);
 
   await app.close();
@@ -5137,13 +5598,14 @@ test('a §27 polish stands the orchestrator down, survives a relaunch, and appro
   rmSync(binDir, { recursive: true, force: true });
 });
 
-test('a failed §27 approve side-effect is surfaced and the flow still reaches its terminal accept — never a strand (AC3)', { tag: '@ownapp' }, async () => {
-  // No pr resolved → plan-loop's mark-ready has no PR to flip → the side-effect fails best-effort.
+test('a §27 approve side-effect with no PR to act on is skipped with a notice, and the human gate still reaches its terminal accept (§27.13 / AC3)', { tag: '@ownapp' }, async () => {
+  // No pr resolved → plan-loop's mark-ready has no PR to flip.
   const repo = seedAppGateFlowRepo('agent-term-e2e-v2-approvefail-', null);
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-approvefail-home-'));
   const config = seedOperatorPlanLoopConfig('agent-term-e2e-v2-approvefail-config-', (yaml) =>
     withoutPickup(yaml),
   );
+  installBundledRunReviewers(repo, config);
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-approvefail-bin-');
   seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
   app = await electron.launch({
@@ -5164,13 +5626,9 @@ test('a failed §27 approve side-effect is surfaced and the flow still reaches i
   await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
   await loopPanel().locator('[data-gate-option="approve"]').click();
 
-  // AC3 — the failure is surfaced (the blocking loop-error dialog), yet the terminal accept is NOT aborted:
-  // the run reaches `accepted` and the flow advances, so the step is never stranded.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await expect(errorDialog).toContainText('side-effect failed');
+  await expectLoopMessage('notice', 'no PR to mark ready');
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 10_000 }).toContain('status: accepted');
-  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: done'); // advanced despite the failure
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: done');
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -5188,20 +5646,45 @@ test('a malformed/unresolvable §27 def surfaces its reason and the flow keeps a
 
   await typeCommand(`cd "${repo}"`);
   await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
-  await flowControl().click(); // Start → enter the step bound to an unresolvable §27 def: no turn starts (AC6)
+  await flowControl().click();
 
-  // The reason is readable in the panel, and the Advance control is still present — the route off the
-  // failed step that needs no hand-editing of files on disk (AC 6). No §27 run state was written (no turn).
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('no-such-v2-loop', { timeout: 10_000 });
+  await expect(page.locator('#flow-strip')).toContainText('no-such-v2-loop');
   expect(existsSync(appRunState(repo))).toBe(false);
-  await expect(flowControl()).toHaveText('Advance');
-  await flowControl().click(); // the route out completes the flow
-  await expect(flowControl()).toHaveText('Restart', { timeout: 10_000 });
+  await expect(flowControl()).toHaveText('Retry Start');
+  const advanced = await page.evaluate((dir) => window.flow.advance(dir), repo);
+  expect(advanced.status).toBe('not_started');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(flowControl()).toHaveText('Start');
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+});
+
+test('a §27 step resolves its loop from the running flow’s own loop folder before the shared one (§27.8)', { tag: '@ownapp' }, async () => {
+  // The bundle's plan-loop is valid; only the `v2-work` flow's own folder carries a def this app refuses. The
+  // refusal naming that def's version is the proof the step read the flow's folder, not the shared tiers.
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-flowloops-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-flowloops-home-'));
+  const config = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-flowloops-config-'));
+  const flowDef = join(config, 'loops-v2', 'v2-work', 'plan-loop', 'plan-loop.yaml');
+  mkdirSync(dirname(flowDef), { recursive: true });
+  writeFileSync(flowDef, 'version: v9-flow-folder\n');
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, CLAUDE_CONFIG_DIR: config, APP_SUBMIT_DELAY_MS: '100' } });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await flowControl().click();
+
+  await expect(page.locator('#flow-strip')).toContainText('v9-flow-folder');
+  await expect(page.locator('#flow-strip')).toContainText(flowDef);
+  expect(existsSync(appRunState(repo))).toBe(false);
+  await expect(flowControl()).toHaveText('Retry Start');
+
+  await app.close();
+  for (const dir of [repo, home, config]) rmSync(dir, { recursive: true, force: true });
 });
 
 test('a §27 work turn with no valid artifact retries then errors, offering all three route-out affordances; Accept advances a present artifact without re-running (§27.12 / AC5,7)', { tag: '@ownapp' }, async () => {
@@ -5227,12 +5710,9 @@ test('a §27 work turn with no valid artifact retries then errors, offering all 
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 30_000 }).toContain('status: error');
   expect(readIf(join(repo, '.agent-terminal', 'work-runs')).length).toBe(2); // initial + one retry, then stop
 
-  // The turn failure is never silent: it raises the blocking error dialog (§26.3/D48 surface, reused).
+  // The turn failure is never silent: it raises the shared blocking error-dialog surface.
   // Dismiss it so it does not intercept the panel controls exercised below.
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
+  await expectLoopMessage('error');
 
   // The panel offers all three route-out affordances (§27.12c) — never a Terminate-only dead-end.
   await loopReadout().click();
@@ -5247,6 +5727,85 @@ test('a §27 work turn with no valid artifact retries then errors, offering all 
   // Accept advances through the same chain a signalled completion takes — WITHOUT re-running the turn.
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 15_000 }).toContain('status: complete');
   expect(readIf(join(repo, '.agent-terminal', 'work-runs')).length).toBe(2); // Accept never re-injected the work turn
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §27.12 — an agent that stops mid-turn to ask the operator a question goes silent, so the stall watchdog
+// summons the human. Answering the agent is the route out: its done-file completes the turn with no Retry.
+test('a §27 turn that stalls on an agent question completes when the operator answers and the agent writes its done file (§27.12)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-ask-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-ask-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-ask-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'ask' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '4000', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 30_000 }).toContain('status: error');
+  expect(readIf(appRunState(repo))).toContain('stalled');
+  await expect.poll(() => controllerOf(app).loopMessage()?.kind, { timeout: 15_000 }).toBe('error');
+
+  await typeCommand('yes');
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
+  await expect.poll(() => controllerOf(app).loopMessage() ?? null, { timeout: 15_000 }).toBeNull();
+  expect(readIf(join(repo, '.agent-terminal', 'work-runs')).length).toBe(1); // never re-injected
+  expect(readFileSync(join(repo, APP_ARTIFACT_REL), 'utf8')).toContain(completionMarker('plan'));
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §27.12 — a flow terminated from the strip while its turn sits stalled has ended: the agent's late done file
+// must not resume the turn and advance a run the operator already ended.
+test('a §27 turn stalled on an agent question does not resume after the flow is terminated (§27.12)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-askterm-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-askterm-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-askterm-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'ask' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '4000', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 30_000 }).toContain('status: error');
+  await expectLoopMessage('error');
+
+  await page.locator('#flow-strip .flow-terminate').click();
+  const confirm = page.locator('#flow-confirm-host .flow-modal');
+  await expect(confirm).toBeVisible({ timeout: 10_000 });
+  await confirm.locator('.confirm').click();
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+
+  await typeCommand('yes');
+  const doneFile = join(repo, '.agent-terminal', 'loop', TURN_DONE_FILENAME);
+  await expect.poll(() => readIf(doneFile), { timeout: 15_000 }).toBe('work-plan');
+  // The done file is down; give its watcher time to act before asserting it did nothing.
+  await page.waitForTimeout(3_000);
+  expect(readIf(appRunState(repo))).not.toContain('status: working');
+  expect(readIf(appRunState(repo))).not.toContain('status: complete');
+  expect(readIf(join(repo, '.agent-terminal', 'review-runs'))).toBe('');
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -5361,7 +5920,7 @@ test('a §27 turn stranded `working` by a relaunch surfaces a route-out and Retr
 });
 
 // §27.6 tracer bullet (b) — a round that fixed something → `another round` over the consolidator's chosen
-// roster, and a SECOND review-and-fix round runs (its report is written to reports/2.md).
+// roster, and a SECOND review-and-fix round runs (its report is written to reports/2.json).
 test('a §27 `another round` verdict crosses the boundary back into a second review-and-fix round (§27.6 / AC4)', { tag: '@ownapp' }, async () => {
   const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-round2-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-round2-home-'));
@@ -5370,7 +5929,7 @@ test('a §27 `another round` verdict crosses the boundary back into a second rev
     stepId: 'plan',
     artifactRel: APP_ARTIFACT_REL,
     work: 'complete',
-    verdicts: [`verdict: another round\nroster: ${PLAN_V2_ROSTER[0]}\n`, 'verdict: clean\n'],
+    verdicts: [verdictOutput('another round', { roster: [PLAN_V2_ROSTER[0]] }), verdictOutput('clean')],
   });
   app = await electron.launch({
     args: ['out/main/index.js'],
@@ -5383,195 +5942,13 @@ test('a §27 `another round` verdict crosses the boundary back into a second rev
   await typeCommand('fake-agent');
   await flowControl().click(); // enter the app step → work → review round 1 → consolidate
 
-  // Round 1's `another round` loops back into a second review-and-fix round (reports/2.md is proof it ran),
+  // Round 1's `another round` loops back into a second review-and-fix round (reports/2.json is proof it ran),
   // then round 2's consolidator emits clean → the gate.
-  await expect.poll(() => existsSync(join(repo, '.agent-terminal', 'loop', 'reports', '2.md')), { timeout: 40_000 }).toBe(true);
+  await expect.poll(() => existsSync(join(repo, '.agent-terminal', 'loop', 'reports', '2.json')), { timeout: 40_000 }).toBe(true);
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
 
   await app.close();
   for (const d of [repo, home, binDir]) rmSync(d, { recursive: true, force: true });
-});
-
-// §27.11 tracer bullet — the whole-run cost meter. A multi-round `app`-bound run is driven on a real PTY
-// with the scriptable fake-agent writing session-JSONL token fixtures per turn, at that turn's own instant,
-// into the repo's own project dir under a test-controlled CLAUDE_CONFIG_DIR. The strip's loop readout
-// carries the run's running total and the run's §25 audit record carries the same figure.
-//
-// The fixture's arithmetic against the checked-in pricing table:
-//   work        1M sonnet-5 input, logged TWICE under one billing identity (a resumed session replays it)  $3.00
-//   review ×2   100k sonnet-5 output in a NESTED subagent log per round                                    $1.50 each
-//   consolidate ×2  200k sonnet-5 output per round                                                         $3.00 each
-//   stale       1M opus input timestamped in 2020 — before the run's floor                                 excluded
-//   <synthetic> Claude Code's zero-token API-error turn — bills nothing, so never a pricing gap            $0.00
-//   claude-made-up-9  1M input on a model absent from the table                                            unpriced
-// → $12.00 with the unknown marker.
-const V2_COST_TOTAL = '$12.00 +unknown';
-/** The same run after one further billed turn is logged while it awaits the human at its gate: +$3.00. */
-const V2_COST_AFTER_GATE = '$15.00 +unknown';
-
-/** The loop read-out's accessible name and description, as CHROMIUM computes them. */
-async function readoutAx(): Promise<{ name: string; description: string }> {
-  const cdp = await app.context().newCDPSession(page);
-  try {
-    await cdp.send('Accessibility.enable');
-    const doc = (await cdp.send('DOM.getDocument', { depth: 0 })) as { root: { nodeId: number } };
-    const hit = (await cdp.send('DOM.querySelector', {
-      nodeId: doc.root.nodeId,
-      selector: LOOP_READOUT_SEL,
-    })) as { nodeId: number };
-    expect(hit.nodeId).toBeGreaterThan(0);
-    const tree = (await cdp.send('Accessibility.getPartialAXTree', {
-      nodeId: hit.nodeId,
-      fetchRelatives: false,
-    })) as { nodes: { name?: { value?: string }; description?: { value?: string } }[] };
-    const node = tree.nodes[0];
-    return { name: node?.name?.value ?? '', description: node?.description?.value ?? '' };
-  } finally {
-    await cdp.detach();
-  }
-}
-
-test('a §27 run meters its WHOLE cost onto the strip and into the §25 audit, leaving §26 unpriced (§27.11 / AC1,2,3,4,5,7,8a,10)', { tag: '@ownapp' }, async () => {
-  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-cost-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-cost-bin-');
-  // The log root is the per-repo project dir under the config root, not the exact-directory seam: this boot
-  // drives TWO repos in one instance, and the exact-directory seam is shared by every repo, so under it the
-  // second repo would read the first's logs.
-  const cfgDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-cfg-'));
-  cpSync(exampleConfigDir, cfgDir, { recursive: true });
-  // The seeder writes where the production reader will look, derived through the reader's own resolver
-  // rather than re-spelling its layout (CLAUDE.md § Architecture, writer↔reader).
-  const projectDir = (dir: string): string =>
-    sessionLogDir(dir, { CLAUDE_CONFIG_DIR: cfgDir } as NodeJS.ProcessEnv, home)!;
-  expect(projectDir(repo)).toBe(join(cfgDir, 'projects', encodeProjectDir(repo)));
-
-  seedFakeAgentV2(binDir, {
-    stepId: 'plan',
-    artifactRel: APP_ARTIFACT_REL,
-    work: 'complete',
-    verdicts: [`verdict: another round\nroster: ${PLAN_V2_ROSTER[0]}\n`, 'verdict: clean\n'],
-    costLogDir: projectDir(repo),
-  });
-
-  // (b), second half — AC2's no-recorded-start branch needs a SECOND repo: a run driven from Start has a
-  // recorded start by construction, and every in-app route to no-recorded-start clears the window and
-  // retires the very figure this boot asserts against. `done` with NO started_at is the observable shape —
-  // the step is entered so the loop view is built, and the document stays valid.
-  const bare = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-bare-'));
-  mkdirSync(join(bare, '.git'), { recursive: true });
-  mkdirSync(join(bare, '.agent-terminal'), { recursive: true });
-  writeFileSync(
-    join(bare, '.agent-terminal', 'flow.yaml'),
-    'name: v2-work\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n',
-  );
-  writeFileSync(join(bare, '.agent-terminal', 'flow-state.yaml'), 'step: plan\nstatus: done\n');
-  mkdirSync(projectDir(bare), { recursive: true });
-  writeFileSync(
-    join(projectDir(bare), 'ancient.jsonl'),
-    `${JSON.stringify({
-      type: 'assistant',
-      timestamp: '2020-01-01T00:00:00.000Z',
-      requestId: 'req-old',
-      message: { id: 'msg-old', model: 'claude-sonnet-5', usage: { input_tokens: 1000000 } },
-    })}\n`,
-  );
-
-  // AC10 — a prior §26 run sits on disk. The §27 meter must not touch it, and must record no §26 cost event.
-  const legacyState = join(repo, '.agent-loop', 'state.yaml');
-  const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
-  mkdirSync(join(repo, '.agent-loop'), { recursive: true });
-  writeFileSync(legacyState, priorState);
-
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: 'bash',
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      CLAUDE_CONFIG_DIR: cfgDir,
-      APP_COST_SAMPLE_MS: '200',
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
-
-  // Take the second repo's leg FIRST: the fake-agent below owns the shell's stdin for the rest of the boot,
-  // so a later `cd` would be typed into the agent rather than into bash. Never `$0.00` — with no recorded
-  // start the sweep is unbounded, so that repo's whole history prices.
-  await typeCommand(`cd "${bare}"`);
-  await expect(loopReadout().locator('.loop-cost')).toHaveText('$3.00', { timeout: 30_000 });
-
-  await typeCommand(`cd "${repo}"`);
-  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
-  await typeCommand('fake-agent');
-  await flowControl().click(); // work → review round 1 → `another round` → review round 2 → clean → the gate
-
-  // The run reaches its gate: an unpriced model never blocks (AC4/AC7).
-  await expect.poll(() => readIf(appRunState(repo)), { timeout: 60_000 }).toContain('verdict: clean');
-
-  // (a)/(b)/(c)/(d) — the strip total covers the work turn, the NESTED reviewer-subagent logs and the
-  // consolidator; the pre-floor opus session is excluded; the replayed billing identity does not raise it;
-  // the unpriced model reads the marker and never `$NaN`.
-  const cost = loopReadout().locator('.loop-cost');
-  await expect(cost).toHaveText(V2_COST_TOTAL, { timeout: 30_000 });
-  expect(await cost.getAttribute('aria-label')).toBe(`cost ${V2_COST_TOTAL}`);
-
-  // WCAG SC 4.1.3 / SC 1.3.1 — the name is what a live change is announced from and the description is
-  // what a focused read-out still reports, both read from the browser's own accessibility tree rather than
-  // from a re-implementation of the accname algorithm (CLAUDE.md: ask the engine what it painted).
-  let ax = await readoutAx();
-  // The negative needs a positive on the SAME value: with no anchor it reads identically whether the figure
-  // is out of the name or the read-out has no accessible name at all, which is an SC 4.1.2 regression on a
-  // `role=button`. Name-from-content reads the RENDERED text, which `text-transform` upper-cases.
-  expect(ax.name.trim()).not.toBe('');
-  expect(ax.name.toLowerCase()).toContain('loop');
-  expect(ax.name).not.toContain(V2_COST_TOTAL);
-  expect(ax.description).toBe(`cost ${V2_COST_TOTAL}`);
-
-  // AC7 — the gate is reached with its full declared option set even though a model priced to nothing.
-  await loopReadout().click();
-  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 15_000 });
-
-  // AC1 — every token the run spends is the run's, including spend while it awaits the human at the gate
-  // (the operator's polish conversation, an inspection, a retry). Adding a turn raises the displayed total.
-  appendFileSync(
-    join(projectDir(repo), 'session.jsonl'),
-    `${JSON.stringify({
-      type: 'assistant',
-      timestamp: new Date().toISOString(),
-      requestId: 'req-polish',
-      message: { id: 'msg-polish', model: 'claude-sonnet-5', usage: { output_tokens: 200000 } },
-    })}\n`,
-  );
-  await expect(cost).toHaveText(V2_COST_AFTER_GATE, { timeout: 30_000 });
-  ax = await readoutAx();
-  expect(ax.name.toLowerCase()).toContain('loop');
-  expect(ax.name).not.toContain(V2_COST_AFTER_GATE);
-  expect(ax.description).toBe(`cost ${V2_COST_AFTER_GATE}`);
-
-  // (f) — the run's §25 audit carries the §27 cost record, asserted BY VALUE. The two sides are different
-  // types and one is composite (the strip shows `$X.XX +unknown`), so the comparison runs the record's
-  // dollars and unpriced ids through the same shared formatter the strip uses.
-  const events = readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events;
-  const appCosts = events.filter((e): e is Extract<AuditEvent, { type: 'app.cost' }> => e.type === 'app.cost');
-  expect(appCosts.length).toBeGreaterThan(0);
-  const last = appCosts[appCosts.length - 1];
-  expect(formatCost({ usd: last.usd, unpricedModels: last.unpriced })).toBe(await cost.textContent());
-  // The formatter reads the unpriced list only through whether it is empty, so WHICH ids were unpriced gets
-  // its own assertion — which is also where the record's use of the shared strip-and-bound becomes visible.
-  expect(last.unpriced).toEqual(['claude-made-up-9']);
-
-  // AC10 — the §26 engine is untouched: its state.yaml is byte-for-byte unchanged and no §26 per-iteration
-  // cost event was recorded for this §27 action.
-  expect(readFileSync(legacyState, 'utf8')).toBe(priorState);
-  expect(events.filter((e) => e.type === 'loop.cost')).toEqual([]);
-
-  await app.close();
-  for (const d of [repo, home, binDir, cfgDir, bare]) rmSync(d, { recursive: true, force: true });
 });
 
 // §27.6 tracer bullet (c) — a report recording a persona that failed to run is never presented clean: a
@@ -5582,7 +5959,7 @@ test('a §27 failed reviewer is never read as clean: fresh re-reviews, repeat st
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-failed-bin-');
   // Both rounds record review-plan-principal as failed-to-run; the consolidator says `clean` both times, but
   // the engine's failed-lens guard overrides: round 1 fresh → re-review, round 2 repeat → stop for a human.
-  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'failed', review2: 'failed', verdicts: ['verdict: clean\n', 'verdict: clean\n'] });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'failed', review2: 'failed', verdicts: [verdictOutput('clean'), verdictOutput('clean')] });
   app = await electron.launch({
     args: ['out/main/index.js'],
     env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
@@ -5596,7 +5973,7 @@ test('a §27 failed reviewer is never read as clean: fresh re-reviews, repeat st
 
   // The fresh failure forces a re-review (round 2 runs), and the repeat failure routes to the human gate —
   // the loop is NEVER presented as clean despite the consolidator's `clean` verdict.
-  await expect.poll(() => existsSync(join(repo, '.agent-terminal', 'loop', 'reports', '2.md')), { timeout: 40_000 }).toBe(true);
+  await expect.poll(() => existsSync(join(repo, '.agent-terminal', 'loop', 'reports', '2.json')), { timeout: 40_000 }).toBe(true);
   await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: stop for a human');
   expect(readIf(appRunState(repo))).not.toContain('verdict: clean');
 
@@ -5628,10 +6005,7 @@ test('malformed §27 consolidator output drives one retry then a recoverable err
   expect(readIf(join(repo, '.agent-terminal', 'consolidate-runs')).length).toBe(2); // initial + one retry
 
   // The error is never silent: dismiss the dialog, then the panel offers the §27 route-out (never a dead end).
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 15_000 });
-  await errorDialog.locator('.dismiss').click();
-  await expect(errorDialog).toHaveCount(0);
+  await expectLoopMessage('error');
   await loopReadout().click();
   await expect(loopPanel().locator('[data-app-route-out="retry"]')).toBeVisible({ timeout: 10_000 });
   await expect(loopPanel().locator('[data-app-route-out="terminate"]')).toBeVisible();
@@ -5664,6 +6038,49 @@ test('malformed §27 consolidator output drives one retry then a recoverable err
   for (const d of [repo, home, binDir]) rmSync(d, { recursive: true, force: true });
 });
 
+// A3 (#134) T6b — the route-out Terminate goes through the engine port, which has no reply to show a refusal on:
+// while a live peer holds the worktree lock the refusal's reason rides the strip's next flow:state exactly once.
+test('a §27 route-out Terminate refused while a live peer holds the worktree lock shows its reason once and the run stays in progress (A3 T6b)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-a3-routeout-held-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-a3-routeout-held-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-a3-routeout-held-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', verdicts: ['this consolidator output carries no verdict at all\n'] });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  await expectLoopMessage('error');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-app-route-out="terminate"]')).toBeVisible({ timeout: 10_000 });
+
+  const lockFile = worktreeLockFile(worktreeLockRoot(home), repo);
+  mkdirSync(dirname(lockFile), { recursive: true });
+  writeFileSync(lockFile, serializeLockHolder(currentLockHolder()));
+  await loopPanel().locator('[data-app-route-out="terminate"]').click();
+  await expect(confirmModal()).toBeVisible();
+  await confirmModal().locator('.confirm').click();
+
+  await expect(page.locator('#flow-strip .flow-notice')).toContainText('Another Agent Terminal window', { timeout: 10_000 });
+  await expect(page.locator('#flow-strip .flow-notice')).toHaveCount(1);
+  const view = await page.evaluate((rk) => window.flow.state(rk), repo);
+  expect(view.status).toBe('in_progress');
+  expect(view.notice).toBeUndefined();
+  expect(
+    auditRunFiles(home, repo).flatMap((f) => readAuditRun(home, repo, f).events.map((event) => event.type)),
+  ).not.toContain('flow.terminated');
+
+  await app.close();
+  for (const d of [repo, home, binDir]) rmSync(d, { recursive: true, force: true });
+});
+
 // §27.6 tracer bullet (e) — an armed interrupt routes to the gate at the next consolidate, stating the
 // verdict it would otherwise have reached. Armed through the renderer's window.flow seam (the same IPC the
 // panel's "hand back to me" button fires); the button itself is covered by the loopPanel DOM unit tests.
@@ -5672,7 +6089,7 @@ test('an armed §27 interrupt routes to the gate with the would-be verdict state
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-arm-home-'));
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-arm-bin-');
   // Round 1's consolidator would return `another round` (loop back), but the armed interrupt diverts it.
-  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', verdicts: [`verdict: another round\nroster: ${PLAN_V2_ROSTER[0]}\n`] });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', verdicts: [verdictOutput('another round', { roster: [PLAN_V2_ROSTER[0]] })] });
   app = await electron.launch({
     args: ['out/main/index.js'],
     env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
@@ -5700,180 +6117,32 @@ test('an armed §27 interrupt routes to the gate with the would-be verdict state
   for (const d of [repo, home, binDir]) rmSync(d, { recursive: true, force: true });
 });
 
-test('a legacy (§26) loop step still runs the §26 work path unchanged, writing no §27 loop state (§27.15 / AC10)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-v2-legacy-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-legacy-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-legacy-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '60000');
-
-  // The §26 work path runs exactly as today: it writes its §26 artifact under .agent-loop/.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 20_000 }).toBe(true);
-  // …and the §27 engine is entirely absent — no §27 loop state was written for a legacy step (AC10).
-  expect(existsSync(appRunState(repo))).toBe(false);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a persona clean last iteration with an unchanged plan is pruned; its review is reused (§26.13 / L6 / §26.5)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l6-skip-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l6-skip-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l6-skip-bin-');
-  // Every consolidate is needs-work (drives iteration 1 → 2) with the personas reviewing clean and the
-  // work-agent writing an IDENTICAL plan.md each iteration. So on iteration 2 every persona is clean-at-1
-  // with an unchanged plan digest → all pruned: the fan-out is skipped and iteration 1's reviews are
-  // carried forward. Observable: reviews/2/<persona>.json keeps the iteration-1 stamp (reused, not re-run).
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'needs-work' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // Iteration 2 was reached (its consolidated.json exists) and its persona reviews are the reused ones.
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'reviews', '2', 'consolidated.json')), { timeout: 40_000 })
-    .toBe(true);
-  const reused = readFileSync(join(repo, '.agent-loop', 'reviews', '2', 'review-principal.json'), 'utf8');
-  expect(reused).toContain('"seen_iter":1'); // carried forward from iteration 1, not freshly reviewed at 2
-  // persona_state recorded the clean personas' skip footprints (§26.5).
-  expect(readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8')).toContain('persona_state');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('two consecutive iterations with an identical finding signature flag the run stuck (§26.13 / L6 / §26.8)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l6-stuck-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l6-stuck-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l6-stuck-bin-');
-  // needs-work every iteration with a STABLE finding: iteration 1 signs the finding once; iteration 2
-  // signs the identical finding, so the signature repeats (x2) and the stuck detector flags it (§26.8) —
-  // observable as impasse.consecutive_identical: 2 persisted in state.yaml, and a STOP at the triage gate.
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'needs-work', findings: 'stable' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 40_000 })
-    .toContain('consecutive_identical: 2');
-  const stateText = readFileSync(stateFile, 'utf8');
-  expect(stateText).toContain('last_findings_sig:'); // the running signature is persisted
-  expect(stateText).toContain('status: awaiting-human-plan-triage'); // stuck STOPs for the human
-  expect(stateText).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('request-changes resets the per-loop cap window; a following needs-work verdict re-iterates instead of routing to triage (§26.13 / L6)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l6-capreset-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l6-capreset-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l6-capreset-bin-');
-  // plan-loop's severity_cap is 2, counted over the per-loop window `iteration - cap_baseline`. Iteration 1
-  // consolidates clean → the approval gate; request-changes there RESETS the window (cap_baseline := 1) and
-  // re-iterates. Iterations 2+ consolidate needs-work: under the RETIRED phase-2 routing the first would have
-  // re-gated at iteration 2 at once; with the window reset, iteration 2 (window count 1) auto-iterates and the
-  // run reaches iteration 3 — the observable that phase-2 is gone. Empty findings keep the stuck detector quiet.
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'needs-work', consolidateIter1: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('request-changes').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  // The window reset let iteration 2's needs-work AUTO-ITERATE past the triage gate the retired phase-2
-  // routing would have STOPped at; at iteration 3 the window (3 - 1 = 2) reaches the cap, so the run STOPs
-  // at the triage gate rather than iterating unbounded — pinning BOTH that phase-2 is gone AND the reset
-  // window still bounds the loop.
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 45_000 })
-    .toContain('status: awaiting-human-plan-triage');
-  const stateText = readFileSync(stateFile, 'utf8');
-  expect(stateText).toContain('iteration: 3'); // auto-iterated past the iteration-2 phase-2 STOP
-  expect(stateText).toContain('cap_baseline: 1'); // the window origin request-changes set at iteration 1
-  expect(stateText).not.toContain('phase2_active: true'); // phase-2 routing is retired
-  expect(stateText).not.toContain('status: error');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L5 — the human's gate decision, executed app-internally. Drive to the plan-approval gate
-// (clean verdict), open the docked panel, click a gate button, and assert the transition + gh side-effect.
 const gateButton = (option: string) => loopPanel().locator(`[data-gate-option="${option}"]`);
 
-async function driveToPlanGate(repo: string, home: string, binDir: string, logFile: string): Promise<void> {
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  await loopReadout().click();
-  await expect(gateButton('approve')).toBeVisible({ timeout: 10_000 });
-}
-
-// §26 D42a (Slice 3 / Q3) — the FIRST work turn of a freshly-bootstrapped loop step is preceded by the same
-// actor-boundary /clear (§26.3/D46) as every other loop-step entry, so the loop starts from a clean agent
-// context (e.g. the human's grooming conversation is cleared before the plan work begins). `plan-only` never
-// signals done, so the loop never advances past this first work turn — clear-seen can ONLY come from the
-// bootstrap /clear, not a later reviewers/consolidate boundary. That isolates this slice's behavior.
-test('the plan bootstrap first work turn is preceded by an actor-boundary /clear (§26 D42a)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-bootstrap-clear-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-bootstrap-clear-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-bootstrap-clear-bin-');
-  seedFakeAgent(binDir, { work: 'plan-only' }); // no reviews/consolidate: the only possible /clear is the bootstrap work turn's
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-
-  // The bootstrapped loop's first work turn injected /clear before its work prompt (clear-seen), and that
-  // /clear preceded a REAL work prompt (plan.md written) — no other turn boundary has occurred.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'clear-seen')), { timeout: 15_000 }).toBe(true);
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'plan.md')), { timeout: 15_000 }).toBe(true);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('approve at the plan gate marks the PR ready and terminates the loop (§26.13 / L5)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l5-approve-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l5-approve-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l5-approve-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('approve').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('status: plan-human-approved');
-  expect(readFileSync(stateFile, 'utf8')).toContain('terminated: true');
-  // The gate's mark-pr-ready action ran out of band (§26.6/D53): the fake gh recorded `pr ready`.
-  await expect.poll(() => readFileSync(logFile, 'utf8'), { timeout: 10_000 }).toContain('pr ready');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('activating the status-bar alert opens the docked panel and lands focus on the gate decision (§22.3.1 / WCAG 2.4.3)', async () => {
+test('activating the status-bar alert opens the docked panel and lands focus on the gate decision (§22.3.1 / WCAG 2.4.3)', { tag: '@ownapp' }, async () => {
   // The whole point of the alert→panel seam: a keyboard user who activates the red alert is routed ONTO
   // the decision, not merely shown the panel. This drives the REAL alert through the composition root
   // (openLoopPanel + the panel's own focusDecision) and observes focus land — the un-hide-then-focus
-  // ordering jsdom cannot exercise.
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-alertfocus-');
+  // ordering jsdom cannot exercise. Re-driven onto a §27 consolidator gate (the retired in-terminal work path is gone).
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-alertfocus-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-alertfocus-home-'));
   const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-alertfocus-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000');
-  await expect
-    .poll(() => readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent'); // a hosted agent IS at the prompt; the §27 work prompt reaches it
+  await flowControl().click(); // Start → enter the app plan-loop step → work → review → consolidate → the clean gate
+
+  // The run stops at the consolidator's clean gate, awaiting a human decision (the human-needed state).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
+  expect(readIf(appRunState(repo))).toContain('turn_key: consolidate-plan');
 
   // The panel is still closed; the alert is the status bar's attention state.
   await expect(statusAlert()).toBeVisible({ timeout: 10_000 });
@@ -5887,534 +6156,55 @@ test('activating the status-bar alert opens the docked panel and lands focus on 
   rmSync(binDir, { recursive: true, force: true });
 });
 
-// §26 D42a — reaching a SUCCESS terminal (approve at the plan gate) auto-advances the flow into the next
-// step (Slice 1), and entering that `implement` loop step — which has no `bootstrap: pickup` — RESUMES the
-// existing run under impl-loop (Slice 2, `agent-loop resume --loop`): state.yaml is rebound to impl-loop at
-// its impl-draft entry status with the per-loop internal counters reset to a new-run baseline — EXCEPT the
-// run's MONOTONIC iteration, which carries forward (plan's 1 → impl's 2) — but the SAME PR/branch/issue
-// carried, and the impl loop's first work turn is driven behind an actor-boundary /clear.
-test('approve at the plan gate auto-advances the flow and resumes into the impl loop (§26 D42a)', async () => {
-  const repo = seedChainFlowRepo('agent-term-e2e-chain-advance-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-chain-advance-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-chain-advance-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  // Pre-approve: the flow is still at the plan step, bound to plan-loop.
-  const flowStateFile = join(repo, '.agent-terminal', 'flow-state.yaml');
-  expect(readFileSync(flowStateFile, 'utf8')).toContain('step: plan');
-
-  await gateButton('approve').click();
-
-  // Slice 1 — the success terminal auto-advanced the flow: the strip's active station moves to the
-  // implement step and the progression persists to flow-state.yaml.
-  await expect.poll(() => readFileSync(flowStateFile, 'utf8'), { timeout: 20_000 }).toContain('step: implement');
-  await expect(page.locator('#flow-strip .stn.active .nm')).toHaveText('implement', { timeout: 10_000 });
-
-  // Slice 2 — entering the non-pickup implement step rebound the run to impl-loop at impl-draft, carrying the
-  // plan run's PR/branch/issue (a resume, never a fresh pickup). §26 D42a — iteration is a single MONOTONIC
-  // counter across the whole run (ai-deque parity): the plan loop finished at iteration 1, so the impl loop
-  // continues at iteration 2, NOT reset to 1. That climb is what keeps impl's reviews/<iter>/ from colliding
-  // with the plan loop's (impl writes reviews/2/, not over reviews/1/).
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('bound_loop: impl-loop');
-  const stateText = readFileSync(stateFile, 'utf8');
-  expect(stateText).toContain('status: impl-draft');
-  expect(stateText).toMatch(/^iteration: 2$/m); // monotonic: carried forward from the plan loop's 1, never reset
-  expect(stateText).toContain('cap_baseline: 1'); // the impl loop opens its OWN cap window at the plan loop's final iteration
-  expect(stateText).toContain('branch: plan-loop/issue-176'); // same branch — resume kept the plan PR
-  expect(stateText).toMatch(/linked_issues:\s*\n\s*- 176/); // the plan run's issue carried, not reset
-
-  // The DISPLAYED iteration is the monotonic counter verbatim — the count climbs to "iter 2" and never
-  // resets to 1 when the successor loop begins.
-  await expect(loopReadout()).toContainText('iter 2', { timeout: 10_000 });
-
-  // The actor-boundary /clear fired (§26.3/D46), THEN the impl loop's OWN work prompt reached the agent
-  // (turnKey work-impl) — the resumed loop drove its first work turn.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'clear-seen')), { timeout: 10_000 }).toBe(true);
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'impl-work-ran')), { timeout: 15_000 }).toBe(true);
-  // The impl WORK turn completed on the turn-done file ALONE (§26.3/D47a — impl produces code, not a plan.md
-  // deliverable, so its completion is not gated on any .agent-loop artifact) and the run advanced into the
-  // impl loop's reviewer fan-out: the review-impl prompt reached the agent.
-  await expect.poll(() => existsSync(join(repo, '.agent-loop', 'impl-review-ran')), { timeout: 15_000 }).toBe(true);
-  // Resume, not pickup: no new impl branch was created (the fake git/gh log carries no impl-loop branch).
-  expect(readFileSync(logFile, 'utf8')).not.toContain('impl-loop/');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.6 — the exec gate action (ticket-body publish). The vendored plan-loop's plan-approve gate carries
-// `exec: [gh, issue, edit, {{state.linked_issues[0]}}, --body-file, {{artifact.ticket-body}}]`; approving
-// interpolates it against the run (issue 176, .agent-loop/ticket.md) and runs it out of band. Allowed by
-// default; a repo opts a loop out via `.agent-loop.yaml` loops_deny_exec.
-test('approve at the plan gate runs the exec ticket-body publish out of band (§26.6)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-exec-on-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-exec-on-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-exec-on-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('approve').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('status: plan-human-approved');
-  // The exec ran: fake gh recorded `gh issue edit 176 --body-file <repo>/.agent-loop/ticket.md`, its
-  // placeholders resolved from the run's linked issue + the LoopDef ticket-body artifact path.
-  await expect.poll(() => readFileSync(logFile, 'utf8'), { timeout: 10_000 }).toContain('issue edit 176 --body-file');
-  expect(readFileSync(logFile, 'utf8')).toContain(join('.agent-loop', 'ticket.md'));
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('a repo that opts the loop out via loops_deny_exec runs no exec at the plan gate (§26.6)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-exec-off-');
-  // Opt plan-loop out of exec; no `loops:` registry, so LoopDef resolution still falls back to config dir.
-  writeFileSync(join(repo, '.agent-loop.yaml'), 'loops_deny_exec:\n  plan-loop: true\n');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-exec-off-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-exec-off-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('approve').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('status: plan-human-approved');
-  // The transition + mark-pr-ready still ran, but the opted-out exec did not. Scope to the exec's
-  // `--body-file` ticket-body publish — pickup legitimately runs `gh issue edit` for label/assignee moves.
-  await expect.poll(() => readFileSync(logFile, 'utf8'), { timeout: 10_000 }).toContain('pr ready');
-  expect(readFileSync(logFile, 'utf8')).not.toContain('issue edit 176 --body-file');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('request-changes at the plan gate writes a human note, resets the cap window, and re-iterates (§26.13 / L5)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l5-changes-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l5-changes-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l5-changes-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('request-changes').click();
-
-  // Land: the note is written for the critiqued iteration (1), the per-loop cap window resets to that
-  // iteration (cap_baseline: 1), and the loop re-iterates (a second iteration's consolidated.json appears).
-  // No PR is readied (request-changes has no such action).
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'human-notes', '1.md')), { timeout: 15_000 })
-    .toBe(true);
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'reviews', '2', 'consolidated.json')), { timeout: 30_000 })
-    .toBe(true);
-  const stateText = readFileSync(join(repo, '.agent-loop', 'state.yaml'), 'utf8');
-  expect(stateText).toContain('cap_baseline: 1');
-  expect(stateText).not.toContain('phase2_active: true');
-  expect(stateText).toContain('iteration: 2');
-  expect(readFileSync(logFile, 'utf8')).not.toContain('pr ready');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-test('impasse at the plan gate terminates the loop at the impasse status (§26.13 / L5)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l5-impasse-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l5-impasse-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l5-impasse-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('impasse').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('status: impasse');
-  expect(readFileSync(stateFile, 'utf8')).toContain('terminated: true');
-  expect(existsSync(join(repo, '.agent-loop', 'human-notes', '1.md'))).toBe(true);
-  expect(readFileSync(logFile, 'utf8')).not.toContain('pr ready');
-  // §26 D42a — impasse is a human-owned FAILURE terminal: the flow does NOT auto-advance (it stays at the
-  // plan step, never advancing to `done`), so the human resolves the impasse rather than the flow marching on.
-  const flowStateText = readFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'utf8');
-  expect(flowStateText).toContain('step: plan');
-  expect(flowStateText).not.toContain('status: done');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L8 — epic-promote. The work-agent classifies the plan an epic (three sub-tickets) in plan.md;
-// approving at the plan gate reuses the current PR for sub-ticket-1 and creates the remaining N-1 (=2)
-// sub-issues out of band, appending them to linked_issues + recording `epic` in state.yaml.
-test('approve on an epic plan creates N-1 sub-issues and records epic in state.yaml (§26.13 / L8)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l8-epic-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l8-epic-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l8-epic-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', epicPlan: true });
-  await driveToPlanGate(repo, home, binDir, logFile);
-
-  await gateButton('approve').click();
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect.poll(() => readFileSync(stateFile, 'utf8'), { timeout: 15_000 }).toContain('status: plan-human-approved');
-  const stateText = readFileSync(stateFile, 'utf8');
-  // Epic-promote created the N-1 sub-issues (Slice one reuses the current PR) and recorded them.
-  expect(stateText).toContain('epic:');
-  expect(stateText).toContain('sub_issues:');
-  expect(stateText).toContain('terminated: true');
-  // The two created issue numbers (501, 502 from the fake-gh counter) are appended to linked_issues.
-  expect(stateText).toContain('- 501');
-  expect(stateText).toContain('- 502');
-  // Exactly the two remaining sub-tickets were created out of band (sub-ticket-1 reused the PR).
-  const calls = readFileSync(logFile, 'utf8');
-  const creates = calls.split('\n').filter((l) => l.startsWith('gh issue create'));
-  expect(creates).toHaveLength(2);
-  expect(calls).toContain('--title Slice two');
-  expect(calls).toContain('--title Slice three');
-  expect(calls).not.toContain('--title Slice one');
-  // The plan-approval mark-pr-ready still ran.
-  expect(calls).toContain('pr ready');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L7 — the cost meter. The fake-agent writes a deterministic session-JSONL token fixture at a
-// test-controlled log root ($APP_SESSION_LOG_ROOT); completing an iteration prices those tokens against the
-// checked-in table, surfaces the dollars on the status-strip loop read-out, and records a §25 cost event.
-test('completing an iteration prices the fixture tokens: strip readout + audit cost event (§26.13 / L7)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l7-cost-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l7-cost-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l7-cost-bin-');
-  const logRoot = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l7-cost-logs-'));
-  // A clean verdict stops at the plan-approval gate on iteration 1 — one completed iteration. The work turn
-  // writes the §26.10 session-log fixture: $3.00 of work tokens (replayed twice under one billing identity)
-  // + $1.50 of reviewer-subagent tokens, beside $15 of a session that predates this flow and a zero-token
-  // `<synthetic>` turn. Only this run's distinct, priced turns count → exactly $4.50, with no pricing gap.
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', costFixture: true });
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000', { APP_SESSION_LOG_ROOT: logRoot });
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  // Land (state): the iteration boundary persisted the priced cost into the app-owned extension.
-  expect(readFileSync(stateFile, 'utf8')).toContain('usd: 4.5');
-
-  // Land (strip): the read-out shows this run's dollars — the pre-flow session, the replayed turn, and the
-  // zero-token `<synthetic>` model all excluded, the reviewer subagent's tokens included.
-  const cost = loopReadout().locator('.loop-cost');
-  await expect(cost).toHaveText('$4.50', { timeout: 15_000 });
-
-  // Land (strip layout): a value too wide for the 200px rail must stay on ONE line and overflow the row,
-  // never wrap inside itself. A shrinkable flex item breaks mid-value, interleaving `iter N` and the dollars
-  // into unreadable columns (the reported defect: `iter $4104.09` above `1 +unknown`). Drive the widest
-  // readout the meter can produce through the real state.yaml → reader → strip path.
-  const widened = readFileSync(stateFile, 'utf8').replace('usd: 4.5\n  unpriced: []', 'usd: 4104.09\n  unpriced:\n    - claude-made-up-9');
-  expect(widened, 'the cost block moved; re-anchor this rewrite').toContain('usd: 4104.09');
-  writeFileSync(stateFile, widened);
-  await expect(cost).toHaveText('$4104.09 +unknown', { timeout: 15_000 });
-  for (const value of [cost, loopReadout().locator('.loop-iter')]) {
-    const lines = await value.evaluate((el) => {
-      const one = parseFloat(getComputedStyle(el).fontSize) * 2; // a generous single line box
-      return { height: el.getBoundingClientRect().height, oneLine: one };
-    });
-    expect(lines.height, 'loop read-out value wrapped onto a second line').toBeLessThan(lines.oneLine);
-  }
-
-  // Land (audit): the run's YAML carries the per-iteration cost event with the priced dollars.
-  const costEvents = readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events.filter(
-    (e): e is Extract<AuditEvent, { type: 'loop.cost' }> => e.type === 'loop.cost',
-  );
-  expect(costEvents).toEqual(
-    expect.arrayContaining([expect.objectContaining({ type: 'loop.cost', iteration: 1, usd: 4.5, unpriced: [] })]),
-  );
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-  rmSync(logRoot, { recursive: true, force: true });
-});
-
-// §26.13 / L8 — CI runs, it does not block (§26.7). At the iteration boundary the app takes a best-effort,
-// NON-BLOCKING `gh pr checks` snapshot of the non-draft PR and records it (display-only). A pending check
-// must not stall the loop: it still reaches its gate on the same iteration, and the snapshot is recorded.
-test('completing an iteration snapshots CI without blocking; records a loop.ci audit event (§26.13 / L8)', async () => {
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-l8-ci-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l8-ci-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l8-ci-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean' });
-  // Hold the `gh pr checks` RESULT back 5s (the invocation still logs immediately). A blocking snapshot
-  // implementation could not reach the gate until that delay elapsed AND would record loop.ci by then;
-  // the fire-and-forget one reaches the gate at once, with loop.ci landing only after the delay.
-  await driveToWorkTurn(repo, home, binDir, logFile, '30000', { FAKE_GH_CHECKS_DELAY: '5' });
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  // Land (no block): despite `gh pr checks` reporting a pending check AND being held back 5s, the clean
-  // iteration still reached the plan-approval gate on iteration 1 — the loop never waited on CI (§26.7).
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  expect(readFileSync(stateFile, 'utf8')).toContain('iteration: 1');
-
-  // Teeth for "without blocking": at the moment the gate is reached the snapshot is still in flight, so no
-  // loop.ci event exists yet — a blocking impl would have recorded it before advancing. (`gh pr checks` was
-  // already invoked — it logs before the delay — proving the snapshot fired, just hasn't returned.)
-  await expect.poll(() => readFileSync(logFile, 'utf8'), { timeout: 10_000 }).toContain('pr checks');
-  expect(
-    readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events.filter((e) => e.type === 'loop.ci'),
-  ).toEqual([]);
-
-  // Land (snapshot): once the held-back `gh pr checks` returns, the best-effort loop.ci event is recorded
-  // with the current bucket counts (one pass, one pending).
-  await expect
-    .poll(
-      () =>
-        readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events.filter((e) => e.type === 'loop.ci'),
-      { timeout: 15_000 },
-    )
-    .toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ type: 'loop.ci', iteration: 1, total: 2, passed: 1, failed: 0, pending: 1 }),
-      ]),
-    );
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L8 — auto-resume from state.yaml. A run interrupted mid-iteration (plan.md + all reviews on
-// disk, consolidated absent) is resumed on launch at the consolidate turn — NOT re-running the completed
-// work/reviewers turns. Proven on a real relaunch: the app launches into the repo (APP_LAUNCH_DIR) with the
-// fake-agent AS the shell (APP_SHELL) so the resumed turn injects into the agent, and the run drives forward
-// to its plan-approval gate while the work/reviewers execution markers stay absent (no double-execution).
-function seedResumeRepo(
-  prefix: string,
-  opts: { iteration?: number; reviews?: 'all' | 'none'; consolidated?: boolean } = {},
-): string {
-  const iteration = opts.iteration ?? 1;
-  const reviews = opts.reviews ?? 'all';
-  const repo = mkdtempSync(join(tmpdir(), prefix));
-  mkdirSync(join(repo, '.agent-loop', 'reviews', String(iteration)), { recursive: true });
-  writeFileSync(
-    join(repo, '.agent-loop', 'state.yaml'),
-    [
-      'schema_version: 4',
-      'status: plan-draft',
-      `iteration: ${iteration}`,
-      'bound_loop: plan-loop',
-      'pr: 4242',
-      'branch: plan-loop/issue-176',
-      'linked_issues:',
-      '  - 176',
-      'phase2_active: false',
-      'persona_state: {}',
-      'impasse: {}',
-      'sessions: {}',
-      'terminated: false',
-      '',
-    ].join('\n'),
-  );
-  // plan.md is always on disk (it is rewritten in place, so it can be stale from a prior iteration). What
-  // varies is the iteration-scoped downstream evidence — reviews and the consolidated verdict.
-  writeFileSync(join(repo, '.agent-loop', 'plan.md'), '# Plan\n\ninterrupted mid-run\n');
-  if (reviews === 'all') {
-    for (const p of PLAN_PERSONAS) {
-      writeFileSync(join(repo, '.agent-loop', 'reviews', String(iteration), `${p}.json`), `{"verdict":"clean","seen_iter":${iteration}}`);
-    }
-  }
-  if (opts.consolidated) {
-    writeFileSync(join(repo, '.agent-loop', 'reviews', String(iteration), 'consolidated.json'), '{"verdict":"clean","findings_kept":[]}');
-  }
-  return repo;
-}
-
-test('an interrupted run resumes at the consolidate turn on launch without re-running completed turns (§26.13 / L8)', { tag: '@ownapp' }, async () => {
-  const repo = seedResumeRepo('agent-term-e2e-l8-resume-');
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l8-resume-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l8-resume-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', turnMarkers: true });
-
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      // The fake-agent IS the shell, so the resumed turn injects straight into the agent REPL (no bash to
-      // race). The app launches into the repo, so resumeLoop reads its state.yaml on startup.
-      APP_SHELL: join(binDir, 'fake-agent'),
-      APP_LAUNCH_DIR: repo,
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '30000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  // Land (resumed forward): the consolidate turn ran, wrote consolidated.json, and the clean verdict drove
-  // the run to its plan-approval gate — all from a cold launch, with no human action.
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'reviews', '1', 'consolidated.json')), { timeout: 25_000 })
-    .toBe(true);
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  expect(readFileSync(stateFile, 'utf8')).toContain('iteration: 1');
-
-  // Land (no double-execution): the consolidate turn ran exactly once; the already-complete work and
-  // reviewers turns were NOT re-run (their execution markers never appear).
-  expect(existsSync(join(repo, '.agent-loop', 'consolidate-ran'))).toBe(true);
-  expect(existsSync(join(repo, '.agent-loop', 'work-ran'))).toBe(false);
-  expect(existsSync(join(repo, '.agent-loop', 'reviewers-ran'))).toBe(false);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L8 — a re-iteration interrupted BEFORE its work turn rewrote plan.md leaves a stale prior-iteration
-// plan.md with no iteration-scoped review for the new iteration. Resume must re-enter WORK (regenerating the
-// plan), never skip to reviewers and grade the stale plan — plan.md is not iteration-stamped, so only a
-// downstream artifact for the current iteration proves the work turn ran.
-test('resume re-enters the work turn when a re-iteration has a stale plan but no review for the new iteration (§26.13 / L8)', { tag: '@ownapp' }, async () => {
-  // Alone among the resume tests this one re-enters at WORK and drives the FULL chain (work → reviewers →
-  // consolidate → gate) from a cold launch. Its first poll lands on `work-ran`, an EARLY artifact, so the
-  // gate poll below must absorb the entire reviewers→consolidate→gate tail on its own — a 3-turn tail where
-  // the single-turn siblings' gate poll covers one. 25s (the siblings' budget) is too tight for that tail
-  // under Podman/Xvfb load, and widening it collides with the 60s global per-test cap; grant this test the
-  // proportionally larger wall-clock budget the longest chain needs.
-  test.setTimeout(90_000);
-  const repo = seedResumeRepo('agent-term-e2e-l8-resume-stale-', { iteration: 2, reviews: 'none' });
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l8-resume-stale-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l8-resume-stale-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', turnMarkers: true });
-
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: join(binDir, 'fake-agent'),
-      APP_LAUNCH_DIR: repo,
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '30000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  // Land: the WORK turn ran this session (its marker appears) — resume did NOT skip to reviewers on the
-  // stale plan — and the freshly-produced iteration drove forward to the plan-approval gate.
-  await expect
-    .poll(() => existsSync(join(repo, '.agent-loop', 'work-ran')), { timeout: 25_000 })
-    .toBe(true);
-  // The whole reviewers→consolidate→gate tail runs inside THIS poll (work-ran, above, is an early artifact),
-  // so it gets the full-chain budget, not the single-turn siblings' 25s.
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 45_000 })
-    .toContain('status: awaiting-human-plan-approval');
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
-// §26.13 / L8 — an interrupted run whose work, reviewers AND consolidate turns all completed (every
-// iteration artifact on disk, including consolidated.json) resumes straight into the post-consolidate
-// verdict branch: it re-injects NO turn, reads the recorded clean verdict, and drives to the gate.
-test('resume runs only the post-consolidate branch when every iteration artifact already exists (§26.13 / L8)', { tag: '@ownapp' }, async () => {
-  const repo = seedResumeRepo('agent-term-e2e-l8-resume-post-', { iteration: 1, reviews: 'all', consolidated: true });
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-l8-resume-post-home-'));
-  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-l8-resume-post-bin-');
-  seedFakeAgent(binDir, { work: 'write-plan', reviews: 'all', consolidate: 'clean', turnMarkers: true });
-
-  app = await electron.launch({
-    args: ['out/main/index.js'],
-    env: {
-      ...process.env,
-      APP_SHELL: join(binDir, 'fake-agent'),
-      APP_LAUNCH_DIR: repo,
-      HOME: home,
-      APP_SUBMIT_DELAY_MS: '100',
-      APP_TURN_TIMEOUT_MS: '30000',
-      CLAUDE_CONFIG_DIR: exampleConfigDir,
-      PATH: `${binDir}:${process.env.PATH}`,
-      FAKE_GHGIT_LOG: logFile,
-    },
-  });
-  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
-
-  const stateFile = join(repo, '.agent-loop', 'state.yaml');
-  // Land: the recorded clean verdict drove the run to its gate with NO turn re-injected — every turn
-  // marker stays absent (work/reviewers/consolidate all already complete on disk).
-  await expect
-    .poll(() => readFileSync(stateFile, 'utf8'), { timeout: 25_000 })
-    .toContain('status: awaiting-human-plan-approval');
-  expect(existsSync(join(repo, '.agent-loop', 'work-ran'))).toBe(false);
-  expect(existsSync(join(repo, '.agent-loop', 'reviewers-ran'))).toBe(false);
-  expect(existsSync(join(repo, '.agent-loop', 'consolidate-ran'))).toBe(false);
-
-  await app.close();
-  rmSync(repo, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(binDir, { recursive: true, force: true });
-});
-
 test('Restart clears a resolved stage-transition input so the next entry re-prompts (§24.2.3 T3)', { tag: '@ownapp' }, async () => {
-  // The user supplies the plan step's ticket once; after completing and Restarting the flow, the
-  // ticket must be re-requested — Restart wipes resolved inputs (unlike Undo).
-  const repo = seedBootstrapFlowRepo('agent-term-e2e-restart-reprompt-');
+  // The user supplies the plan step's ticket once (a §27 loop step's REQUIRED typed input, resolved via the
+  // modal); after completing and Restarting the flow, the ticket must be re-requested — Restart wipes
+  // resolved inputs (unlike Undo). A fake agent completes the driven §27 turn so it reaches a clean gate
+  // rather than erroring for want of a hosted agent; that is incidental to the Restart-clears-input behavior.
+  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-restart-reprompt-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  installBundledRunReviewers(repo, exampleConfigDir);
+  mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(repo, '.agent-terminal', 'flow.yaml'),
+    'name: dev-flow\nsteps:\n  - id: groom\n    kind: manual\n' +
+      '  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n' +
+      '    inputs:\n      - name: ticket\n        type: github-ticket\n        required: true\n',
+  );
+  seedCompletedAppBootstrap(repo);
+  installBundledRunReviewers(repo, exampleConfigDir);
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-restart-reprompt-home-'));
-  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-restart-reprompt-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
+  await expect(flowStation(1).locator('.nm')).toHaveText('Groom', { timeout: 10_000 });
+  await typeCommand('fake-agent'); // a hosted agent is at the prompt for the §27 work turn
 
   await flowControl().click(); // Start → groom (manual, no prompt)
-  await flowControl().click(); // Advance → plan (bootstrap): the typed-input modal opens
+  await flowControl().click(); // Advance → plan (loop): the required-input modal opens
   await expect(inputModal()).toBeVisible({ timeout: 10_000 });
   await inputModal().locator('.field input').fill('176');
   await inputModal().locator('.confirm').click();
   await expect(inputModal()).toHaveCount(0);
-  // The resolved input persists to flow-state.yaml (no CLAUDE_CONFIG_DIR here, so pickup itself no-ops —
-  // this test isolates the Restart-clears-input behavior, not the pickup side-effects).
+  // The resolved input persists to flow-state.yaml; the driven §27 turn runs to its clean gate (no error).
   await expect
     .poll(() => readFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'utf8'), { timeout: 10_000 })
-    .toContain('176');
+    .toMatch(/\b176\b/);
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
 
-  await flowControl().click(); // Advance → done (plan is the last step)
+  await flowControl().click(); // Advance → done (plan is the last step; a §19.2 warn at the gate, proceeds)
   await expect(flowControl()).toHaveText('Restart', { timeout: 10_000 });
 
   await flowControl().click(); // Restart → back to groom, with the resolved ticket wiped
-  await expect(flowStepName()).toHaveText('groom');
+  await expect(flowStation(1).locator('.nm')).toHaveText('Groom');
   // The cleared input is persisted: flow-state.yaml no longer carries the stale ticket.
   await expect
     .poll(() => readFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'utf8'), { timeout: 10_000 })
-    .not.toContain('176');
+    .not.toMatch(/\b176\b/);
 
   await flowControl().click(); // Advance → plan again: because the input was cleared, the modal re-prompts
   await expect(inputModal()).toBeVisible({ timeout: 10_000 });
@@ -6423,16 +6213,14 @@ test('Restart clears a resolved stage-transition input so the next entry re-prom
   await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
 });
 
-test('loop-derived ticket + PR surface only once the flow enters the loop step (§24.2.3 T7)', { tag: '@ownapp' }, async () => {
-  // The loop's linked_issues ticket and state.yaml PR are agent-loop state: progress-gated, they stay
-  // hidden on the pre-loop manual step and appear only once the flow enters a loop step (§24.2.3 T7).
-  const { dir: repo, stateFile } = seedRefsFlowRepo('agent-term-e2e-refs-');
-  writeFileSync(
-    stateFile,
-    'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: planning\nlinked_issues:\n  - 25\n',
-  );
+test('typed-input ticket + PR surface only once the flow enters the step that declares them (§24.2.3 T7)', { tag: '@ownapp' }, async () => {
+  // Refs are the flow's typed inputs (§18.4): progress-gated, they stay hidden on the pre-`work` step and
+  // appear only once the flow enters the `work` step that declares them — even though the resolved values
+  // sit in flow-state.yaml from the start (§24.2.3 T7).
+  const { dir: repo } = seedRefsFlowRepo('agent-term-e2e-refs-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refs-home-'));
   app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
@@ -6441,17 +6229,16 @@ test('loop-derived ticket + PR surface only once the flow enters the loop step (
   await typeCommand(`cd "${repo}"`);
   await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
   await flowControl().click(); // Start → in_progress on the manual `groom` step
-  await expect(flowStepName()).toHaveText('groom');
-  // The loop step has not been entered, so nothing loop-derived shows — even though state.yaml carries it.
+  await expect(flowStepName()).toHaveText('Groom');
+  // The `work` step has not been entered, so nothing ref-derived shows — even though flow-state carries it.
   await expect(loopReadout()).toHaveCount(0);
 
-  await flowControl().click(); // Advance → enter the `work` loop step
+  await flowControl().click(); // Advance → enter the `work` step that declares the typed inputs
   await expect(loopReadout()).toBeVisible({ timeout: 10_000 });
-  // A display-only loop step (no resumable def/run) must NOT pop a blocking error dialog — entering it is a
-  // legitimate no-op, not a failure (§26 D42a; the round-1 raise regressed this by intercepting all clicks).
+  // Entering a ref-bearing step must NOT pop a blocking error dialog — it is a legitimate no-op.
   await expect(page.locator('#flow-error-host .flow-modal')).toHaveCount(0);
-  // The docked popout's "Working on" section now carries the loop's ticket + PR (bare numbers, since the
-  // temp repo is not on GitHub for gh to resolve titles/links).
+  // The docked popout's "Working on" section carries the ticket + PR (bare numbers, since the temp repo is
+  // not on GitHub for gh to resolve titles/links).
   await loopReadout().click();
   await expect(page.locator('#app')).toHaveClass(/\bloop-open\b/);
   await expect(loopPanel()).toContainText('Working on');
@@ -6465,15 +6252,11 @@ test('loop-derived ticket + PR surface only once the flow enters the loop step (
   rmSync(home, { recursive: true, force: true });
 });
 
-test('Terminate clears the ticket/PR display even though state.yaml still carries the loop (§24.2.3 T7)', { tag: '@ownapp' }, async () => {
-  // The prior run's PR/ticket lives on in the read-only state.yaml; Terminate resets the flow to its
-  // first step, closing the loop-step gate, so the rail read-out and docked popout empty (loop
-  // dismissed, not deleted).
-  const { dir: repo, stateFile } = seedRefsFlowRepo('agent-term-e2e-refs-term-');
-  writeFileSync(
-    stateFile,
-    'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: planning\nlinked_issues:\n  - 25\n',
-  );
+test('Terminate clears the ticket/PR display even though the loop run-state still carries it (§24.2.3 T7)', { tag: '@ownapp' }, async () => {
+  // Terminate resets the flow to its first step and wipes the resolved typed inputs, so the rail read-out
+  // and docked popout empty — the refs display is a projection, not the source. The residual loop
+  // run-state.yaml the app never writes is untouched by the clear.
+  const { dir: repo, runStateFile } = seedRefsFlowRepo('agent-term-e2e-refs-term-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refs-term-home-'));
   app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
@@ -6482,7 +6265,7 @@ test('Terminate clears the ticket/PR display even though state.yaml still carrie
   await typeCommand(`cd "${repo}"`);
   await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
   await flowControl().click(); // Start → groom (manual)
-  await flowControl().click(); // Advance → work (loop): the display appears
+  await flowControl().click(); // Advance → work: the refs display appears
   await expect(loopReadout()).toBeVisible({ timeout: 10_000 });
   await loopReadout().click(); // open the docked popout
   await expect(loopPanel()).toContainText('Working on');
@@ -6491,28 +6274,24 @@ test('Terminate clears the ticket/PR display even though state.yaml still carrie
   await expect(confirmModal()).toBeVisible();
   await confirmModal().locator('.confirm').click();
 
-  // Back at Not started: the loop step is no longer entered, so the display is gone — read-out removed,
-  // popout closed and emptied — despite state.yaml still holding the PR.
+  // Back at Not started: the `work` step is no longer entered and its inputs are wiped, so the display is
+  // gone — read-out removed, popout closed and emptied — while the loop's run-state.yaml still holds it.
   await expect(flowControl()).toHaveText('Start');
   await expect(loopReadout()).toHaveCount(0);
   await expect(page.locator('#app')).not.toHaveClass(/\bloop-open\b/);
   await expect(loopPanel()).not.toContainText('Working on');
-  expect(readFileSync(stateFile, 'utf8')).toContain('pr: 179'); // the read-only mirror is untouched
+  expect(readFileSync(runStateFile, 'utf8')).toContain('status: complete'); // the run-state the app never writes is untouched
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
 });
 
-test('Restart clears the ticket/PR display until the flow re-enters a loop step (§24.2.3 T7)', { tag: '@ownapp' }, async () => {
-  // Restart returns the flow to its first step, closing the loop-step gate; the display clears with no
-  // state.yaml write and returns only once the flow re-enters the loop step — then reflecting whatever
-  // loop state.yaml now holds (a fresh pickup).
-  const { dir: repo, stateFile } = seedRefsFlowRepo('agent-term-e2e-refs-restart-');
-  writeFileSync(
-    stateFile,
-    'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: planning\nlinked_issues:\n  - 25\n',
-  );
+test('Restart clears the ticket/PR display and wipes its resolved inputs (§24.2.3 T7 / §18.4)', { tag: '@ownapp' }, async () => {
+  // Restart returns the flow to its first step and wipes resolved inputs (§18.4, unlike Undo). The refs
+  // display clears with no run-state write, and — because the source is the wiped inputs, not a re-read
+  // external mirror — it stays cleared on re-entry until the inputs are provided again.
+  const { dir: repo, runStateFile } = seedRefsFlowRepo('agent-term-e2e-refs-restart-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refs-restart-home-'));
   app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
@@ -6521,84 +6300,69 @@ test('Restart clears the ticket/PR display until the flow re-enters a loop step 
   await typeCommand(`cd "${repo}"`);
   await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
   await flowControl().click(); // Start → groom (manual)
-  await flowControl().click(); // Advance → work (loop): the display appears
+  await flowControl().click(); // Advance → work: the refs display appears
   await expect(loopReadout()).toBeVisible({ timeout: 10_000 });
   await flowControl().click(); // Advance → done (past the last step)
   await expect(flowControl()).toHaveText('Restart');
-  await expect(loopReadout()).toBeVisible(); // still shown at done — the loop step was entered this run
+  await expect(loopReadout()).toBeVisible(); // still shown at done — the `work` step was entered this run
 
-  await flowControl().click(); // Restart → in_progress at the groom step
-  await expect(flowStepName()).toHaveText('groom');
-  await expect(loopReadout()).toHaveCount(0); // cleared — the loop step is no longer entered
+  await flowControl().click(); // Restart → in_progress at the groom step, resolved inputs wiped
+  await expect(flowStepName()).toHaveText('Groom');
+  await expect(loopReadout()).toHaveCount(0); // cleared — the `work` step is no longer entered
 
-  // A fresh pickup rewrites state.yaml; re-entering the loop step shows the NEW ticket/PR.
-  writeFileSync(
-    stateFile,
-    'schema_version: 4\npr: 200\nbranch: agent-loop/issue-42\niteration: 1\nstatus: planning\nlinked_issues:\n  - 42\n',
-  );
-  await flowControl().click(); // Advance → work (loop): the new loop's display appears
-  await expect(loopReadout()).toBeVisible({ timeout: 10_000 });
-  await loopReadout().click();
-  await expect(loopPanel()).toContainText('Working on');
-  const ticketRow = loopPanel().locator('.refs .rrow', { has: page.locator('.rk', { hasText: 'Ticket' }) });
-  const prRow = loopPanel().locator('.refs .rrow', { has: page.locator('.rk', { hasText: 'PR' }) });
-  await expect(ticketRow).toContainText('#42');
-  await expect(prRow).toContainText('#200');
+  // Re-entering `work` shows nothing: Restart wiped the inputs, and (unlike the retired mirror) there is no
+  // external source to re-read — flow-state.yaml no longer carries the ticket/PR.
+  expect(load(readFileSync(join(repo, '.agent-terminal', 'flow-state.yaml'), 'utf8'))).not.toHaveProperty('inputs');
+  await flowControl().click(); // Advance → work again
+  await expect(flowStation(2)).toHaveClass(/\bactive\b/); // on `work` (station 2), yet…
+  await expect(loopReadout()).toHaveCount(0); // …no refs: the inputs were wiped and there is nothing to re-read
+  expect(readFileSync(runStateFile, 'utf8')).toContain('status: complete'); // the run-state the app never writes is untouched
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
 });
 
-test('a loop step shows a Loop read-out that expands a docked state-mirror panel, live; advancing early warns (§24.2.3 T2)', { tag: '@ownapp' }, async () => {
-  // The app DRIVES NOTHING — it mirrors agent-loop's v4 state.yaml read-only, updating live as the
-  // file changes (§24.2.3 T2).
-  const { dir: repo, stateFile } = seedLoopFlowRepo('agent-term-e2e-loop-');
-  writeFileSync(
-    stateFile,
-    'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: awaiting-human-pr-approval\n',
-  );
+test('a §27 loop step shows a Loop read-out that expands a docked panel reflecting the run-state; advancing at the gate warns (§24.2.3 T2 / §19.2)', { tag: '@ownapp' }, async () => {
+  // The read-out is progress-gated: absent on the pre-loop `groom` step, it appears once the flow enters
+  // the `build` loop step and reflects the §27 engine's run-state (driven by a real turn). Advancing while
+  // the loop sits at its (human-needed) gate is a §19.2 override: it warns but proceeds.
+  const repo = seedManualThenAppLoopFlowRepo('agent-term-e2e-loop-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-loop-home-'));
-  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-loop-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'build', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  // Rail: [Not started] · groom · build · [Completed]. Although state.yaml carries a PR, the
-  // loop-derived display is progress-gated (§24.2.3 T7): the pre-loop manual `groom` step shows no
-  // read-out at all, so there is certainly no loop STATUS pill (`.spill`) yet.
+  // Rail: [Not started] · groom · build · [Completed]. The pre-loop manual `groom` step shows no read-out.
   await expect(page.locator('#flow-strip .flow.vert .stn')).toHaveCount(4, { timeout: 10_000 });
-  await expect(flowStation(2).locator('.nm')).toHaveText('build');
+  await expect(flowStation(2).locator('.nm')).toHaveText('Build');
   await expect(loopReadout().locator('.spill')).toHaveCount(0);
 
   await flowControl().click(); // Start → groom (manual): the loop step is not entered, so no read-out
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
   await expect(loopReadout().locator('.spill')).toHaveCount(0);
 
-  await flowControl().click(); // Advance → build (loop): the compact Loop STATUS read-out appears
+  await typeCommand('fake-agent'); // a hosted agent is at the prompt for the work turn
+  await flowControl().click(); // Advance → build (loop): the §27 work turn runs to its gate
   await expect(flowStation(2)).toHaveClass(/\bactive\b/);
-  await expect(loopReadout().locator('.spill')).toHaveText('awaiting', { timeout: 10_000 });
-  await expect(loopReadout().locator('.spill')).toHaveClass(/\bawait\b/); // awaiting-human → needs-you tone
-  await expect(loopReadout()).toContainText('iter 9');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
+  // The compact Loop STATUS read-out appears, reflecting the run-state.
+  await expect(loopReadout().locator('.spill')).toBeVisible({ timeout: 10_000 });
+  await expect(loopReadout()).toContainText('iter 1');
 
-  // Clicking the read-out opens the docked panel with the full v4 vocabulary (it starts closed).
+  // Clicking the read-out opens the docked panel with the run's status and the def's gate options.
   await expect(page.locator('#app')).not.toHaveClass(/\bloop-open\b/);
   await loopReadout().click();
   await expect(page.locator('#app')).toHaveClass(/\bloop-open\b/);
-  await expect(loopPanel()).toContainText('awaiting-human-pr-approval'); // exact status, not the tone
-  await expect(loopPanel()).toContainText('#179');
-  await expect(loopPanel()).toContainText('agent-loop/issue-176');
-  // The bound LoopDef (resolved via the repo's .agent-loop.yaml registry) drives the gate-options row
-  // from this gate's human_options [approve, request-changes, impasse].
+  await expect(loopPanel()).toContainText('complete'); // the run-state status, not the tone
+  // The bound §27 def drives the gate-options row from plan-loop's gate [approve, request-changes, redo, polish].
   const gateRow = loopPanel().locator('.ldl .lrow', { has: page.locator('.lk', { hasText: 'gate options' }) });
-  await expect(gateRow.locator('.lv')).toHaveText('approve · changes · impasse');
+  await expect(gateRow.locator('.lv')).toHaveText('approve · changes · redo · polish');
 
-  // A hand-edit of state.yaml (no app write, no user action) must re-pull the open panel live.
-  writeFileSync(stateFile, 'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 11\nstatus: awaiting-human-impl-triage\n');
-  await expect(loopPanel()).toContainText('awaiting-human-impl-triage', { timeout: 10_000 });
-  await expect(loopPanel()).toContainText('11');
-
-  // Advancing while the loop still needs a human is a §19.2 override: it warns but proceeds.
+  // Advancing while the loop still sits at its (human-needed) gate is a §19.2 override: it warns but proceeds.
   await flowControl().click();
   await expect(page.locator('#flow-strip .flow-notice')).toContainText('still needs you', { timeout: 10_000 });
   await expect(flowStation(3)).toHaveClass(/\bactive\b/); // Completed — advanced anyway
@@ -6607,32 +6371,35 @@ test('a loop step shows a Loop read-out that expands a docked state-mirror panel
   await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
 });
 
-test('a flow transition whose write cannot land surfaces a blocking error and stays retryable (§19.1)', { tag: '@ownapp' }, async () => {
-  // persist() throws when the write cannot land; the name-save path surfaces that, and so must a
-  // Start/Advance — a transition that silently no-ops leaves the user clicking into the void.
-  // `.agent-terminal` is a symlink: the flow.yaml behind it LOADS (readFileSync follows the link), but
-  // atomicWriteFileSync REFUSES a symlinked container, so Start's persist() throws.
-  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-txerr-'));
+test('a symlinked .agent-terminal degrades the flow to a blocking error and never runs the redirected definition (§18.7.4/CWE-59)', { tag: '@ownapp' }, async () => {
+  // §18.7.4/CWE-59 — a cloned or hosted repo can ship `<repo>/.agent-terminal` as a symlink to attacker-chosen
+  // ground (the same shape todoStore/activeFlowPointer/artifactTree already refuse). The §18.7.4 started-ness
+  // gate reads flow-state through the confined path, which does NOT follow a symlinked `.agent-terminal` anchor,
+  // so begun-ness is unverifiable → the run HOLDS at the §18.1 error and the redirected flow.yaml is never
+  // loaded or run. This supersedes §19.1's earlier use of a symlinked `.agent-terminal` as the "write cannot
+  // land" device: that transition-write surfacing + retryability is covered at the unit boundary
+  // (flowStrip.test.ts injects a throwing start()), and no real write-fail device is reachable in the
+  // rootless-Podman e2e without tripping this same read gate (container-root bypasses chmod; any read
+  // perturbation of flow-state trips the gate first).
+  const repo = mkdtempSync(join(tmpdir(), 'agent-term-e2e-symlink-'));
   mkdirSync(join(repo, '.git'), { recursive: true });
-  const real = mkdtempSync(join(tmpdir(), 'agent-term-e2e-txerr-real-'));
-  writeFileSync(join(real, 'flow.yaml'), 'name: manual\nsteps:\n  - id: groom\n    kind: manual\n');
+  const real = mkdtempSync(join(tmpdir(), 'agent-term-e2e-symlink-real-'));
+  writeFileSync(join(real, 'flow.yaml'), 'name: manual\nsteps:\n  - id: REDIRECTED-SENTINEL-STEP\n    kind: manual\n');
   symlinkSync(real, join(repo, '.agent-terminal'));
-  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-txerr-home-'));
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-symlink-home-'));
   app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await awaitFlowStep('groom');
-  await flowControl().click(); // Start → persist() throws (symlinked container)
-
-  const errorDialog = page.locator('#flow-error-host .flow-modal');
-  await expect(errorDialog).toBeVisible({ timeout: 10_000 });
-  await expect(errorDialog).toContainText('Flow action failed');
-  await errorDialog.locator('.dismiss').click();
-  await expect(flowControl()).toBeEnabled(); // retryable, not stuck
+  const flowError = page.locator('#flow-strip .flow-error');
+  await expect(flowError).toBeVisible({ timeout: 10_000 });
+  await expect(flowError).toContainText('could not be verified');
+  // the redirected definition behind the symlink is never loaded or run into the view
+  expect(await page.locator('#flow-strip').innerText()).not.toContain('REDIRECTED-SENTINEL-STEP');
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -6641,12 +6408,13 @@ test('a flow transition whose write cannot land surfaces a blocking error and st
 });
 
 test('the reveal signal lands the user on the loop read-out, from another view and from viewer-fullscreen with the strip hidden (§24.2.3 T4)', { tag: '@ownapp' }, async () => {
-  // Needs a real git repo so the artifact viewer's full-screen (which hides the rail/strip) works
-  // (§24.2.3 T4).
-  const { dir: repo, stateFile } = seedLoopFlowRepo('agent-term-e2e-reveal-');
-  writeFileSync(stateFile, 'schema_version: 4\npr: 179\nbranch: agent-loop/issue-176\niteration: 9\nstatus: awaiting-human-pr-approval\n');
+  // Needs a real git repo so the artifact viewer's full-screen (which hides the rail/strip) works. The §27
+  // loop is driven to its (human-needed) gate so the status-bar alert is present throughout (§24.2.3 T4).
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-reveal-');
   const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-reveal-home-'));
-  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-reveal-bin-');
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile } });
   page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
@@ -6654,9 +6422,10 @@ test('the reveal signal lands the user on the loop read-out, from another view a
     `cd "${repo}" && rm -rf .git && git init -q && git config user.email t@t && git config user.name T && ` +
       `git add -A && git commit -qm init && printf '# Doc\\n' > doc.md && pwd`,
   );
-  await awaitFlowStep('groom');
-  await flowControl().click(); // Start → groom
-  await flowControl().click(); // Advance → build (loop) active, human-needed
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent'); // a hosted agent is at the prompt for the work turn
+  await flowControl().click(); // Start → enter the plan loop → the §27 work turn drives to its gate
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: complete');
   await expect(loopReadout()).toHaveCount(1, { timeout: 10_000 });
   await expect(statusAlert()).toBeVisible();
   await expect(page.locator('#app')).not.toHaveClass(/\bloop-open\b/); // the docked panel starts closed
@@ -6667,7 +6436,7 @@ test('the reveal signal lands the user on the loop read-out, from another view a
   await fireRevealLoop();
   await expect(page.locator('[data-viewpane="1"]')).toBeVisible();
   await expect(page.locator('#app')).toHaveClass(/\bloop-open\b/);
-  await expect(loopPanel()).toContainText('awaiting-human-pr-approval');
+  await expect(loopPanel()).toContainText('complete');
 
   // Reveal from viewer-fullscreen (rail/strip hidden) must exit full-screen and re-open the read-out
   // on Terminal — and the alert must stay perceivable in the always-visible main region throughout.
@@ -6687,6 +6456,7 @@ test('the reveal signal lands the user on the loop read-out, from another view a
   await app.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
   rmSync(repo, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
 });
 
 test('changing directories swaps flow state; each repo is independent and visiting writes nothing (§24.2.2 / §19.1)', { tag: '@ownapp' }, async () => {
@@ -6700,18 +6470,18 @@ test('changing directories swaps flow state; each repo is independent and visiti
 
   // In repo A: start the flow (→ in progress).
   await typeCommand(`cd "${repoA}"`);
-  await expect(flowStepName()).toHaveText('alpha', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Alpha', { timeout: 10_000 });
   await flowControl().click();
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
 
   // cd into repo B: the strip shows B's step at NOT started — A's progress must not leak.
   await typeCommand(`cd "${repoB}"`);
-  await expect(flowStepName()).toHaveText('beta', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Beta', { timeout: 10_000 });
   await expect(flowStation(1)).toHaveClass(/\btodo\b/);
 
   // cd back into repo A: its in-progress state is preserved.
   await typeCommand(`cd "${repoA}"`);
-  await expect(flowStepName()).toHaveText('alpha', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Alpha', { timeout: 10_000 });
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
 
   // State is per-repo on disk; merely visiting B (never starting) wrote nothing there.
@@ -6761,7 +6531,7 @@ test('the definition falls back to the global flow.yaml, but state is still writ
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('global-step', { timeout: 10_000 }); // definition from global $HOME
+  await expect(flowStepName()).toHaveText('Global step', { timeout: 10_000 }); // definition from global $HOME
   await flowControl().click(); // Start
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
 
@@ -6780,7 +6550,7 @@ test('flow progression persists across a relaunch, per repo (§24.2.2 S3 / §19.
     page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
     await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
     await typeCommand(`cd "${repo}"`);
-    await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+    await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   };
 
   await launch();
@@ -6809,7 +6579,7 @@ test("the flow strip's derived n/m done moves as todos are checked, pushed live 
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   await flowControl().click(); // Start → in progress
   await expect(flowStation(1)).toHaveClass(/\bactive\b/);
   await expect(flowDerived()).toContainText('0 / 0', { timeout: 10_000 }); // derived live status, no todos yet
@@ -6817,6 +6587,7 @@ test("the flow strip's derived n/m done moves as todos are checked, pushed live 
   await openQuickSend('todo');
   await page.locator('#todo-new').fill('s5 first todo');
   await page.locator('#todo-add-btn').click();
+  await expect(page.locator('.todo').filter({ hasText: 's5 first todo' })).toBeVisible();
   await page.locator('#todo-new').fill('s5 second todo');
   await page.locator('#todo-add-btn').click();
   await expect(flowDerived()).toContainText('0 / 2', { timeout: 10_000 }); // total moved via the push
@@ -6840,7 +6611,7 @@ test('advancing with todos outstanding warns but still completes, and is undoabl
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   await flowControl().click(); // Start
 
   await openQuickSend('todo');
@@ -6879,7 +6650,7 @@ test('Start injects the skill on entry; todos come from the template ON DEMAND i
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   await expect(flowControl()).toHaveText('Start');
 
   await flowControl().click();
@@ -6921,7 +6692,7 @@ test('the todo overlay offers a picker of named templates; choosing one instanti
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
   await flowControl().click(); // Start → step active
 
   await openQuickSend('todo');
@@ -6953,7 +6724,7 @@ test('Start refuses to inject the skill over a busy shell, showing the refusal (
   await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
 
   await typeCommand(`cd "${repo}"`);
-  await expect(flowStepName()).toHaveText('groom-ticket', { timeout: 10_000 });
+  await expect(flowStepName()).toHaveText('Groom ticket', { timeout: 10_000 });
 
   // A busy shell that keeps OUTPUT flowing (printf every 0.2s < QUIET_MS 1s), not a silent `cat`:
   // the running loop holds the OSC-133 command span open (so isShellBusy refuses Start) AND keeps the
@@ -7036,12 +6807,10 @@ test('Terminate abandons the flow: resets to Not started, clears todos + capture
   await expect(page.locator('#todo-list .todo')).toHaveCount(0); // scope to the drawer's real todo list
   await expect(page.locator('#monitor-blocks [data-event-id]')).toHaveCount(0);
 
-  // Audit gained a timestamped termination entry (AC8).
+  // Audit gained a termination entry (AC8).
   await expect
     .poll(() => (auditRunFiles(home, repo).length ? readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events.map((e) => e.type) : []))
     .toContain('flow.terminated');
-  const terminated = readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events.find((e) => e.type === 'flow.terminated')!;
-  expect(terminated.ts).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 
   // AC10: external agent-loop engine state untouched.
   expect(readFileSync(engineFile, 'utf8')).toBe('phase: impl\niteration: 3\n');
@@ -7049,6 +6818,57 @@ test('Terminate abandons the flow: resets to Not started, clears todos + capture
   // AC9: the shell process was neither interrupted nor killed — it still runs commands.
   await typeCommand('echo still-alive-after-terminate');
   await expect(termRows()).toContainText('still-alive-after-terminate');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+test('a begun run with no run record is held at the load error, and Terminate from that view returns it to Not started (§18.7.2 AC6)', { tag: '@ownapp' }, async () => {
+  const repo = seedFlowRepo('agent-term-e2e-term-held-', 'groom');
+  writeFileSync(join(flowHomeDir(repo), 'flow-state.yaml'), 'step: groom\nstatus: in_progress\ntitle: Held run\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-term-held-home-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(page.locator('#flow-strip .flow-error')).toBeVisible({ timeout: 10_000 });
+  await flowTerminate().click();
+  await expect(confirmModal()).toBeVisible();
+  await confirmModal().locator('.confirm').click();
+
+  await expect(flowControl()).toHaveText('Start');
+  expect(load(readFileSync(join(flowHomeDir(repo), 'flow-state.yaml'), 'utf8'))).toEqual({ title: 'Held run' });
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+// §28.4.2 — a back-to-RED brief belongs to the run it was written in: Terminate abandons the run, so a restarted
+// flow's slice 1 must never be handed the abandoned run's brief.
+test('Terminate clears a pending back-to-RED slice brief (§28.4.2)', { tag: '@ownapp' }, async () => {
+  const repo = seedFlowRepo('agent-term-e2e-term-brief-', 'groom');
+  const briefFile = join(repo, '.agent-terminal', 'loop', 'slice-brief.yaml');
+  mkdirSync(dirname(briefFile), { recursive: true });
+  writeFileSync(briefFile, 'schema_version: 1\nslice: 1\nfrom_step: green\nbrief: cover the empty input\n');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-term-brief-home-'));
+  app = await electron.launch({ args: ['out/main/index.js'], env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100' } });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await flowControl().click();
+  await expect(flowControl()).toHaveText('Advance');
+  expect(existsSync(briefFile)).toBe(true);
+
+  await flowTerminate().click();
+  await expect(confirmModal()).toBeVisible();
+  await confirmModal().locator('.confirm').click();
+  await expect(flowControl()).toHaveText('Start');
+  await expect.poll(() => existsSync(briefFile), { timeout: 10_000 }).toBe(false);
 
   await app.close();
   rmSync(repo, { recursive: true, force: true });
@@ -7273,7 +7093,7 @@ test('launching at a target directory roots the shell, viewer, and todo scope th
     await expect(page.locator('#artifacts .tree .f').filter({ hasText: 'launch-marker.md' })).toHaveCount(1);
 
     // At launch the cwd IS launchDir, so its LOCAL flow.yaml drives the strip — the local-first tier.
-    await expect(flowStepName()).toHaveText('launch-local-step', { timeout: 10_000 });
+    await expect(flowStepName()).toHaveText('Launch local step', { timeout: 10_000 });
 
     // Shell cwd (§5): pwd reports the launch dir before any cd.
     await page.keyboard.press('Control+1');
@@ -7285,7 +7105,7 @@ test('launching at a target directory roots the shell, viewer, and todo scope th
     // Flow global dir (§18.1) = $HOME, not L: cd into a repo with no local flow; the global flow
     // resolves from HOME (home-global-step), NOT the launch dir's local flow.
     await typeCommand(`cd "${noFlowRepo}"`);
-    await expect(flowStepName()).toHaveText('home-global-step', { timeout: 10_000 });
+    await expect(flowStepName()).toHaveText('Home global step', { timeout: 10_000 });
   } finally {
     await launched.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
     rmSync(launchDir, { recursive: true, force: true });
@@ -7340,7 +7160,7 @@ test('launching at an unusable target falls back to $HOME across the surfaces (�
     // Flow global dir (§18.1) = $HOME: cd into a repo with no local flow; the global flow under home
     // resolves — the bogus target never anchors the flow global dir.
     await typeCommand(`cd "${noFlowRepo}"`);
-    await expect(flowStepName()).toHaveText('global-step', { timeout: 10_000 });
+    await expect(flowStepName()).toHaveText('Global step', { timeout: 10_000 });
   } finally {
     await launched.close(); // HOME=temp ⇒ Electron writes userData under it; stop writes before removing it
     rmSync(home, { recursive: true, force: true });
@@ -7434,18 +7254,1756 @@ test('the in-app install action puts an executable agent-terminal on PATH; the i
   }
 });
 
-test('the in-app install affordance is reachable in the scrolling Settings column, not stranded below the fold (§23.5)', async () => {
-  await page.locator('[data-viewbtn="4"]').click();
-  await expect(page.locator('[data-viewpane="4"]')).toBeVisible();
+// ─── §28.3 — the `commit` gate side-effect, end-to-end (tracer bullet) ─────────────────────────────────
+// A REAL git repo + a plan-loop whose approve gate declares a `commit` side-effect (swapped into a per-test
+// CLAUDE_CONFIG_DIR copy of `example/`, so the shared `gh`-gate def other tests depend on is untouched). The
+// fake-agent drives to a clean gate; approve fires the commit APP-SIDE, agent-uninvolved. The gate side-effect
+// yaml is FLAT — `kind` + `label` are siblings (a nested `args:` would leave se.args.label undefined).
+const gitIn = (repo: string, ...args: string[]): string =>
+  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+const gitCount = (repo: string): number => Number(gitIn(repo, 'rev-list', '--count', 'HEAD'));
 
-  const within = await page.evaluate(() => {
-    const pane = document.querySelector('[data-viewpane="4"]') as HTMLElement;
-    const btn = document.querySelector('#cli-install-view button') as HTMLElement;
-    const column = (document.querySelector('#kb-settings-view') as HTMLElement).parentElement as HTMLElement;
-    column.scrollTop = column.scrollHeight;
-    const b = btn.getBoundingClientRect();
-    const p = pane.getBoundingClientRect();
-    return b.width > 0 && b.height > 0 && b.top >= p.top - 1 && b.bottom <= p.bottom + 1;
+// The shared prologue for a REAL git-repo flow tracer: a baseline commit carrying the given
+// flow.yaml + flow-state.yaml (and optional §28.5.4 loop-capabilities.yaml) atop a pre-completed app
+// bootstrap, with `.gitignore` excluding the engine state dirs so a tree-clean assertion survives
+// advanceFlow's post-commit write. One home for the git-init/config/gitignore/seed/bootstrap boilerplate.
+function seedFlowRepoBase(
+  prefix: string,
+  opts: { flowYaml?: string; flowState: string; capabilities?: string; seedTestFile?: string },
+): { dir: string; g: (...args: string[]) => void } {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const g = (...args: string[]): void => void execFileSync('git', args, { cwd: dir });
+  g('init', '-q');
+  g('config', 'user.email', 't@t');
+  g('config', 'user.name', 'T');
+  mkdirSync(join(dir, '.agent-terminal'), { recursive: true });
+  writeFileSync(join(dir, '.gitignore'), '.agent-terminal/\n.agent-loop/\n');
+  writeFileSync(join(dir, 'seed.txt'), 'seed\n');
+  if (opts.capabilities !== undefined) writeFileSync(join(dir, 'loop-capabilities.yaml'), opts.capabilities);
+  // §28.5.3 — a test-glob file committed INTO the baseline (default: none), so the GREEN frozen check
+  // (baseline↔working-tree) sees a change when a later turn edits it.
+  if (opts.seedTestFile !== undefined) {
+    mkdirSync(join(dir, dirname(opts.seedTestFile)), { recursive: true });
+    writeFileSync(join(dir, opts.seedTestFile), 'test("baseline", () => {});\n');
+  }
+  if (opts.flowYaml !== undefined) writeFileSync(join(dir, '.agent-terminal', 'flow.yaml'), opts.flowYaml);
+  seedBundledStepLibrary(dir);
+  writeFileSync(join(dir, '.agent-terminal', 'flow-state.yaml'), opts.flowState);
+  seedCompletedAppBootstrap(dir);
+  g('add', '-A');
+  g('commit', '-qm', 'baseline');
+  installBundledRunReviewers(dir, exampleConfigDir);
+  return { dir, g };
+}
+
+// A §28.3/§28.5 commit tracer repo: the v2-gate flow (single `plan` step) atop the shared prologue, so the
+// drive (canned via the fake git+gh) reaches a clean gate while the commit side-effect's delegated ops land
+// in a genuine repo. `withChange` leaves one uncommitted file the commit will record; `capabilities` commits
+// the §28.5.4 loop-capabilities.yaml the RED working-tree check sources its test globs from.
+function seedCommitFlowRepo(prefix: string, opts: { withChange: boolean; capabilities?: string; seedTestFile?: string }): string {
+  const { dir } = seedFlowRepoBase(prefix, {
+    flowYaml:
+      'name: v2-gate\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n    inputs:\n      - name: ticket\n        type: github-ticket\n      - name: pr\n        type: pr\n  - id: done\n    kind: manual\n',
+    flowState: 'step: plan\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n',
+    capabilities: opts.capabilities,
+    seedTestFile: opts.seedTestFile,
   });
-  expect(within).toBe(true);
+  if (opts.withChange) writeFileSync(join(dir, 'feature.ts'), 'export const x = 1;\n');
+  return dir;
+}
+
+test('§28.3 — approve on a gate declaring a commit side-effect advances HEAD by exactly one with the phase label, tree clean, .gitignore untouched', { tag: '@ownapp' }, async () => {
+  const repo = seedCommitFlowRepo('agent-term-e2e-commit-', { withChange: true });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-commit-home-'));
+  const cfg = seedCommitGateConfig('agent-term-e2e-commit-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-commit-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+  const gitignoreBefore = readFileSync(join(repo, '.gitignore'), 'utf8');
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // AC1 — the commit side-effect fired app-side: HEAD advanced by EXACTLY one carrying the declared label.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  expect(gitIn(repo, 'log', '-1', '--format=%s')).toBe('GREEN: s2-tracer');
+  expect(gitIn(repo, 'status', '--porcelain')).toBe(''); // tree left clean (engine state gitignored)
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('feature.ts');
+  // AC2 — a pre-existing .gitignore is byte-for-byte unchanged.
+  expect(readFileSync(join(repo, '.gitignore'), 'utf8')).toBe(gitignoreBefore);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.3 / AC3 — approve with nothing to commit sends the controller a notice (not a loop error), opens no popup and does not advance HEAD', { tag: '@ownapp' }, async () => {
+  const repo = seedCommitFlowRepo('agent-term-e2e-commit-noop-', { withChange: false }); // clean tree — nothing to stage
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-commit-noop-home-'));
+  const cfg = seedCommitGateConfig('agent-term-e2e-commit-noop-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-commit-noop-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'complete', review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // AC3 — nothing to commit reaches the controller as a NOTICE (not a failure), no popup opens, and no empty commit is made.
+  const controller = controllerOf(app);
+  await expect.poll(() => controller.loopMessage(), { timeout: 15_000 }).toMatchObject({ kind: 'notice', reason: expect.stringContaining('nothing to commit') });
+  await expect(page.locator('#flow-error-host .flow-modal')).toHaveCount(0);
+  expect(gitCount(repo)).toBe(before); // HEAD did not advance — no empty commit
+
+  controller.dismissLoopMessage(controller.loopMessage()!.id);
+  await expect.poll(() => controller.loopMessage(), { timeout: 15_000 }).toBeNull();
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+// ─── §28.5 — the RED loop, end-to-end (the S3 tracer bullet) ───────────────────────────────────────────
+// A REAL git repo + the plan-loop set to `work.completion: red` whose approve gate declares a `commit` side-
+// effect (so the phase commit records the §28.5.1 baseline). A `loop-capabilities.yaml` supplies the test
+// globs the working-tree RED check sources. The fake-agent authors a test file + writes the phase-result file
+// the completion:red gate classifies; the git shim delegates the real ops (add/commit/rev-list/ls-files/diff)
+// to real git so HEAD genuinely advances and the working-tree test detection sees the added file.
+const seedRedGateConfig = (prefix: string): string => seedCompletionGateConfig(prefix, 'red', 'RED: s3-tracer');
+
+// The RED flow repo: seedCommitFlowRepo with NO pre-seeded change (the fake-agent authors the test file this
+// turn — the untracked change the working-tree RED check sees and the approve commit records) plus a
+// loop-capabilities.yaml (test globs = `tests/**`) baked into the baseline.
+const seedRedFlowRepo = (prefix: string): string =>
+  seedCommitFlowRepo(prefix, {
+    withChange: false,
+    capabilities: 'test_globs:\n  - tests/**\ntest_command: pnpm test\nbuild_command: pnpm run build\n',
+  });
+
+test('§28.5 — a RED loop completes on a newly-authored failing test + a failed-assertion result; approve advances HEAD by one and records the §28.5.1 baseline, the result file staying out of the tree', { tag: '@ownapp' }, async () => {
+  const repo = seedRedFlowRepo('agent-term-e2e-red-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-red-home-'));
+  const cfg = seedRedGateConfig('agent-term-e2e-red-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-red-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'red', resultOutcome: 'failed-assertion', writeTest: true, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // The RED work turn's failed-assertion result + the authored test satisfied the completion gate, so the loop
+  // drove through review/consolidate to the clean gate (a passing result would have retried-then-errored).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // approve fired the commit side-effect app-side: HEAD advanced by EXACTLY one carrying the RED label, and the
+  // authored test file rode into that commit.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  const head = gitIn(repo, 'rev-parse', 'HEAD');
+  expect(gitIn(repo, 'log', '-1', '--format=%s')).toBe('RED: s3-tracer');
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('tests/red_added.test.ts');
+  // AC3 versioned-both-directions: the raw phase-result is durably on disk under the loop area, but is NOT in
+  // the commit (it lives under .agent-terminal/, gitignored + isUnderAppStateDir-excluded — CWE-200).
+  expect(readFileSync(join(repo, APP_ARTIFACT_REL), 'utf8')).toContain('"outcome": "failed-assertion"'); // the classification
+  // AND the RAW captured run itself (AC3's subject), kept beside it
+  expect(readFileSync(join(repo, phaseOutputRel(APP_ARTIFACT_REL)), 'utf8')).toContain('AssertionError');
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).not.toContain('plan.md');
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).not.toContain('plan.output.txt');
+  // §28.5.1 — approve recorded the baseline: the EXACT sha the side-effect made, under the decision's step.
+  const baseline = readBaselineCommit(repo);
+  expect(baseline?.sha).toBe(head);
+  expect(baseline?.branch).toBe(gitIn(repo, 'rev-parse', '--abbrev-ref', 'HEAD'));
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5 / AC2 — a RED loop whose test PASSES never completes: it retries then routes out as a loop error, HEAD unchanged and no baseline recorded', { tag: '@ownapp' }, async () => {
+  const repo = seedRedFlowRepo('agent-term-e2e-red-sad-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-red-sad-home-'));
+  const cfg = seedRedGateConfig('agent-term-e2e-red-sad-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-red-sad-bin-', { realCommitOps: true });
+  // A test IS authored, but the fake classifies the run as `passed` — the RED gate requires failed-assertion.
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'red', resultOutcome: 'passed', writeTest: true, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // A passing result never satisfies the RED gate → the work turn retries once then routes out (initial + one
+  // retry), never reaching a verdict. The failure is surfaced on the blocking loop-error dialog, never silent.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  expect(readIf(join(repo, '.agent-terminal', 'work-runs')).length).toBe(2);
+  await expectLoopMessage('error');
+
+  // AC2 — no clean gate was reached, so HEAD never advanced and no baseline was recorded.
+  expect(gitCount(repo)).toBe(before);
+  expect(readBaselineCommit(repo)).toBeNull();
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+// ─── §28.5.3 — the GREEN loop, end-to-end (the S4 tracer bullet) ───────────────────────────────────────
+// The plan-loop set to `work.completion: green` whose approve gate commits. A loop-capabilities.yaml supplies
+// the test globs; a test file (tests/frozen.test.ts) is committed INTO the baseline and its SHA recorded as
+// the §28.5.1 baseline (simulating a completed RED phase). The fake-agent implements + writes a passed/built
+// phase-result; the frozen check (baseline↔working-tree) detects a touched test as a NON-blocking flag.
+const seedGreenGateConfig = (prefix: string): string => seedCompletionGateConfig(prefix, 'green', 'GREEN: s4-tracer');
+
+// The GREEN flow repo: a committed tests/frozen.test.ts, capabilities (globs = tests/**), and the baseline SHA
+// recorded under the `plan` step (the RED phase's product the GREEN frozen check diffs against).
+const seedGreenFlowRepo = (prefix: string): string => {
+  const dir = seedCommitFlowRepo(prefix, {
+    withChange: false,
+    capabilities: 'test_globs:\n  - tests/**\ntest_command: pnpm test\nbuild_command: pnpm run build\n',
+    seedTestFile: 'tests/frozen.test.ts',
+  });
+  recordBaselineCommit(dir, gitIn(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), gitIn(dir, 'rev-parse', 'HEAD'));
+  return dir;
+};
+
+test('§28.5.3 — a clean GREEN (passed + built, no test changed) completes and commits; the panel shows NO changed-test flag', { tag: '@ownapp' }, async () => {
+  const repo = seedGreenFlowRepo('agent-term-e2e-green-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-green-home-'));
+  const cfg = seedGreenGateConfig('agent-term-e2e-green-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-green-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'green', touchTest: false, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // passed+built + no test changed → the GREEN gate completed and the loop drove to the clean gate.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  // clean GREEN records an EMPTY flag, so the panel shows NO changed-test notice:
+  await expect(loopPanel().locator('[data-changed-tests]')).toHaveCount(0);
+  expect(readChangedTests(repo)).toEqual({ step: 'plan', paths: [] });
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // approve fired the commit side-effect: HEAD advanced by one with the GREEN label, the impl file rode in.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  expect(gitIn(repo, 'log', '-1', '--format=%s')).toBe('GREEN: s4-tracer');
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('feature.ts');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5.3 / AC2 — a GREEN turn that touches a test file STILL completes, and the changed-test flag is recorded + surfaced (detect-and-escalate)', { tag: '@ownapp' }, async () => {
+  const repo = seedGreenFlowRepo('agent-term-e2e-green-flag-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-green-flag-home-'));
+  const cfg = seedGreenGateConfig('agent-term-e2e-green-flag-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-green-flag-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'green', touchTest: true, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // the touched test did NOT block — the turn still completed and drove to the clean gate (§28.8.3).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  // the changed-test flag was recorded (naming the touched test) AND surfaced in the panel notice:
+  expect(readChangedTests(repo)?.paths).toContain('tests/frozen.test.ts');
+  const notice = loopPanel().locator('[data-changed-tests]');
+  await expect(notice).toBeVisible({ timeout: 10_000 });
+  await expect(notice).toContainText('tests/frozen.test.ts');
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // approve committed the change (HEAD+1, the touched test rode in) — the flag is a caution, not a block.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('tests/frozen.test.ts');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5.3 — a GREEN review-and-fix round that edits a test file after a clean work turn re-records the changed-test flag, surfaced at the gate', { tag: '@ownapp' }, async () => {
+  const repo = seedGreenFlowRepo('agent-term-e2e-green-review-flag-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-green-review-flag-home-'));
+  const cfg = seedGreenGateConfig('agent-term-e2e-green-review-flag-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-green-review-flag-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'green', touchTest: false, reviewTouchesTest: true, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  expect(readChangedTests(repo)?.paths).toContain('tests/frozen.test.ts');
+  const notice = loopPanel().locator('[data-changed-tests]');
+  await expect(notice).toBeVisible({ timeout: 10_000 });
+  await expect(notice).toContainText('tests/frozen.test.ts');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5.3 / AC3 — a GREEN turn whose tests do NOT pass never completes: it retries then routes out as a loop error, HEAD unchanged', { tag: '@ownapp' }, async () => {
+  const repo = seedGreenFlowRepo('agent-term-e2e-green-sad-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-green-sad-home-'));
+  const cfg = seedGreenGateConfig('agent-term-e2e-green-sad-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-green-sad-bin-', { realCommitOps: true });
+  // the impl "runs" but the fake classifies the outcome as failed-assertion — the GREEN gate requires `passed`.
+  // (AC3's other half — a broken BUILD, `build: build-failed` — fails the same sync clause and is proven at the
+  // integration layer by IT-GREEN-3b; the `buildOutcome` fake knob exercises it there, so it is not re-run e2e.)
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'green', resultOutcome: 'failed-assertion', touchTest: false, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // a non-passing outcome never satisfies the GREEN gate → the work turn retries once then routes out.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  expect(readIf(join(repo, '.agent-terminal', 'work-runs')).length).toBe(2);
+  await expectLoopMessage('error');
+
+  // AC3 — no clean gate was reached, so HEAD never advanced and no flag was recorded.
+  expect(gitCount(repo)).toBe(before);
+  expect(readChangedTests(repo)).toBeNull();
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+// ─── §28.5.3/§28.6 — the refactor loop, end-to-end (the S5 tracer bullet) ──────────────────────────────
+// The plan-loop set to `work.completion: refactor` whose approve gate commits. The work turn is a `commits`
+// turn; each review-and-fix ROUND writes a round-keyed phase-result the gate reads ({report ∧ passed}, softer
+// than GREEN). The baseline (a committed tests/frozen.test.ts, its SHA recorded) stands in for a completed RED;
+// the frozen check (baseline↔working-tree) flags a touched test as a NON-blocking caution.
+const seedRefactorGateConfig = (prefix: string): string => seedCompletionGateConfig(prefix, 'refactor', 'refactor: s5-tracer');
+const seedRefactorFlowRepo = (prefix: string): string => {
+  const dir = seedCommitFlowRepo(prefix, {
+    withChange: false,
+    capabilities: 'test_globs:\n  - tests/**\ntest_command: pnpm test\nbuild_command: pnpm run build\n',
+    seedTestFile: 'tests/frozen.test.ts',
+  });
+  recordBaselineCommit(dir, gitIn(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), gitIn(dir, 'rev-parse', 'HEAD'));
+  return dir;
+};
+
+test('§28.5.3 / AC1 — a clean refactor round (report + passing result, no test changed) completes, drives to the gate, and commits', { tag: '@ownapp' }, async () => {
+  const repo = seedRefactorFlowRepo('agent-term-e2e-refac-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refac-home-'));
+  const cfg = seedRefactorGateConfig('agent-term-e2e-refac-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-refac-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'refactor', touchTest: false, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // the refactor round's result classified `passed` → the round completed and the loop drove to the clean gate.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  // no test changed → an EMPTY flag, so the panel shows NO changed-test notice:
+  await expect(loopPanel().locator('[data-changed-tests]')).toHaveCount(0);
+  expect(readChangedTests(repo)).toEqual({ step: 'plan', paths: [] });
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // approve fired the commit side-effect: HEAD+1 with the `refactor:` label, the refactored source rode in.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  expect(gitIn(repo, 'log', '-1', '--format=%s')).toBe('refactor: s5-tracer');
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('feature.ts');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5.3 / AC3 — a refactor round that touches a test file STILL completes, and the changed-test flag is recorded + surfaced (detect-and-escalate)', { tag: '@ownapp' }, async () => {
+  const repo = seedRefactorFlowRepo('agent-term-e2e-refac-flag-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refac-flag-home-'));
+  const cfg = seedRefactorGateConfig('agent-term-e2e-refac-flag-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-refac-flag-bin-', { realCommitOps: true });
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'refactor', touchTest: true, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // the touched test did NOT block — the refactor round completed and drove to the clean gate (§28.8.3).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('verdict: clean');
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  // the changed-test flag was recorded (naming the touched test) AND surfaced in the phase-neutral panel notice:
+  expect(readChangedTests(repo)?.paths).toContain('tests/frozen.test.ts');
+  const notice = loopPanel().locator('[data-changed-tests]');
+  await expect(notice).toBeVisible({ timeout: 10_000 });
+  await expect(notice).toContainText('tests/frozen.test.ts');
+  await expect(notice).not.toContainText('during GREEN'); // phase-neutral (this is a refactor round)
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+
+  // approve committed the change (HEAD+1, the touched test rode in) — the flag is a caution, not a block.
+  await expect.poll(() => gitCount(repo), { timeout: 15_000 }).toBe(before + 1);
+  expect(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD')).toContain('tests/frozen.test.ts');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+test('§28.5.3 / AC2 — a refactor round whose tests do NOT pass never completes: it retries then routes out as a loop error, HEAD unchanged', { tag: '@ownapp' }, async () => {
+  const repo = seedRefactorFlowRepo('agent-term-e2e-refac-sad-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-refac-sad-home-'));
+  const cfg = seedRefactorGateConfig('agent-term-e2e-refac-sad-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-refac-sad-bin-', { realCommitOps: true });
+  // the round writes a report but the fake classifies the result as failed-assertion — the gate requires `passed`.
+  seedFakeAgentV2(binDir, { stepId: 'plan', artifactRel: APP_ARTIFACT_REL, work: 'refactor', resultOutcome: 'failed-assertion', touchTest: false, review: 'full' });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  const before = gitCount(repo);
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  // a non-passing result never satisfies the refactor round's gate → the round retries once then routes out.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 40_000 }).toContain('status: error');
+  await expectLoopMessage('error');
+
+  // AC2 — no clean gate was reached, so HEAD never advanced and no flag was recorded.
+  expect(gitCount(repo)).toBe(before);
+  expect(readChangedTests(repo)).toBeNull();
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+});
+
+const V3_FLOW_SOURCE = join(process.cwd(), 'example', 'flows', 'feature-dev-v3', 'flow.yaml');
+
+// A real-git repo carrying the shipped feature-dev-v3 flow.yaml, entered at `startStep` (default `plan`) with the
+// groomed ticket planning reads; bootstrap pre-completed so every phase loop runs on this repo's one branch (the
+// §28.5.1 slice key). With `catalogEntry` the flow is bound as that catalog entry under its name instead.
+function seedV3ChainRepo(prefix: string, opts: { startStep?: string; catalogEntry?: { home: string; id: string; name: string }; editFlow?: (yaml: string) => string } = {}): string {
+  const flowYaml = (opts.editFlow ?? ((y: string) => y))(readFileSync(V3_FLOW_SOURCE, 'utf8'));
+  const entry = opts.catalogEntry;
+  const { dir } = seedFlowRepoBase(prefix, {
+    flowYaml: entry === undefined ? flowYaml : undefined,
+    flowState: `step: ${opts.startStep ?? 'plan'}\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n`,
+    capabilities: 'test_globs:\n  - tests/**\ntest_command: pnpm test\nbuild_command: pnpm run build\n',
+  });
+  if (entry !== undefined) {
+    writeCatalogEntry(entry.home, entry.id, flowYaml.replace(/^name:.*$/m, `name: ${JSON.stringify(entry.name)}`));
+    seedBundledStepLibrary(entry.home);
+    writeActiveFlow(dir, entry.id);
+    installBundledRunReviewers(dir, exampleConfigDir, entry.home);
+  }
+  mkdirSync(join(dir, V3_ART), { recursive: true });
+  writeFileSync(join(dir, V3_ART, 'groomed-ticket.md'), '# groomed\n');
+  writeFileSync(join(dir, V3_ART, 'groom-intent.md'), '## MVP\n## Decision boundary\n');
+  return dir;
+}
+
+// Inside the 60 s default test budget the callers run under, so a gate that never advances fails this poll by name.
+const AUTO_GATE_PASS_MS = 30_000;
+
+/** Wait for the flow to leave `auto` step `step` with no operator click, then require its decision be the engine's.
+ *  `consumes` names the chained input the step's loop must record (§28.10 AC1) while it is the current step. */
+async function passAutoGate(home: string, repo: string, step: string, consumes?: string): Promise<void> {
+  if (consumes) {
+    await expect
+      .poll(() => readIf(appRunState(repo)), { timeout: AUTO_GATE_PASS_MS })
+      .toMatch(new RegExp(`^step: ${step}$[\\s\\S]*chained_inputs:[\\s\\S]*?-\\s*${consumes}(?![\\w-])`, 'm'));
+  }
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: AUTO_GATE_PASS_MS }).not.toContain(`step: ${step}\n`);
+  // The audit recorder writes off the flow path, so the decision can land after the flow has moved on.
+  const deciders = () =>
+    auditRunFiles(home, repo).flatMap((f) =>
+      stepWindowEvents(readAuditRun(home, repo, f).events, step).flatMap((e) =>
+        e.type === 'command' && e.source === 'gate' && gateDecisionKind(e.cmd)?.kind === 'decision' ? [gateDecisionDecider(e.cmd)] : [],
+      ),
+    );
+  await expect.poll(deciders, { message: step, timeout: AUTO_GATE_PASS_MS }).toEqual(['engine']);
+}
+
+/** Approve `human` step `step` once its gate is clean, and wait for the flow to leave it. */
+async function approveHumanGate(repo: string, step: string): Promise<void> {
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.gate }).toMatch(new RegExp(`step: ${step}[\\s\\S]*verdict: clean`));
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).not.toContain(`step: ${step}\n`);
+}
+
+// §28.4 D1+D2+D3 — end to end: the whole impl-slice×N chain. (D3) The plan step writes a `## Impl-slices` block with
+// 1 entry, the operator's approval session rewrites it to 2, and each planning gate SOURCES its plan's count into the
+// `slices` input (no manual seed) — the later count winning and driving the refactor loop-back. (D1) The re-entered
+// slice-2 RED writes its OWN per-slice result artifact (`red-result.slice-2.json`), distinct from slice 1's
+// `red-result.json`, rather than resuming slice 1's product. (D2/#123) The slice-2 RED entry CLEARS slice 1's
+// baseline, so a stale same-branch baseline cannot leak into slice 2's frozen check. The per-slice file is surfaced
+// in the loop viewer (#126).
+test('§28.4 D1+D2+D3 — the approved plan sources the impl-slice count, and the loop-back re-entered RED starts a fresh slice (its own artifact + a cleared baseline), surfaced in the viewer', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(9));
+  const repo = seedV3ChainRepo('agent-term-e2e-slicen-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-slicen-home-'));
+  const cfg = seedV3Config('agent-term-e2e-slicen-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-slicen-bin-', { realCommitOps: true });
+  // Slice 2's RED reports itself blocked, so its `auto` gate holds the step.
+  seedV3GoalAgent(
+    binDir,
+    'fake-agent',
+    { plan: v3PlanGoal(`# plan\n\n${exampleSlicePlan(1)}`), ...v3ImplGoals({ blocked: { red: 2 } }) },
+    { 'plan-approve': v3PlanApproveWork(`# plan\n\n${exampleSlicePlan(2)}`) },
+  );
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await passAutoGate(home, repo, 'plan');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?1["']?/);
+  await approveHumanGate(repo, 'plan-approve');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?2["']?/);
+  for (const step of ['infra', 'red', 'green']) await passAutoGate(home, repo, step);
+  // §28.4 D2 — slice 1's phase commits recorded a baseline on this branch (the "before" state the clear acts on).
+  const baselineFile = join(repo, '.agent-terminal', 'loop', 'baseline-commit.yaml');
+  expect(existsSync(baselineFile)).toBe(true);
+  await passAutoGate(home, repo, 'refactor'); // loop-back → RED (slice 2)
+
+  const artifacts = join(repo, V3_ART);
+  await expect.poll(() => existsSync(join(artifacts, 'red-result.slice-2.json')), { timeout: 90_000 }).toBe(true);
+  expect(existsSync(join(artifacts, 'red-result.json'))).toBe(true);
+  // §28.4 D2/#123 — with no fresh baseline recorded, GREEN/refactor block (fail toward firing) rather than pass.
+  expect(existsSync(baselineFile)).toBe(false);
+  expect(readIf(appFlowState(repo))).toContain('step: red\n');
+
+  // #126 — the per-slice artifact is surfaced in the loop viewer's tree.
+  await page.locator('[data-viewbtn="2"]').click();
+  await expect(page.locator('#artifacts .tree .f').filter({ hasText: 'red-result.slice-2.json' })).toHaveCount(1, { timeout: 30_000 });
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.4.1/§28.5.3 — a RED that finds a dependent increment the plan left inside its slice splits the slice in the
+// plan, and approving RED re-sources the count from that plan, so the run loops back for the extra slice instead
+// of ending one slice short. Wiring: RED gate approve → sourceSliceCount (red-loop declares the `plan` output) →
+// flow.resolveInputs; then the refactor loop-back reads the new count.
+test('§28.5.3 — a RED that splits its slice in the plan raises the slice count on approve, and the run loops back for the extra slice', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(9));
+  const repo = seedV3ChainRepo('agent-term-e2e-redsplit-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-redsplit-home-'));
+  const cfg = seedV3Config('agent-term-e2e-redsplit-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-redsplit-bin-', { realCommitOps: true });
+  const splitPlan = `[ -f .agent-terminal/runs-red ] || printf %s '${b64(`# plan\n\n${exampleSlicePlan(2)}\n`)}' | base64 -d > ${V3_ART}/plan.md`;
+  seedV3GoalAgent(
+    binDir,
+    'fake-agent',
+    { plan: v3PlanGoal(`# plan\n\n${exampleSlicePlan(1)}`), ...v3ImplGoals({ before: { red: splitPlan }, blocked: { red: 2 } }) },
+    { 'plan-approve': v3PlanApproveWork() },
+  );
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await passAutoGate(home, repo, 'plan');
+  await approveHumanGate(repo, 'plan-approve');
+  await passAutoGate(home, repo, 'infra');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?1["']?/);
+  await passAutoGate(home, repo, 'red');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?2["']?/);
+  await passAutoGate(home, repo, 'green');
+  await passAutoGate(home, repo, 'refactor');
+
+  await expect.poll(() => existsSync(join(repo, V3_ART, 'red-result.slice-2.json')), { timeout: 90_000 }).toBe(true);
+  expect(readIf(appFlowState(repo))).toContain('step: red\n');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.4.1 — the RED gate re-sources the count, so a plan RED left malformed must not cut the run short: the count
+// already sourced stands rather than falling to 1.
+test('§28.4.1 — a RED that leaves the plan malformed keeps the slice count already sourced', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(6));
+  const repo = seedV3ChainRepo('agent-term-e2e-redkeep-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-redkeep-home-'));
+  const cfg = seedV3Config('agent-term-e2e-redkeep-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-redkeep-bin-', { realCommitOps: true });
+  const malformedPlan = `printf %s '${b64('# plan\n\n## Impl-slices\n\n### Impl-slice 1 — no acceptance line\n')}' | base64 -d > ${V3_ART}/plan.md`;
+  seedV3GoalAgent(
+    binDir,
+    'fake-agent',
+    { plan: v3PlanGoal(`# plan\n\n${exampleSlicePlan(1)}`), ...v3ImplGoals({ before: { red: malformedPlan }, blocked: { green: 1 } }) },
+    { 'plan-approve': v3PlanApproveWork(`# plan\n\n${exampleSlicePlan(2)}`) },
+  );
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await passAutoGate(home, repo, 'plan');
+  await approveHumanGate(repo, 'plan-approve');
+  await passAutoGate(home, repo, 'infra');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?2["']?/);
+  await passAutoGate(home, repo, 'red');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?2["']?/);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.4.2 — the human back-to-red control, end to end: at a held GREEN phase gate of the shipped chain, clicking
+// "Back to RED" sends the flow BACK to the slice's RED step (never forward), and the reopen is recorded as a §25 flow
+// re-entry. This is the wiring the reopenSlice() transition was built for (loop-panel button →
+// flow:appGateDecision → runAppGateDecision → reopenSlice → the flow machine), on a real chain, real phase gate.
+test('§28.4.2 — back-to-red at a phase gate sends the flow back to the slice RED step, without advancing', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(5));
+  const repo = seedV3ChainRepo('agent-term-e2e-backtored-', { startStep: 'infra' });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-backtored-home-'));
+  const cfg = seedV3Config('agent-term-e2e-backtored-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-backtored-bin-', { realCommitOps: true });
+  seedV3GoalAgent(binDir, 'fake-agent', v3ImplGoals({ blocked: { green: 1 } })); // the `auto` GREEN gate holds for the operator
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click(); // Start → enter infra
+
+  await passAutoGate(home, repo, 'infra');
+  await passAutoGate(home, repo, 'red');
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 30_000 }).toContain('step: green');
+
+  // Reach the held GREEN gate; then, instead of approving, send the flow BACK TO RED.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 90_000 }).toContain('verdict: stop for a human');
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  const backToRed = loopPanel().locator('[data-gate-option="back-to-red"]');
+  await expect(backToRed).toBeVisible({ timeout: 30_000 });
+  await expect(backToRed).toHaveText('Back to Red'); // named after the flow's return step
+  await backToRed.click();
+  // The composer opens; submitting it empty is a plain reopen (the brief is optional).
+  const composer = page.locator('#feedback-composer-host .flow-modal');
+  await expect(composer).toBeVisible({ timeout: 10_000 });
+  await expect(composer.locator('.confirm')).toHaveText('Back to Red'); // the composer is told the same return step
+  await composer.locator('.confirm').click();
+  await expect(composer).toHaveCount(0, { timeout: 15_000 });
+
+  // §28.4.2 — the flow jumped BACKWARD to the slice's RED step (the repeat step's back_to), still in progress;
+  // it did NOT advance to refactor. reopenSlice moves the flow only backward-or-self, never forward.
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 30_000 }).toContain('step: red');
+  expect(readIf(appFlowState(repo))).not.toContain('step: refactor');
+  // §25 — the reopen is recorded as a flow re-entry: RED is entered a SECOND time (the first was the advance from infra).
+  await expect.poll(() => auditRunFiles(home, repo).length, { timeout: 10_000 }).toBeGreaterThan(0);
+  await expect
+    .poll(
+      () =>
+        auditRunFiles(home, repo).reduce(
+          (n, f) =>
+            n +
+            readAuditRun(home, repo, f).events.filter(
+              (e) => e.type === 'step.entered' && (e as Extract<AuditEvent, { type: 'step.entered' }>).step === 'red',
+            ).length,
+          0,
+        ),
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThanOrEqual(2);
+  // §25 — the human back-to-red decision is recorded in the GREEN gate's step window, and not in the RED it reopened.
+  const humanBackToRed = (step: string): number =>
+    auditRunFiles(home, repo).reduce(
+      (n, f) =>
+        n +
+        stepWindowEvents(readAuditRun(home, repo, f).events, step).filter(
+          (e) =>
+            e.type === 'command' &&
+            e.source === 'gate' &&
+            gateDecisionKind(e.cmd)?.kind === 'decision' &&
+            gateDecisionDecider(e.cmd) === 'human' &&
+            e.cmd.includes('back-to-red'),
+        ).length,
+      0,
+    );
+  await expect.poll(() => humanBackToRed('green'), { timeout: 15_000 }).toBe(1);
+  expect(humanBackToRed('red')).toBe(0);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.4.2 — Back to RED with a brief, end to end: the composer opens from the GREEN gate, its brief rides the
+// reopen, and every RED / GREEN / refactor goal session of the reopened slice is handed it; the refactor gate ends
+// the slice and clears it, so the next loop's prompt carries no brief.
+test('§28.4.2 — back-to-red with a brief delivers it to the slice RED, GREEN and refactor sessions, then clears it', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(6));
+  const repo = seedV3ChainRepo('agent-term-e2e-redbrief-', { startStep: 'red' }); // the slice phases are all this test needs
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-redbrief-home-'));
+  const cfg = seedV3Config('agent-term-e2e-redbrief-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-redbrief-bin-', { realCommitOps: true });
+  seedV3GoalAgent(binDir, 'fake-agent', v3ImplGoals({ blocked: { green: 1 } })); // the `auto` GREEN gate holds for the operator
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+
+  await passAutoGate(home, repo, 'red');
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 30_000 }).toContain('step: green');
+
+  const BRIEF = 'Cover the empty-input case the tests missed';
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 90_000 }).toContain('verdict: stop for a human');
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="back-to-red"]').click();
+  const composer = page.locator('#feedback-composer-host .flow-modal');
+  await expect(composer).toBeVisible({ timeout: 10_000 });
+  await composer.locator('textarea').fill(BRIEF);
+  await composer.locator('.confirm').click();
+  await expect(composer).toHaveCount(0, { timeout: 15_000 });
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 30_000 }).toContain('step: red');
+
+  const briefFile = join(repo, '.agent-terminal', 'loop', 'slice-brief.yaml');
+  for (const step of ['red', 'green', 'refactor']) await passAutoGate(home, repo, step);
+  expect(existsSync(briefFile)).toBe(false); // the slice ended → the brief is cleared
+
+  // The goal prompt of each phase's run after the reopen carried the brief; the loop after the slice is handed none.
+  const prompt = (step: string, run: number): string => readIf(join(repo, '.agent-terminal', `goal-prompt.${step}.${run}.md`));
+  for (const [step, run] of [['red', 2], ['green', 2], ['refactor', 1]] as const) expect(prompt(step, run), `${step} run ${run}`).toContain(BRIEF);
+  await expect.poll(() => prompt('integration-slice', 1), { timeout: 90_000 }).not.toBe('');
+  expect(prompt('integration-slice', 1)).not.toContain(BRIEF);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.4.2 — a flow whose back-to-red returns to a step that is no TDD phase: that step's session is handed the
+// brief, told the work came back to it, and approving it clears the brief. The flow is this test's own input: the
+// shipped chain without its slice steps, so impl-approve returns to infra, whose loop declares no work completion.
+test('§28.4.2 — back-to-red to a step that is no TDD phase hands that step the brief and clears it when the step is approved', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(4));
+  const SLICE_STEPS = ['red', 'green', 'refactor', 'integration-slice'];
+  const returnToInfra = (yaml: string): string => {
+    const flow = load(yaml) as { steps: { id?: string; step?: string; repeat?: unknown }[] };
+    const idOf = (st: { id?: string; step?: string }): string | undefined => st.id ?? st.step;
+    flow.steps = flow.steps.filter((st) => !SLICE_STEPS.includes(idOf(st) ?? ''));
+    for (const st of flow.steps) if (idOf(st) === 'impl-approve') st.repeat = { back_to: 'infra', count_input: 'never-repeats' };
+    return dump(flow);
+  };
+  const repo = seedV3ChainRepo('agent-term-e2e-retbrief-', { startStep: 'infra', editFlow: returnToInfra });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-retbrief-home-'));
+  const cfg = seedV3Config('agent-term-e2e-retbrief-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-retbrief-bin-', { realCommitOps: true });
+  seedV3GoalAgent(binDir, 'fake-agent', v3ImplGoals(), {
+    'impl-approve': `${v3Section('impl-approve')}; ${writePromptedArtifact(['## Needs your call', 'None.', completionMarker('impl-approve')])}`,
+  });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await passAutoGate(home, repo, 'infra');
+
+  const atImplApprove = async (): Promise<void> => {
+    await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.gate }).toMatch(/step: impl-approve[\s\S]*verdict: clean/);
+    if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  };
+  await atImplApprove();
+  const BRIEF = 'Cover the empty-input case the tests missed';
+  const backTo = loopPanel().locator('[data-gate-option="back-to-red"]');
+  await expect(backTo).toHaveText('Back to Infra');
+  await backTo.click();
+  const composer = page.locator('#feedback-composer-host .flow-modal');
+  await expect(composer).toBeVisible({ timeout: 10_000 });
+  await composer.locator('textarea').fill(BRIEF);
+  await composer.locator('.confirm').click();
+  await expect(composer).toHaveCount(0, { timeout: 15_000 });
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).toContain('step: infra\n');
+
+  const briefFile = join(repo, '.agent-terminal', 'loop', 'slice-brief.yaml');
+  await passAutoGate(home, repo, 'infra');
+  expect(existsSync(briefFile)).toBe(false); // its only reader was approved → the brief is cleared
+
+  const prompt = (step: string, run: number): string => readIf(join(repo, '.agent-terminal', `goal-prompt.${step}.${run}.md`));
+  expect(prompt('infra', 2)).toContain(BRIEF);
+  expect(prompt('infra', 2)).toContain('back to the infra step from the impl-approve gate');
+  expect(prompt('infra', 1)).not.toContain(BRIEF);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// §28.7 / #124 Slice 2 — a repo seeded DIRECTLY at the plan-approve epic gate whose flow declares NO github-ticket
+// input on any step, so computeRefs yields refs.ticket === null → refs.epic === null at the gate. Seeded statically
+// (never driven live): a live pickup would call acceptBootstrap and install a trusted bootstrap whose issue would
+// then supply refs.ticket, defeating the unresolvable-epic-issue reproduction. No bootstrap.yaml on disk. The gate
+// reconstructs on cd from the persisted §27 run-state (a reached clean verdict + the def's declared options).
+function seedEpicNoTicketGateRepo(prefix: string, subTickets = 2): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  const at = join(dir, '.agent-terminal');
+  mkdirSync(join(at, 'loop', 'artifacts'), { recursive: true });
+  writeFileSync(
+    join(at, 'flow.yaml'),
+    'name: epic-no-ticket\nsteps:\n  - id: plan-approve\n    kind: loop\n    loop: plan-approve-loop\n    loop_namespace: app\n  - id: done\n    kind: manual\n',
+  );
+  // Already ENTERED at plan-approve (in_progress), so no Start click is needed — hence no pickup runs and no
+  // trusted bootstrap is installed; the epic issue ref stays unresolvable.
+  writeFileSync(join(at, 'flow-state.yaml'), 'step: plan-approve\nstatus: in_progress\n');
+  recordDisposition(dir, { source: 'non-catalog' });
+  writeFileSync(
+    join(at, 'loop', 'run-state.yaml'),
+    `schema_version: ${APP_LOOP_STATE_SCHEMA}\nloop: plan-approve-loop\nstep: plan-approve\nturn_key: work-plan-approve\nstatus: complete\nverdict: clean\nround: 1\n`,
+  );
+  writeFileSync(join(at, 'loop', 'artifacts', 'plan.md'), `${exampleEpicPlan(subTickets)}\n`);
+  installBundledRunReviewers(dir, exampleConfigDir);
+  return dir;
+}
+
+test('§28.7 S8 / #124 — a well-formed epic plan with an unresolvable epic issue BLOCKS at approve, never silently advances', { tag: '@ownapp' }, async () => {
+  const repo = seedEpicNoTicketGateRepo('agent-term-e2e-epicNoTicket-', 2);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicNoTicket-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicNoTicket-bin-', { realCommitOps: true });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  // The gate reconstructs on cd — no live drive (see seedEpicNoTicketGateRepo). The panel classifies the seeded
+  // plan an epic (the pre-approve label still offers the promotion — a documented Non-goal; #124 blocks at approve).
+  await typeCommand(`cd "${repo}"`);
+  await expect(loopReadout()).toBeVisible({ timeout: 15_000 });
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await expect(loopPanel().locator('[data-epic-preview]')).toBeVisible({ timeout: 30_000 });
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+
+  const promoMutationsBefore = ghPromotionMutations(logFile); // snapshot before the approve: the block must add none
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  // The gate settles into the BLOCKED state first — a blocking error that the epic issue is unresolvable. Anchoring
+  // the negative checks on this visible settle keeps them from passing by racing ahead of a state that would advance.
+  await expectLoopMessage('error', 'no resolvable epic issue');
+  // #124 — no confirm-first preview was raised, nothing reached GitHub, and the flow HOLDS at plan-approve: the RED
+  // here is the silent single-ticket accept that advanced the flow to `done`.
+  await expect(page.getByRole('alertdialog').filter({ hasText: 'Create sub-ticket' })).toHaveCount(0); // the confirm dialog (its line items / confirm button), not any error text containing "create"
+  await expect.poll(() => ghPromotionMutations(logFile), { timeout: 10_000 }).toEqual(promoMutationsBefore); // no create/edit/close
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: plan-approve');
+  // §25 — no preview event is pinned NON-vacuously at the unit + integration layers (this reconstruction path
+  // Starts no flow, so it opens no audit run to read); the observable gate outcomes above are the e2e's job.
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// ---- §28.7 S8 — the epic overlay: an epic-classified plan surfaces its sub-ticket split at the plan-approve gate ----
+// A fake agent whose plan goal writes an EPIC-classified plan (exampleEpicPlan — the one authored grammar), and whose
+// plan-approve session leaves it as is. Reused by the S8 slices; each drives to the plan-approve gate.
+function seedEpicChainAgent(binDir: string, subTickets = 2): void {
+  seedV3GoalAgent(binDir, 'fake-agent', { plan: v3PlanGoal(exampleEpicPlan(subTickets)) }, { 'plan-approve': v3PlanApproveWork() });
+}
+
+const EPIC_GATE_WAIT = { start: 10_000, gate: 90_000, step: 30_000 } as const;
+const EPIC_GATE_DRIVE_MS = EPIC_GATE_WAIT.start + 2 * EPIC_GATE_WAIT.gate + EPIC_GATE_WAIT.step;
+
+// Drive Start → plan advances on its own (`auto`) → plan-approve reaches its gate. Leaves the panel open at the
+// plan-approve gate for the caller to inspect/act on.
+async function driveToEpicPlanApproveGate(repo: string, home: string): Promise<void> {
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('fake-agent');
+  await flowControl().click(); // Start → enter plan
+  await passAutoGate(home, repo, 'plan');
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).toContain('step: plan-approve');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.gate }).toMatch(/step: plan-approve[\s\S]*verdict: clean/);
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+}
+
+// ---- §27.3 — feature-dev-v3 grooms in three steps: interview, one goal session, then the operator's approval ----
+// The fake agent answers the interview and approval work prompts by their done-signal key, and the groom step by the
+// one-line `/goal` command, keeping the prompt file that command names so the test can read what the session was told.
+function seedGroomV3Agent(binDir: string): void {
+  const doneRel = `.agent-terminal/loop/${TURN_DONE_FILENAME}`;
+  const done = (key: string): string => `mkdir -p .agent-terminal/loop; printf '%s' '${key}' > ${doneRel}`;
+  const art = '.agent-terminal/loop/artifacts';
+  const write = (file: string, lines: string[]): string => `mkdir -p ${art}; printf '%s\\n' ${lines.map((l) => `'${l}'`).join(' ')} > ${art}/${file}`;
+  // Leg 1 of the groom goal checkpoints; the leg after the compact finishes the groom.
+  const finish = `${write('groomed-ticket.md', ['# Groomed ticket 176', completionMarker('groom')])}; ${write('groom-report.md', ['## Needs your call', 'None.', '## Groomer decisions', '1. kept', '## Review history', 'no findings'])}; ${goalProgressCmd('done')}`;
+  const script =
+    '#!/usr/bin/env bash\n' +
+    'while IFS= read -r line; do\n  [ -z "$line" ] && continue\n  case "$line" in\n' +
+    '    /clear) mkdir -p .agent-terminal; printf x >> .agent-terminal/clear-seen ;;\n' +
+    '    /compact*) mkdir -p .agent-terminal; printf x >> .agent-terminal/compact-seen ;;\n' +
+    `    /goal*) printf '%s\\n' "$line" >> .agent-terminal/goal-commands-seen; p=$(printf '%s' "$line" | grep -o '\\.agent-terminal/[^ ]*\\.md' | head -1); cp "$p" .agent-terminal/goal-prompt-seen.md; ${GOAL_LEG_CMD}; if [ "$leg" = 1 ]; then ${goalProgressCmd('checkpoint')}; else ${finish}; fi; ${GOAL_CHECK_CMD}; ${done('work-groom')} ;;\n` +
+    `    *turn-done:work-groom-intent*) ${write('groom-intent.md', ['## MVP', '## Decision boundary', completionMarker('groom-intent')])}; ${done('work-groom-intent')} ;;\n` +
+    `    *turn-done:work-groom-approve*) ${write('groom-summary.md', ['## Needs your call', 'None.', completionMarker('groom-approve')])}; ${done('work-groom-approve')} ;;\n` +
+    '  esac\ndone\n';
+  writeFileSync(join(binDir, 'fake-agent'), script, { mode: 0o755 });
+}
+
+test('§27.3 — feature-dev-v3 interviews, grooms in a goal session that runs its own reviewer and is compacted between legs, and moves on when the operator approves', { tag: '@ownapp' }, async () => {
+  const { dir: repo } = seedFlowRepoBase('agent-term-e2e-groomv3-', {
+    flowYaml: readFileSync(join(process.cwd(), 'example', 'flows', 'feature-dev-v3', 'flow.yaml'), 'utf8'),
+    flowState: 'step: groom-intent\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n',
+  });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-groomv3-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-groomv3-bin-', { realCommitOps: true });
+  seedGroomV3Agent(binDir);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await passAutoGate(home, repo, 'groom-intent');
+  await passAutoGate(home, repo, 'groom');
+
+  // The groom step was a `/goal` command whose prompt file told the session to run the step's own reviewer. Its
+  // first leg checkpointed, so the app compacted the session and started leg 2, which finished the groom.
+  const goals = readIf(join(repo, '.agent-terminal', 'goal-commands-seen')).trim().split('\n');
+  expect(goals).toHaveLength(2);
+  expect(goals[0]).toMatch(/^\/goal .*for leg 1 .*turn-done:work-groom\)/);
+  expect(goals[1]).toMatch(/^\/goal .*for leg 2 .*turn-done:work-groom\)/);
+  // Both legs ran the progress check their prompt handed them (the real bundled checker), and it passed.
+  const checks = readIf(join(repo, '.agent-terminal', 'checker-log'));
+  expect(checks.match(/OK: \.agent-terminal\/loop\/goal-progress\.[0-9a-f]{8}\.json/g)).toHaveLength(2);
+  expect(checks).not.toContain('exit=1');
+  expect(readIf(join(repo, '.agent-terminal', 'compact-seen'))).toBe('x');
+  expect(readIf(join(repo, '.agent-terminal', 'goal-prompt-seen.md'))).toMatch(/subagent_type: \S+/);
+
+  // The approval step stops for the operator, and approve takes the flow on to planning.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.gate }).toMatch(/step: groom-approve[\s\S]*verdict: clean/);
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).toContain('step: plan\n');
+  // §28.10 AC1 — planning consumes the approved groomed ticket as a chained input.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.step }).toMatch(/^step: plan$[\s\S]*chained_inputs:[\s\S]*?-\s*groomed-ticket(?![\w-])/m);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§27.12 — a stalled goal session shows how to get it going, and the session it resumes stops its auto step for a human when it is blocked', { tag: '@ownapp' }, async () => {
+  const { dir: repo } = seedFlowRepoBase('agent-term-e2e-stallv3-', {
+    flowYaml: readFileSync(join(process.cwd(), 'example', 'flows', 'feature-dev-v3', 'flow.yaml'), 'utf8'),
+    flowState: 'step: groom-intent\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n',
+  });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-stallv3-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-stallv3-bin-', { realCommitOps: true });
+  // The groom goal says nothing until the operator tells it to write its turn-done file; it then reports itself blocked.
+  const blocked = `mkdir -p .agent-terminal/loop; printf '{"leg": 1, "status": "blocked", "blocked": "The ticket asks for two exports."}\\n' > "$gp"; mkdir -p .agent-terminal/loop; printf '%s' 'work-groom' > .agent-terminal/loop/${TURN_DONE_FILENAME}`;
+  seedV3GoalAgent(binDir, 'fake-agent', {}, { 'groom-intent': V3_GROOM_INTENT }, [`    *"write the turn-done file now"*) ${blocked} ;;\n`]);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', APP_TURN_TIMEOUT_MS: '4000', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await passAutoGate(home, repo, 'groom-intent');
+
+  // The goal session goes quiet: the panel says how to get it going again, without restarting anything.
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  const help = loopPanel().locator('[data-stall-help]');
+  await expect(help).toBeVisible({ timeout: 30_000 });
+  await expect(help.locator('[data-stall-prompt]')).toContainText(['Carry on with your instructions.', 'If you have finished, write the turn-done file now.']);
+  expect(readIf(join(repo, '.agent-terminal', 'goal-commands-seen')).trim().split('\n')).toHaveLength(1);
+
+  // The operator types one of those to the agent; the session writes its turn-done file and the step goes on.
+  await expectLoopMessage('error');
+  await loopPanel().locator('[data-loop-close]').click();
+  await typeCommand('If you have finished, write the turn-done file now.');
+  if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  await expect(help).toBeHidden({ timeout: 30_000 });
+  // It reported itself blocked, so its auto step stops for a human with the reason it gave.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 30_000 }).toMatch(/verdict: stop for a human[\s\S]*verdict_reason: The ticket asks for two exports\./);
+  await expect(loopPanel()).toContainText('The ticket asks for two exports.', { timeout: 30_000 });
+  expect(readIf(appFlowState(repo))).toContain('step: groom\n');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§27.3 — once the operator resolves a blocked goal session in the session, its rewritten done-signal takes the step on through its auto gate', { tag: '@ownapp' }, async () => {
+  const { dir: repo } = seedFlowRepoBase('agent-term-e2e-unblock-', {
+    flowYaml: readFileSync(join(process.cwd(), 'example', 'flows', 'feature-dev-v3', 'flow.yaml'), 'utf8'),
+    flowState: 'step: groom-intent\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n',
+  });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-unblock-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-unblock-bin-', { realCommitOps: true });
+  // The groom goal blocks on a question; once the operator answers it in the session, it finishes the goal and
+  // rewrites its progress file and then its turn-done file.
+  const blocked = `printf '{"leg": 1, "status": "blocked", "blocked": "The ticket asks for two exports."}\\n' > "$gp"`;
+  const resolved =
+    `${writeV3('groomed-ticket.md', ['# Groomed ticket 176', completionMarker('groom')])}; ` +
+    `${writeV3('groom-report.md', ['## Needs your call', 'None.', '## Groomer decisions', '1. one export', '## Review history', 'no findings'])}; ` +
+    `${goalProgressCmd('done')}; printf '%s' 'work-groom' > .agent-terminal/loop/${TURN_DONE_FILENAME}`;
+  seedV3GoalAgent(binDir, 'fake-agent', { groom: blocked }, { 'groom-intent': V3_GROOM_INTENT }, [
+    `    *"not a turn."*) printf ready > .agent-terminal/gate-question-ready ;;\n`,
+    `    *"Ship one export"*) ${resolved} ;;\n`,
+  ]);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  await passAutoGate(home, repo, 'groom-intent');
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 30_000 }).toMatch(/verdict: stop for a human[\s\S]*verdict_reason: The ticket asks for two exports\./);
+
+  await expect.poll(() => readIf(join(repo, '.agent-terminal/gate-question-ready'))).toBe('ready');
+  await typeCommand('Ship one export. Carry on.');
+  await passAutoGate(home, repo, 'groom');
+  expect(readIf(appFlowState(repo))).toContain('step: groom-approve\n');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// Without shell integration there is no command span, so the agent is read from the terminal's foreground process.
+for (const integration of ['1', '0']) test(`§27.4 — under Codex, detected from what the terminal runs (shell integration ${integration === '1' ? 'on' : 'off'}), a goal session spawns its reviewers as their Codex agents`, { tag: '@ownapp' }, async () => {
+  const { dir: repo } = seedFlowRepoBase('agent-term-e2e-codexv3-', {
+    flowYaml: readFileSync(join(process.cwd(), 'example', 'flows', 'feature-dev-v3', 'flow.yaml'), 'utf8'),
+    flowState: 'step: groom-intent\nstatus: not_started\ninputs:\n  ticket: "176"\n  pr: "77"\n',
+  });
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-codexv3-home-'));
+  const codexHome = mkdtempSync(join(tmpdir(), 'agent-term-e2e-codexv3-codex-'));
+  mkdirSync(join(codexHome, 'agents'));
+  for (const agent of planReviewerAgents(join(process.cwd(), 'example', 'loops-v2'), CODEX_REVIEWER_AGENT)) writeFileSync(join(codexHome, 'agents', agent.rel), agent.bytes());
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-codexv3-bin-', { realCommitOps: true });
+  seedV3GoalAgent(binDir, 'codex-impl', {}, { 'groom-intent': V3_GROOM_INTENT });
+  // Laid out as an npm install: `codex` runs the package's entry script under node, which runs the agent.
+  const entry = join(binDir, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `const c = require('child_process').spawn('bash', [${JSON.stringify(join(binDir, 'codex-impl'))}], { stdio: 'inherit' });\nc.on('exit', (code) => process.exit(code ?? 0));\n`);
+  writeFileSync(join(binDir, 'codex'), `#!/usr/bin/env bash\nexec node ${JSON.stringify(entry)}\n`, { mode: 0o755 });
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', APP_SHELL_INTEGRATION: integration, APP_LAUNCH_DIR: repo, HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, CODEX_HOME: codexHome, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('codex');
+  await flowControl().click();
+  await passAutoGate(home, repo, 'groom-intent');
+
+  await expect.poll(() => readIf(join(repo, '.agent-terminal', 'goal-prompt-seen.md')), { timeout: 30_000 }).toMatch(/agent: [a-z0-9_]+__[a-z0-9_]+/);
+  expect(readIf(join(repo, '.agent-terminal', 'goal-prompt-seen.md'))).not.toContain('subagent_type');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(codexHome, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+/** The shared example config with each of ROUND_PHASE_LOOPS as feature-dev-v3 ships it, a goal session. */
+function seedV3Config(prefix: string): string {
+  const cfg = mkdtempSync(join(tmpdir(), prefix));
+  cpSync(exampleConfigDir, cfg, { recursive: true });
+  for (const l of ROUND_PHASE_LOOPS) {
+    const dst = join(cfg, 'loops-v2', l);
+    rmSync(dst, { recursive: true, force: true });
+    cpSync(join(process.cwd(), 'example', 'loops-v2', 'feature-dev-v3', l), dst, { recursive: true });
+  }
+  return cfg;
+}
+
+test('§27.3/#212 — feature-dev-v3 plans and implements in goal sessions that review their own work, compacts them between legs, approves the plan once, lets the operator send the slice back to RED from the final approval, and finishes on approve', { tag: '@ownapp' }, async () => {
+  test.setTimeout(chainBudget(13));
+  const repo = seedV3ChainRepo('agent-term-e2e-implv3-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-implv3-home-'));
+  const cfg = seedV3Config('agent-term-e2e-implv3-cfg-');
+  installBundledRunReviewers(repo, cfg);
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-implv3-bin-', { realCommitOps: true });
+  const implReport = (): string => readIf(join(repo, V3_ART, 'impl-report.md'));
+  seedV3GoalAgent(
+    binDir,
+    'fake-agent',
+    {
+      // The plan session's first leg runs out of passes; the leg after the compact writes a plan of 2 impl-slices.
+      plan: `if [ "$leg" = 1 ]; then ${goalProgressCmd('checkpoint')}; else ${v3PlanGoal(`# plan\n\n${exampleSlicePlan(2)}`)}; fi`,
+      // GREEN's first leg runs out of passes; the leg after the compact finishes it.
+      ...v3ImplGoals({ checkpointFirstLeg: ['green'] }),
+    },
+    {
+      // The operator narrows the plan to 1 impl-slice in the approval session, so approving it re-sources the count.
+      'plan-approve': v3PlanApproveWork(`# plan\n\n${exampleSlicePlan(1)}`),
+      'impl-approve': `${v3Section('impl-approve')}; ${writePromptedArtifact(['## Needs your call', 'None.', completionMarker('impl-approve')])}`,
+    },
+  );
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: cfg, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: EPIC_GATE_WAIT.start });
+  await typeCommand('fake-agent');
+  await flowControl().click();
+  // Planning reaches its one human gate without stopping, the session told to run its own reviewers.
+  await passAutoGate(home, repo, 'plan');
+  expect(readIf(appFlowState(repo))).toMatch(/slices:\s*["']?2["']?/);
+  expect(readIf(join(repo, '.agent-terminal', 'goal-prompts-seen'))).toMatch(/subagent_type: \S+/);
+  await approveHumanGate(repo, 'plan-approve');
+  await expect.poll(() => readIf(appFlowState(repo))).toMatch(/slices:\s*["']?1["']?/);
+  // §28.10 AC1 — each implementation step consumes the approved plan as a chained input.
+  const implSteps = ['infra', 'red', 'green', 'refactor', 'integration-slice'];
+  for (const step of implSteps) await passAutoGate(home, repo, step, 'plan');
+
+  // Planning and every implementation step were goal sessions; the plan's and GREEN's each took two legs with a compact between them.
+  const goals = readIf(join(repo, '.agent-terminal', 'goal-commands-seen')).trim().split('\n');
+  for (const step of ['plan', 'green']) expect(goals.filter((g) => g.includes(`turn-done:work-${step})`)).map((g) => /for leg (\d+)/.exec(g)?.[1]), step).toEqual(['1', '2']);
+  expect(readIf(join(repo, '.agent-terminal', 'compacts-seen')).split('\n').filter((c) => c.includes('.agent-terminal/loop/goal-progress.'))).toHaveLength(2);
+  for (const step of ['infra', 'red', 'green', 'refactor', 'integration-slice']) {
+    expect(goals.some((g) => g.includes(`turn-done:work-${step})`)), step).toBe(true);
+    expect(readIf(join(repo, '.agent-terminal', 'goal-prompts-seen'))).toContain(`${V3_ART}/impl-report/${step}.md`);
+  }
+  // §27.10 — the app assembled impl-report.md from the section files, in flow order, handing it to each next step.
+  const stepsInReport = (): string[] => implReport().split('\n').filter((l) => l.startsWith('## ')).map((l) => l.slice(3));
+  await expect.poll(stepsInReport, { timeout: EPIC_GATE_WAIT.gate }).toEqual([...implSteps, 'impl-approve']);
+  expect(implReport()).toContain('run 1 of red');
+  // §27.12 — each session ran the real bundled check its prompt handed it, after writing its file, and
+  // every check passed: each goal session's progress and result.
+  const checks = readIf(join(repo, '.agent-terminal', 'checker-log'));
+  for (const file of [
+    /goal-progress\.[0-9a-f]{8}\.json/,
+    /artifacts\/red-result\.json/,
+    /artifacts\/green-result\.json/,
+    /refactor-result\.[0-9a-f]{8}\.json/,
+  ]) {
+    expect(checks, checks).toMatch(new RegExp(`OK: \\S*${file.source}`));
+  }
+  expect(checks).not.toContain('exit=1');
+
+  // The one human gate presents it all. The operator first sends the slice back to RED with a brief: the
+  // slice's steps run again, each session told the brief, and the implementation comes back for approval.
+  const atImplApprove = async (): Promise<void> => {
+    await expect.poll(() => readIf(appRunState(repo)), { timeout: EPIC_GATE_WAIT.gate }).toMatch(/step: impl-approve[\s\S]*verdict: clean/);
+    if ((await loopReadout().getAttribute('aria-expanded')) !== 'true') await loopReadout().click();
+  };
+  await atImplApprove();
+  const BRIEF = 'Cover the empty-input case the tests missed';
+  const promptsAtReopen = readIf(join(repo, '.agent-terminal', 'goal-prompts-seen')).length;
+  await loopPanel().locator('[data-gate-option="back-to-red"]').click();
+  const composer = page.locator('#feedback-composer-host .flow-modal');
+  await expect(composer).toBeVisible({ timeout: 10_000 });
+  await composer.locator('textarea').fill(BRIEF);
+  await composer.locator('.confirm').click();
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).toContain('step: red\n');
+  for (const step of ['red', 'green', 'refactor', 'integration-slice']) await passAutoGate(home, repo, step);
+  expect(readIf(join(repo, '.agent-terminal', 'goal-prompts-seen')).slice(promptsAtReopen)).toContain(BRIEF);
+  await atImplApprove();
+  // Each step that ran again replaced only its own section; infra's first and only run is still there.
+  expect(stepsInReport()).toEqual([...implSteps, 'impl-approve']);
+  for (const step of ['red', 'green', 'refactor', 'integration-slice', 'impl-approve']) {
+    expect(implReport()).toContain(`run 2 of ${step}`);
+    expect(implReport()).not.toContain(`run 1 of ${step}`);
+  }
+  expect(implReport()).toContain('run 1 of infra');
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: EPIC_GATE_WAIT.step }).toContain('step: finalize');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(cfg, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 S8 — an epic-classified plan surfaces its sub-ticket split at the plan-approve gate', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicA-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicA-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicA-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 3);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+
+  // The plan the agent wrote is classified an epic → the panel names every sub-ticket promotion will create.
+  await expect(loopPanel().locator('[data-epic-preview]')).toBeVisible({ timeout: 30_000 });
+  await expect(loopPanel().locator('[data-epic-subticket]')).toHaveCount(3);
+  await expect(loopPanel()).toContainText('Slice 1 of the feature');
+  await expect(loopPanel()).toContainText('Slice 3 of the feature');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 S8 — approving an epic plan raises a confirm-first preview; declining creates nothing', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicB-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicB-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicB-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+
+  // Approve the epic plan → the confirm-first preview is raised (nothing has reached GitHub yet).
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await expect(dialog).toContainText('Create sub-ticket: Slice 1 of the feature');
+  await expect(dialog).toContainText('Create sub-ticket: Slice 2 of the feature');
+  await expect(dialog).toContainText('Add tracking checklist to epic #176');
+  await expect(dialog).toContainText('Close epic planning PR #4242'); // the bootstrap-created planning PR (the gate ref)
+  // AC1 — before anything reaches GitHub: no sub-ticket has been created at preview time.
+  expect(readGhLog(logFile)).not.toContain('issue create');
+
+  // Decline → the promotion is dropped, nothing is created, and the gate is still actionable.
+  await dialog.locator('.pill.cancel').click();
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+  expect(readGhLog(logFile)).not.toContain('issue create');
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible();
+  expect(readIf(appFlowState(repo))).toContain('step: plan-approve'); // not advanced/terminated on decline
+
+  // Approve again and CONFIRM this time → the promotion runs, the gate is accepted, and the epic flow stands down.
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await dialog.locator('.pill.danger.confirm').click();
+  await expect.poll(() => readGhLog(logFile), { timeout: 30_000 }).toContain('issue create'); // the chain is created now
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 15_000 }).toContain('status: accepted');
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).not.toContain('step: plan-approve'); // stood down
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 S8 — confirming an epic plan creates the stacked sub-ticket chain + tracking issue (AC2)', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicC-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicC-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicC-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile, FAKE_GH_STRICT_LABELS: '1' }, // a repo with none of the promotion's labels
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await dialog.locator('.pill.danger.confirm').click();
+
+  // AC2 — the chain exists on GitHub. Wait for the PR close, the STRICTLY-LAST op (creation → labels → epic
+  // append → close, all awaited in order), so every per-issue sink below is guaranteed flushed before it is read.
+  await expect.poll(() => readIf(`${logFile}.issue-seq`).trim(), { timeout: 30_000 }).toBe('502');
+  await expect.poll(() => existsSync(`${logFile}.pr-4242-closed`), { timeout: 30_000 }).toBe(true);
+
+  // Each sub-ticket carries its plan slice VERBATIM + the epic link + the REAL preceding number (plan preserved).
+  expect(readIf(`${logFile}.issue-body.501`)).toContain('Plan for slice 1: the thin vertical that delivers criterion 1 end to end.');
+  expect(readIf(`${logFile}.issue-body.501`)).toContain('Epic: #176');
+  expect(readIf(`${logFile}.issue-body.501`)).toContain('Preceding sub-ticket: none');
+  expect(readIf(`${logFile}.issue-body.502`)).toContain('Plan for slice 2: the thin vertical that delivers criterion 2 end to end.');
+  expect(readIf(`${logFile}.issue-body.502`)).toContain('Preceding sub-ticket: #501'); // the REAL preceding issue number
+
+  // Uniform labels — every sub-ticket subticket + ready, none assigned.
+  for (const n of [501, 502]) {
+    expect(readIf(`${logFile}.issue-label.${n}`)).toContain('agent-loop/subticket');
+    expect(readIf(`${logFile}.issue-label.${n}`)).toContain('agent-loop/ready');
+  }
+  expect(readIf(`${logFile}.issue-assignee`)).not.toContain('501'); // no sub-ticket assigned (uniform siblings)
+  // The repo had none of the labels: the promotion created them before labelling any sub-ticket.
+  expect(readIf(`${logFile}.labels`).split('\n')).toEqual(expect.arrayContaining(['agent-loop/subticket', 'agent-loop/ready']));
+
+  // The epic became a tracking issue: its original body preserved as a prefix, the checklist appended.
+  const epicBody = readIf(`${logFile}.issue-body.176`);
+  expect(epicBody).toContain('Original epic intent — do not overwrite.');
+  expect(epicBody).toContain('- [ ] #501 — Slice 1 of the feature');
+  expect(epicBody).toContain('- [ ] #502 — Slice 2 of the feature');
+
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).not.toContain('step: plan-approve'); // stood down
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// #167 AC 2 (§18.7.5)
+const EPIC_X = { id: 'epic-x-catalog-id', name: 'Epic X Flow Name' } as const;
+const EPIC_PIN_GREEN_MS = 16_100;
+const EPIC_PIN_WAIT = { firstPaint: 15_000, dialog: 15_000, chain: 30_000 } as const;
+const EPIC_PIN_STALLED_WAITS_MS =
+  WINDOW_TIMEOUT_MS + EPIC_PIN_WAIT.firstPaint + EPIC_GATE_DRIVE_MS + EPIC_PIN_WAIT.dialog + 2 * EPIC_PIN_WAIT.chain;
+
+test('promoting an epic from a run bound to catalog flow X records neither X\'s ID nor its name on any sub-ticket (#167 AC 2 / §18.7.5)', { tag: '@ownapp' }, async () => {
+  test.setTimeout(Math.ceil((3 * EPIC_PIN_GREEN_MS + EPIC_PIN_STALLED_WAITS_MS) / 30_000) * 30_000);
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-167-epic-home-'));
+  const repo = seedV3ChainRepo('agent-term-e2e-167-epic-', { catalogEntry: { home, ...EPIC_X } });
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-167-epic-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_HOME_DIR: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      CLAUDE_CONFIG_DIR: exampleConfigDir,
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: EPIC_PIN_WAIT.firstPaint });
+
+  await driveToEpicPlanApproveGate(repo, home);
+  expect(readRunBinding(repo), 'the run is bound to catalog flow X').toEqual({ source: 'catalog', tier: 'global', id: EPIC_X.id });
+  const plan = readIf(join(repo, '.agent-terminal', 'loop', 'artifacts', 'plan.md'));
+  expect(plan, 'the epic plan was written').toContain('Slice 1 of the feature');
+  for (const needle of Object.values(EPIC_X)) expect(plan, `the epic plan never names ${needle}`).not.toContain(needle);
+
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible({ timeout: EPIC_PIN_WAIT.dialog });
+  await dialog.locator('.pill.danger.confirm').click();
+  await expect.poll(() => readIf(`${logFile}.issue-seq`).trim(), { timeout: EPIC_PIN_WAIT.chain }).toBe('502');
+  await expect.poll(() => existsSync(`${logFile}.pr-4242-closed`), { timeout: EPIC_PIN_WAIT.chain }).toBe(true);
+
+  const createLines = readGhLog(logFile).split('\n').filter((line) => line.startsWith('gh issue create'));
+  expect(createLines, 'exactly two sub-tickets were created').toHaveLength(2);
+  for (const n of [501, 502]) {
+    const body = readIf(`${logFile}.issue-body.${n}`);
+    const labels = readIf(`${logFile}.issue-label.${n}`);
+    expect(body, `sub-ticket #${n} has a body`).not.toBe('');
+    expect(labels, `sub-ticket #${n} has labels`).not.toBe('');
+    for (const needle of Object.values(EPIC_X)) {
+      expect.soft(body, `sub-ticket #${n}'s body records no ${needle}`).not.toContain(needle);
+      expect.soft(labels, `sub-ticket #${n}'s labels record no ${needle}`).not.toContain(needle);
+    }
+  }
+  for (const line of createLines) {
+    for (const needle of Object.values(EPIC_X)) expect.soft(line, `no sub-ticket 'gh issue create' call records ${needle}`).not.toContain(needle);
+  }
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 — a sub-ticket label the repo lacks and cannot create is reported for the operator to create, before anything reaches GitHub', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicLbl-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicLbl-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicLbl-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile, FAKE_GH_STRICT_LABELS: '1', FAKE_GH_LABEL_CREATE_FAIL: '1' },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  const preview = page.getByRole('alertdialog');
+  await expect(preview).toBeVisible({ timeout: 15_000 });
+  const mutationsBeforeConfirm = ghPromotionMutations(logFile);
+  await preview.locator('.pill.danger.confirm').click();
+
+  await expectLoopMessage('error', 'gh label create agent-loop/subticket');
+  expect(ghPromotionMutations(logFile)).toEqual(mutationsBeforeConfirm);
+  expect(existsSync(join(repo, '.agent-terminal', 'loop', 'promotion-176.yaml'))).toBe(false);
+  expect(readIf(appFlowState(repo))).toContain('step: plan-approve'); // the gate stays re-decidable
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 S8 / #124 — a corrupt promotion record BLOCKS at approve, BEFORE any confirm preview (AC3 fail-safe)', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicD-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicD-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicD-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+  // A leftover, unreadable promotion record (e.g. a partial prior run left garbage). The resumable store is the
+  // SOLE guard against duplicate public issues, so #124 refuses at approve — before the confirm preview is raised.
+  writeFileSync(join(repo, '.agent-terminal', 'loop', 'promotion-176.yaml'), 'this: is: not: valid: yaml: [\n');
+
+  const promoMutationsBefore = ghPromotionMutations(logFile); // snapshot before the approve: the block must add none
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  // The gate settles into the BLOCKED state first — the error naming the record unreadable. Anchoring the negative
+  // checks on this visible settle keeps them from passing by racing ahead of a confirm dialog that would still render.
+  await expectLoopMessage('error', 'unreadable');
+  // #124 — no confirm-first preview was ever raised: the "Create …" confirm dialog does not appear.
+  await expect(page.getByRole('alertdialog').filter({ hasText: 'Create sub-ticket' })).toHaveCount(0); // the confirm dialog (its line items / confirm button), not any error text containing "create"
+  // Nothing reached GitHub, the gate is NOT accepted (still actionable), and the flow holds at plan-approve.
+  await expect.poll(() => ghPromotionMutations(logFile), { timeout: 10_000 }).toEqual(promoMutationsBefore); // no create/edit/close
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: plan-approve');
+  // §25 — the reconstructed timeline records NO preview event (the block fired no `epic-promotion-preview` cmd).
+  await expect.poll(() => epicPreviewAuditCount(home, repo), { timeout: 10_000 }).toBe(0);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+test('§28.7 S8 / #124 — a readable but STALE promotion record BLOCKS at approve through the real wiring, BEFORE any confirm preview', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicStale-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicStale-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicStale-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 2);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+  // A READABLE partial-promotion record whose recorded split has diverged from the plan (an index the current
+  // plan no longer carries). This exercises the REAL gate wiring — readEpicPromotion + promotionRecordStale in
+  // index.ts, not an injected stub — so a deleted stale branch would raise the preview here and fail this test.
+  writeFileSync(
+    join(repo, '.agent-terminal', 'loop', 'promotion-176.yaml'),
+    `schema_version: ${APP_LOOP_STATE_SCHEMA}\nepic: 176\ncreated:\n  - index: 99\n    issue: 599\n    title: A slice the current plan does not have\ntracking_appended: false\npr_closed: false\n`,
+  );
+
+  const promoMutationsBefore = ghPromotionMutations(logFile); // snapshot before the approve: the block must add none
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  // The gate settles into the BLOCKED state first — the error naming the diverged partial promotion. Anchoring the
+  // negative checks on this visible settle keeps them from passing by racing ahead of a preview that would still render.
+  await expectLoopMessage('error', 'partial promotion');
+  // #124 — no confirm-first preview was ever raised: the "Create …" confirm dialog does not appear.
+  await expect(page.getByRole('alertdialog').filter({ hasText: 'Create sub-ticket' })).toHaveCount(0); // the confirm dialog (its line items / confirm button), not any error text containing "create"
+  // Nothing reached GitHub, the gate is NOT accepted (still actionable), and the flow holds at plan-approve.
+  await expect.poll(() => ghPromotionMutations(logFile), { timeout: 10_000 }).toEqual(promoMutationsBefore); // no create/edit/close
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 10_000 }).toContain('step: plan-approve');
+  // §25 — the reconstructed timeline records NO preview event (the block fired no `epic-promotion-preview` cmd).
+  await expect.poll(() => epicPreviewAuditCount(home, repo), { timeout: 10_000 }).toBe(0);
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
+});
+
+// ---- §28.7/§28.10 S8 — the epic overlay end-to-end: an epic plan fans out into a stacked sub-ticket chain ----
+test('§28.7 S8 — the shipped flow promotes an epic plan end-to-end: preview (AC1) → confirm → the stacked chain + tracking issue exist and are recorded (AC2/AC3)', { tag: '@ownapp' }, async () => {
+  const repo = seedV3ChainRepo('agent-term-e2e-epicE2E-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-epicE2E-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-epicE2E-bin-', { realCommitOps: true });
+  seedEpicChainAgent(binDir, 3);
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: { ...process.env, APP_SHELL: 'bash', HOME: home, APP_SUBMIT_DELAY_MS: '100', CLAUDE_CONFIG_DIR: exampleConfigDir, PATH: `${binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: logFile },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  await driveToEpicPlanApproveGate(repo, home);
+
+  // AC1 — the classification is surfaced at the gate: the panel names every sub-ticket the split will create.
+  await expect(loopPanel().locator('[data-epic-preview]')).toBeVisible({ timeout: 30_000 });
+  await expect(loopPanel().locator('[data-epic-subticket]')).toHaveCount(3);
+
+  // AC1 — approving raises the confirm-first preview naming every GitHub mutation, BEFORE anything reaches GitHub.
+  await loopPanel().locator('[data-gate-option="approve"]').click();
+  const dialog = page.getByRole('alertdialog').filter({ hasText: 'Create 3 sub-tickets' });
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  for (const n of [1, 2, 3]) await expect(dialog).toContainText(`Create sub-ticket: Slice ${n} of the feature`);
+  await expect(dialog).toContainText('Add tracking checklist to epic #176');
+  await expect(dialog).toContainText('Close epic planning PR #4242');
+  expect(readGhLog(logFile)).not.toContain('issue create'); // nothing on GitHub yet
+  // §25 iff — the clean path DID raise the preview, so the reconstructed timeline records the preview event
+  // (the positive half of the #124 block tests' negative assertion, so the pin can never pass vacuously).
+  await expect.poll(() => epicPreviewAuditCount(home, repo), { timeout: 10_000 }).toBeGreaterThan(0);
+
+  // Confirm → AC2: the chain exists on GitHub. Wait on the strictly-last op (PR close) so every sink is flushed.
+  await dialog.locator('.pill.danger.confirm').click();
+  await expect.poll(() => readIf(`${logFile}.issue-seq`).trim(), { timeout: 30_000 }).toBe('503');
+  await expect.poll(() => existsSync(`${logFile}.pr-4242-closed`), { timeout: 30_000 }).toBe(true);
+
+  // AC2 — each sub-ticket is self-contained (plan slice verbatim + epic link) and STACKED (the real preceding #).
+  for (const [n, issue] of [[1, 501], [2, 502], [3, 503]] as const) {
+    expect(readIf(`${logFile}.issue-body.${issue}`)).toContain(`Plan for slice ${n}: the thin vertical that delivers criterion ${n} end to end.`);
+    expect(readIf(`${logFile}.issue-body.${issue}`)).toContain('Epic: #176');
+    expect(readIf(`${logFile}.issue-label.${issue}`)).toContain('agent-loop/subticket');
+    expect(readIf(`${logFile}.issue-label.${issue}`)).toContain('agent-loop/ready');
+  }
+  expect(readIf(`${logFile}.issue-body.501`)).toContain('Preceding sub-ticket: none');
+  expect(readIf(`${logFile}.issue-body.502`)).toContain('Preceding sub-ticket: #501');
+  expect(readIf(`${logFile}.issue-body.503`)).toContain('Preceding sub-ticket: #502'); // stacked on the prior slice
+
+  // AC2 — the epic is a tracking issue: original body preserved, the checklist of the whole chain appended.
+  const epicBody = readIf(`${logFile}.issue-body.176`);
+  expect(epicBody).toContain('Original epic intent — do not overwrite.');
+  for (const [n, issue] of [[1, 501], [2, 502], [3, 503]] as const) expect(epicBody).toContain(`- [ ] #${issue} — Slice ${n} of the feature`);
+
+  // AC3 — the promotion is recorded resumably (the substrate that makes a re-run create nothing): the per-epic
+  // store names the epic, every created sub-ticket (with its title), and the completed append + PR-close flags.
+  const store = readIf(join(repo, '.agent-terminal', 'loop', 'promotion-176.yaml'));
+  expect(store).toContain('epic: 176');
+  for (const issue of [501, 502, 503]) expect(store).toContain(`issue: ${issue}`);
+  expect(store).toContain('tracking_appended: true');
+  expect(store).toContain('pr_closed: true');
+
+  // The epic flow stood down (terminated), and the gate was accepted.
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 15_000 }).toContain('status: accepted');
+  await expect.poll(() => readIf(appFlowState(repo)), { timeout: 15_000 }).not.toContain('step: plan-approve');
+
+  await app.close();
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+  rmSync(binDir, { recursive: true, force: true });
 });

@@ -1,23 +1,32 @@
 import { describe, expect, it } from 'vitest';
+import { MAX_CATALOG_ID_LENGTH } from '../../src/shared/pathSegment';
 import { GATE_DECISION_OPTIONS, SESSION_ID } from '../../src/shared/ipc';
 import { TITLE_MAX } from '../../src/shared/statusBar';
 import {
   isValidCapture,
   isValidCaptureLast,
   isValidCliInstall,
+  isValidClaudeCodeIntegration,
   isValidDismiss,
   isValidDismissAll,
   isValidFlowRequest,
+  isValidFlowAdvance,
   isValidFlowProvideInput,
   isValidFlowSetTitle,
+  isValidFlowSetActiveFlow,
+  isValidFlowClearActiveFlow,
+  isValidSetupDismiss,
+  isValidSetupAgentState,
+  isValidSetupStatus,
   isValidFlowGithubRef,
-  isValidFlowGateDecision,
   isValidFlowAppRouteOut,
   isValidFlowAppGateDecision,
   isValidFlowAppRequestChanges,
   isValidFlowAppRedo,
+  isValidFlowAppBackToRed,
   isValidFlowArmInterrupt,
   isValidFlowResolveAppBootstrapConflict,
+  isValidFlowResolveAdoptTicket,
   isValidOpenExternal,
   openExternalTarget,
   isValidTemplateList,
@@ -139,6 +148,18 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     expect(isValidFlowRequest(arr)).toBe(false);
   });
 
+  it('accepts a flow:advance with or without the step it acts on, rejecting a bad step or an unsafe key (§6, §27.15, N9b.5(e))', () => {
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo' })).toBe(true);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo', step: undefined })).toBe(true);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo', step: null })).toBe(false);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo', step: 'red' })).toBe(true);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo', step: '' })).toBe(false);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: '/repo', step: 7 })).toBe(false);
+    expect(isValidFlowAdvance({ sessionId: sid, repoKey: 'relative', step: 'red' })).toBe(false);
+    expect(isValidFlowAdvance({ sessionId: 'other', repoKey: '/repo', step: 'red' })).toBe(false);
+    expect(isValidFlowAdvance(null)).toBe(false);
+  });
+
   it('accepts a flow:setTitle carrying a string title, rejecting bad shapes (§22.3.1)', () => {
     expect(isValidFlowSetTitle({ sessionId: sid, repoKey: '/repo', title: 'Refactor the shadow parser' })).toBe(true);
     expect(isValidFlowSetTitle({ sessionId: sid, repoKey: '/repo', title: '' })).toBe(true); // a blank CLEARS the name
@@ -156,6 +177,78 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     arr.repoKey = '/repo';
     arr.title = 'x';
     expect(isValidFlowSetTitle(arr)).toBe(false); // arrays are not records
+  });
+
+  it('accepts a flow:setActiveFlow naming a bounded catalog id for a safe repoKey (§18.7.2/§18.7.4)', () => {
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo', id: 'feature-dev' })).toBe(true);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo', id: 'x'.repeat(MAX_CATALOG_ID_LENGTH) })).toBe(true);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo', id: 'x'.repeat(MAX_CATALOG_ID_LENGTH + 1) })).toBe(false);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo', id: '' })).toBe(false);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo', id: 7 })).toBe(false);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: '/repo' })).toBe(false);
+    expect(isValidFlowSetActiveFlow({ sessionId: sid, repoKey: 'relative', id: 'feature-dev' })).toBe(false);
+    expect(isValidFlowSetActiveFlow({ sessionId: 'other', repoKey: '/repo', id: 'feature-dev' })).toBe(false);
+  });
+
+  it('accepts a setup:status for a safe repoKey on the live session, and rejects a missing session or repoKey', () => {
+    expect.soft(isValidSetupStatus({ sessionId: sid, repoKey: '/repo' })).toBe(true);
+    expect({
+      noSession: isValidSetupStatus({ repoKey: '/repo' }),
+      otherSession: isValidSetupStatus({ sessionId: 'other', repoKey: '/repo' }),
+      noRepoKey: isValidSetupStatus({ sessionId: sid }),
+      numberRepoKey: isValidSetupStatus({ sessionId: sid, repoKey: 7 }),
+      relativeRepoKey: isValidSetupStatus({ sessionId: sid, repoKey: 'relative' }),
+      notAnObject: isValidSetupStatus('/repo'),
+    }).toEqual({ noSession: false, otherSession: false, noRepoKey: false, numberRepoKey: false, relativeRepoKey: false, notAnObject: false });
+  });
+
+  it('accepts a setup:agentState on the live session only', () => {
+    expect({
+      live: isValidSetupAgentState({ sessionId: sid }),
+      noSession: isValidSetupAgentState({}),
+      otherSession: isValidSetupAgentState({ sessionId: 'other' }),
+      notAnObject: isValidSetupAgentState(sid),
+    }).toEqual({ live: true, noSession: false, otherSession: false, notAnObject: false });
+  });
+
+  it('accepts a setup:dismiss of either kind on the live session, and rejects a malformed one', () => {
+    expect.soft({
+      repo: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'repo', repoKey: '/repo' } }),
+      examples: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'examples', appVersion: '1.2.3' } }),
+    }).toEqual({ repo: true, examples: true });
+    expect({
+      noSession: isValidSetupDismiss({ dismissal: { kind: 'repo', repoKey: '/repo' } }),
+      otherSession: isValidSetupDismiss({ sessionId: 'other', dismissal: { kind: 'repo', repoKey: '/repo' } }),
+      noDismissal: isValidSetupDismiss({ sessionId: sid }),
+      numberRepoKey: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'repo', repoKey: 7 } }),
+      noRepoKey: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'repo' } }),
+      relativeRepoKey: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'repo', repoKey: 'relative' } }),
+      unknownKind: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'forever', repoKey: '/repo' } }),
+      unknownKindWithVersion: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'forever', appVersion: '1.2.3' } }),
+      examplesNoVersion: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'examples' } }),
+      examplesNumberVersion: isValidSetupDismiss({ sessionId: sid, dismissal: { kind: 'examples', appVersion: 3 } }),
+      notAnObject: isValidSetupDismiss('/repo'),
+    }).toEqual({
+      noSession: false,
+      otherSession: false,
+      noDismissal: false,
+      numberRepoKey: false,
+      noRepoKey: false,
+      relativeRepoKey: false,
+      unknownKind: false,
+      unknownKindWithVersion: false,
+      examplesNoVersion: false,
+      examplesNumberVersion: false,
+      notAnObject: false,
+    });
+  });
+
+  it('accepts a flow:clearActiveFlow for a safe repoKey on the live session (§18.7.2/§18.7.4)', () => {
+    expect(isValidFlowClearActiveFlow({ sessionId: sid, repoKey: '/repo' })).toBe(true);
+    expect(isValidFlowClearActiveFlow({ sessionId: sid, repoKey: 'relative' })).toBe(false);
+    expect(isValidFlowClearActiveFlow({ sessionId: sid })).toBe(false);
+    expect(isValidFlowClearActiveFlow({ sessionId: 'other', repoKey: '/repo' })).toBe(false);
+    expect(isValidFlowClearActiveFlow(null)).toBe(false);
   });
 
   it('accepts a flow:provideInput with a string→string values map, rejecting bad shapes (§24.2.3 T3)', () => {
@@ -187,19 +280,6 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     expect(isValidFlowGithubRef({ sessionId: sid, repoKey: 'relative', kind: 'issue', number: 1 })).toBe(false); // unsafe key
     expect(isValidFlowGithubRef({ sessionId: 'other', repoKey: '/repo', kind: 'issue', number: 1 })).toBe(false);
     expect(isValidFlowGithubRef(null)).toBe(false);
-  });
-
-  it('confines a flow:gateDecision option to the known set + guards repoKey/session/note (§26.6 / L5)', () => {
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'approve' })).toBe(true);
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'request-changes' })).toBe(true);
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'impasse', note: 'why' })).toBe(true);
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'terminate' })).toBe(false); // not an offered option
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo' })).toBe(false); // option required
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'approve', note: 42 })).toBe(false); // note must be a string
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: 'relative', option: 'approve' })).toBe(false); // unsafe key
-    expect(isValidFlowGateDecision({ sessionId: 'other', repoKey: '/repo', option: 'approve' })).toBe(false); // dead session
-    expect(isValidFlowGateDecision([])).toBe(false); // not a record
-    expect(isValidFlowGateDecision(null)).toBe(false);
   });
 
   it('confines a flow:appRouteOut action to the §27 set + guards repoKey/session/identity (§27.12/§6)', () => {
@@ -264,13 +344,33 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     expect(isValidFlowAppRedo(null)).toBe(false);
   });
 
+  it('validates flow:appBackToRed — the identity is required; the brief is a string and may be empty (§28.4.2)', () => {
+    const base = { sessionId: sid, repoKey: '/repo', step: 'green', turnKey: 'consolidate-green', brief: 'cover the empty input' };
+    expect(isValidFlowAppBackToRed(base)).toBe(true);
+    expect(isValidFlowAppBackToRed({ ...base, brief: '' })).toBe(true); // a plain reopen
+    expect(isValidFlowAppBackToRed({ ...base, brief: 42 })).toBe(false);
+    expect(isValidFlowAppBackToRed({ ...base, step: '' })).toBe(false);
+    expect(isValidFlowAppBackToRed({ ...base, turnKey: '' })).toBe(false);
+    expect(isValidFlowAppBackToRed({ ...base, repoKey: 'relative' })).toBe(false);
+    expect(isValidFlowAppBackToRed({ ...base, sessionId: 'other' })).toBe(false);
+    expect(isValidFlowAppBackToRed(null)).toBe(false);
+  });
+
   it('the shared GATE_DECISION_OPTIONS set is widened additively by redo and polish (§27.9/§27.15)', () => {
     // §27 makes ONE additive change to the gate surface: the shared set gains redo and polish, alongside the
-    // §26 approve/request-changes/impasse. Single-sourced so the type and the wire validator cannot drift.
+    // base approve/request-changes/impasse. Single-sourced so the type and the wire validator cannot drift.
     expect(GATE_DECISION_OPTIONS).toContain('redo');
     expect(GATE_DECISION_OPTIONS).toContain('polish');
     expect(GATE_DECISION_OPTIONS).toContain('approve');
     expect(GATE_DECISION_OPTIONS).toContain('request-changes');
+  });
+
+  it('the shared GATE_DECISION_OPTIONS set carries the §28.4.2 back-to-red control, so the wire accepts it (§27.9)', () => {
+    // §28.4.2 — back-to-red rides the existing flow:appGateDecision channel (no operator note), so the
+    // only wire change is the shared set gaining the option. Single-sourced, so type + validator cannot drift.
+    expect(GATE_DECISION_OPTIONS).toContain('back-to-red');
+    const base = { sessionId: sid, repoKey: '/repo', step: 'green', turnKey: 'consolidate-green' };
+    expect(isValidFlowAppGateDecision({ ...base, option: 'back-to-red' })).toBe(true);
   });
 
   it('guards a flow:armInterrupt on the step identity + repoKey/session (§27.9/§6)', () => {
@@ -312,11 +412,22 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     expect(isValidFlowResolveAppBootstrapConflict({ ...base, pullRequests: 321 })).toBe(false);
   });
 
-  it('accepts exactly the shared GATE_DECISION_OPTIONS set — one source for the validator (§26.6)', () => {
-    for (const option of GATE_DECISION_OPTIONS) {
-      expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option })).toBe(true);
-    }
-    expect(isValidFlowGateDecision({ sessionId: sid, repoKey: '/repo', option: 'defer' })).toBe(false);
+  it('accepts a ticket-choice answer naming a ticket or Cancel for one offer, and refuses any other shape (#304 AC 4)', () => {
+    const base = { sessionId: sid, repoKey: '/repo', step: 'review', choiceId: 'offer-1', answer: { kind: 'ticket', ticket: { repo: 'contributor/fork', number: 177 } } };
+    expect.soft(isValidFlowResolveAdoptTicket(base)).toBe(true);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'cancel' } })).toBe(true);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, sessionId: 'other' })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, repoKey: 'relative' })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, step: '' })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, choiceId: '' })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, choiceId: 7 })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: undefined })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'wipe' } })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'ticket' } })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'ticket', ticket: { repo: 'contributor/fork', number: 0 } } })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'ticket', ticket: { repo: 'contributor/fork', number: 1.5 } } })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'ticket', ticket: { repo: 'contributor', number: 177 } } })).toBe(false);
+    expect.soft(isValidFlowResolveAdoptTicket({ ...base, answer: { kind: 'ticket', ticket: { repo: 'contributor/fork/extra', number: 177 } } })).toBe(false);
   });
 
   it('accepts an app:openExternal with a string url, rejecting bad shapes (host check is the handler\'s job)', () => {
@@ -435,6 +546,10 @@ describe('IPC payload validation (§6 — renderer-supplied input is untrusted)'
     expect(isValidCliInstall({ sessionId: sid })).toBe(true);
     expect(isValidCliInstall({ sessionId: 'other' })).toBe(false);
     expect(isValidCliInstall(null)).toBe(false);
+  });
+
+  it('accepts a claudeCode:install or claudeCode:remove for the live session and rejects a wrong/missing session', () => {
+    expect([{ sessionId: sid }, { sessionId: 'other' }, {}, null].map(isValidClaudeCodeIntegration)).toEqual([true, false, false, false]);
   });
 
   it('accepts a viewer:read with a string relPath and rejects missing/non-string relPath or wrong session', () => {

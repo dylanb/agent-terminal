@@ -3,6 +3,7 @@ import {
   createAppLoopBootstrapCoordinator,
   createAppLoopBootstrapSession,
   resolveAppGateRefs,
+  resolvePickupBranch,
   runAppLoopBootstrap,
   type AppLoopBootstrapJob,
   type AppLoopBootstrapRequest,
@@ -18,12 +19,12 @@ import {
   type AppBootstrapGit,
   type AppBootstrapGitHub,
 } from '../../src/main/bootstrapPorts';
-import type { AppBootstrapConflictTarget } from '../../src/shared/appBootstrap';
+import type { AdoptedPickup, AppBootstrapConflictTarget } from '../../src/shared/appBootstrap';
+import { BUSY_NOTICE } from '../../src/main/flowEntryActions';
 
 const PREEXISTING_OID = 'a'.repeat(40);
 
 const bootstrap: AppLoopBootstrapSpec = {
-  origin: 'operator',
   initialStatus: 'planning',
   wipe: { mode: 'abort' },
   branchTemplate: 'plan-loop/issue-{issue}',
@@ -34,10 +35,9 @@ const bootstrap: AppLoopBootstrapSpec = {
   ],
 };
 
-function spec(origin: AppLoopBootstrapSpec['origin'] = 'operator'): AppLoopBootstrapSpec {
+function spec(): AppLoopBootstrapSpec {
   return {
     ...bootstrap,
-    origin,
     initialLabels: [...bootstrap.initialLabels],
   };
 }
@@ -292,6 +292,7 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
     expect(result).toMatchObject({
       ok: true,
       identity: {
+        kind: 'opened',
         pr: 42,
         branch: 'plan-loop/issue-78',
         issue: 78,
@@ -311,35 +312,12 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
     expect(h.issueHasLabel(78, 'in-progress')).toBe(true);
     expect(h.prHasLabel(42, 'draft')).toBe(true);
     expect(written).toEqual({
+      kind: 'opened',
       pr: 42,
       branch: 'plan-loop/issue-78',
       issue: 78,
       initialStatus: 'planning',
     });
-  });
-
-  it('refuses a repo-resident pickup before the first git or gh operation (CWE-829)', async () => {
-    const g = fakeGit();
-    const h = fakeGitHub();
-    const result = await runAppLoopBootstrap(
-      runnerDeps(g, h),
-      request({ spec: spec('repo') }),
-    );
-    expect(result).toEqual({ ok: false, kind: 'error' as const, error: expect.stringMatching(/origin|repo-resident/i) });
-    expect(g.calls).toEqual([]);
-    expect(h.calls).toEqual([]);
-  });
-
-  it('honors command-bearing pickup only from the operator-authored resolver branch', async () => {
-    const g = fakeGit();
-    const h = fakeGitHub();
-    const result = await runAppLoopBootstrap(
-      runnerDeps(g, h),
-      request({ spec: spec('app-bundled') }),
-    );
-    expect(result).toEqual({ ok: false, kind: 'error' as const, error: expect.stringMatching(/operator-authored|origin/i) });
-    expect(g.calls).toEqual([]);
-    expect(h.calls).toEqual([]);
   });
 
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
@@ -453,7 +431,7 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
 
     expect(result).toMatchObject({
       ok: true,
-      identity: { pr: 42, branch: 'plan-loop/issue-78', issue: 78 },
+      identity: { kind: 'opened', pr: 42, branch: 'plan-loop/issue-78', issue: 78 },
     });
     expect(conflicts.wiped).toEqual([target()]);
   });
@@ -798,6 +776,7 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
     expect(result).toMatchObject({
       ok: true,
       identity: {
+        kind: 'opened',
         pr: 42,
         branch: 'plan-loop/issue-78',
         issue: 78,
@@ -806,6 +785,7 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
     });
     expect(g.hasBranch('plan-loop/issue-78')).toBe(true);
     expect(written).toEqual({
+      kind: 'opened',
       pr: 42,
       branch: 'plan-loop/issue-78',
       issue: 78,
@@ -981,6 +961,7 @@ describe('runAppLoopBootstrap (§27.10 ST2)', () => {
 
 describe('resolveAppGateRefs — live bootstrap identity routing', () => {
   const identity: AppLoopBootstrap = {
+    kind: 'opened',
     pr: 42,
     branch: 'plan-loop/issue-78',
     issue: 78,
@@ -988,23 +969,93 @@ describe('resolveAppGateRefs — live bootstrap identity routing', () => {
   };
 
   it('supplies the generated PR to the matching ticket gate', () => {
-    expect(resolveAppGateRefs({ ticket: 78 }, identity)).toEqual({ pr: 42, ticket: 78, bootstrap: identity });
+    expect(resolveAppGateRefs({ ticket: 78 }, identity)).toEqual({ pr: 42, ticket: 78, pickup: identity });
   });
 
   it('keeps the accepted issue authoritative over mutable flow refs', () => {
-    expect(resolveAppGateRefs({ ticket: 79 }, identity)).toEqual({ pr: 42, ticket: 78, bootstrap: identity });
+    expect(resolveAppGateRefs({ ticket: 79 }, identity)).toEqual({ pr: 42, ticket: 78, pickup: identity });
   });
 
   it('keeps the accepted bootstrap PR authoritative over mutable flow state', () => {
-    expect(resolveAppGateRefs({ ticket: 78, pr: 99 }, identity)).toEqual({ pr: 42, ticket: 78, bootstrap: identity });
+    expect(resolveAppGateRefs({ ticket: 78, pr: 99 }, identity)).toEqual({ pr: 42, ticket: 78, pickup: identity });
   });
 
   it('carries the accepted identity into the gate side-effect context', () => {
-    expect(resolveAppGateRefs({ ticket: 78 }, identity).bootstrap).toBe(identity);
+    expect(resolveAppGateRefs({ ticket: 78 }, identity).pickup).toBe(identity);
   });
 
   it('reports no identity to the gate when nothing was accepted', () => {
-    expect(resolveAppGateRefs({ ticket: 78 }, null)).toEqual({ pr: null, ticket: 78, bootstrap: null });
+    expect(resolveAppGateRefs({ ticket: 78 }, null)).toEqual({ pr: null, ticket: 78, pickup: null });
+  });
+});
+
+describe('resolvePickupBranch — the §27.10 branch guard follows the gate\'s identity', () => {
+  const accepted: AppLoopBootstrap = { kind: 'opened', pr: 42, branch: 'plan-loop/issue-78', issue: 78, initialStatus: 'planning' };
+  const persisted = { kind: 'complete', bootstrap: { kind: 'opened', pr: 42, branch: 'plan-loop/issue-77', issue: 77 } } as const;
+
+  it('holds the run to the accepted pickup branch even when the flow\'s ticket ref has changed or gone', () => {
+    expect(resolvePickupBranch({ kind: 'none' }, accepted, { ticket: 79, pr: null, startedAt: null })).toEqual({ kind: 'branch', branch: 'plan-loop/issue-78' });
+    expect(resolvePickupBranch(persisted, accepted, { ticket: null, pr: null, startedAt: null })).toEqual({ kind: 'branch', branch: 'plan-loop/issue-78' });
+  });
+
+  it('after a relaunch, holds the run to the persisted pickup branch when it is for the flow\'s ticket', () => {
+    expect(resolvePickupBranch(persisted, null, { ticket: 77, pr: null, startedAt: null })).toEqual({ kind: 'branch', branch: 'plan-loop/issue-77' });
+  });
+
+  it('does not hold a run whose ticket has no completed pickup', () => {
+    expect(resolvePickupBranch(persisted, null, { ticket: 80, pr: null, startedAt: null })).toEqual({ kind: 'none' });
+    expect(resolvePickupBranch({ kind: 'pending' }, null, { ticket: 77, pr: null, startedAt: null })).toEqual({ kind: 'none' });
+    expect(resolvePickupBranch({ kind: 'none' }, null, { ticket: 77, pr: null, startedAt: null })).toEqual({ kind: 'none' });
+  });
+
+  it('fails closed on an invalid record, with or without an accepted pickup', () => {
+    const invalid = { kind: 'invalid', detail: '.agent-terminal/loop/bootstrap.yaml is not valid YAML' } as const;
+    expect(resolvePickupBranch(invalid, null, { ticket: 77, pr: null, startedAt: null })).toEqual({ kind: 'unreadable', detail: invalid.detail });
+    expect(resolvePickupBranch(invalid, accepted, { ticket: 78, pr: null, startedAt: null })).toEqual({ kind: 'unreadable', detail: invalid.detail });
+  });
+
+  it("holds an adopting run to its fix branch, naming the PR and the primary ticket with its repository, before and after a relaunch (#304 AC 5)", () => {
+    const adopted: AdoptedPickup = {
+      kind: 'adopted',
+      pr: 41,
+      host: 'github.com',
+      fixBranch: 'agent-terminal/review-pr-41-1700000000000',
+      startedAt: 1_700_000_000_000,
+      headRef: 'feature/reviewed-change',
+      baseRef: 'main',
+      headRepo: 'contributor/fork',
+      crossRepository: true,
+      tickets: [{ repo: 'owner/repo', number: 176 }],
+      primary: { repo: 'owner/repo', number: 176 },
+      headOid: 'a'.repeat(40),
+      baseOid: 'b'.repeat(40),
+    };
+    const held = { kind: 'fix-branch', branch: adopted.fixBranch, pr: 41, primary: { repo: 'owner/repo', number: 176 } };
+    const record = { kind: 'complete', bootstrap: adopted } as const;
+
+    expect.soft(resolvePickupBranch({ kind: 'none' }, adopted, { ticket: null, pr: 41, startedAt: null })).toEqual(held);
+    expect.soft(resolvePickupBranch(record, null, { ticket: null, pr: 41, startedAt: adopted.startedAt })).toEqual(held);
+    expect.soft(resolvePickupBranch(record, null, { ticket: null, pr: 42, startedAt: adopted.startedAt })).toEqual({ kind: 'none' });
+  });
+
+  it("after a relaunch, does not hold an adopting run to an earlier run's fix branch on the same PR (#304 AC 13)", () => {
+    const earlier: AdoptedPickup = {
+      kind: 'adopted',
+      pr: 41,
+      host: 'github.com',
+      fixBranch: 'agent-terminal/review-pr-41-1700000000000',
+      startedAt: 1_700_000_000_000,
+      headRef: 'feature/reviewed-change',
+      baseRef: 'main',
+      headRepo: 'owner/repo',
+      crossRepository: false,
+      tickets: [{ repo: 'owner/repo', number: 176 }],
+      primary: { repo: 'owner/repo', number: 176 },
+      headOid: 'a'.repeat(40),
+      baseOid: 'b'.repeat(40),
+    };
+
+    expect(resolvePickupBranch({ kind: 'complete', bootstrap: earlier }, null, { ticket: null, pr: 41, startedAt: 1_700_000_099_999 })).toEqual({ kind: 'none' });
   });
 });
 
@@ -1016,13 +1067,31 @@ function job(over: Partial<AppLoopBootstrapJob> = {}): AppLoopBootstrapJob {
     issue: 78,
     entryToken: 1,
     entry: 'chain-advance',
+    slice: 1, // §28.4 D1 — the impl-slice the work turn is for (production always sets it; default here for parity)
     bootstrap: spec(),
     ...over,
   };
 }
 
+// Deferred-skill deps: inert no-ops so a coordinator built for a skill-less job satisfies the widened
+// dep set without exercising the hand-off. Specs that drive the hand-off (deferHarness) override these.
+function deferDepDefaults() {
+  return {
+    inject: vi.fn(),
+    isShellBusy: () => false,
+    emitNotice: vi.fn(),
+    triggerWork: vi.fn(),
+    cancelWork: vi.fn(),
+    armDeferDeadline: (_onLapse: () => void) => () => {},
+    adopt: async (): Promise<never> => {
+      throw new Error('a ticket-run pickup never adopts a pull request');
+    },
+  };
+}
+
 describe('createAppLoopBootstrapCoordinator — async step identity + rollback (ST2 AC4/AC7)', () => {
   const successOwnership = {
+    kind: 'opened' as const,
     base: 'main',
     branch: 'plan-loop/issue-78',
     ownedOid: '1111111111111111111111111111111111111111',
@@ -1031,6 +1100,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
   const success: AppLoopBootstrapResult = {
     ok: true,
     identity: {
+      kind: 'opened',
       pr: 42,
       branch: 'plan-loop/issue-78',
       issue: 78,
@@ -1049,6 +1119,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const finalizeBootstrap = vi.fn(async () => {});
     let current = true;
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => result,
       compensateBootstrap,
       finalizeBootstrap,
@@ -1060,6 +1131,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
     return {
@@ -1068,6 +1140,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       rollbackStep,
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
       acceptBootstrap,
       compensateBootstrap,
@@ -1079,13 +1152,19 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
   it('enters work immediately when the def declares no pickup', () => {
     const x = coordinator(success);
     x.c.enter(job({ bootstrap: null }));
-    expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance');
+    expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1);
+  });
+
+  it('§28.4 D1 — threads the job\'s impl-slice through to the work turn (a loop-back re-entry, not slice 1)', () => {
+    const x = coordinator(success);
+    x.c.enter(job({ bootstrap: null, slice: 3 }));
+    expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 3);
   });
 
   it('enters work after a successful pickup only while the named step is still current', async () => {
     const x = coordinator(success);
     x.c.enter(job());
-    await vi.waitFor(() => expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance'));
+    await vi.waitFor(() => expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1));
     expect(x.rollbackStep).not.toHaveBeenCalled();
     expect(x.finalizeBootstrap).toHaveBeenCalledWith(
       expect.objectContaining({ repoDir: '/repo', entryToken: 1 }),
@@ -1104,6 +1183,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const enterWork = vi.fn(() => 'entered' as const);
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1115,6 +1195,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1141,6 +1222,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     );
     const enterWork = vi.fn(() => 'entered' as const);
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1152,6 +1234,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
@@ -1167,6 +1250,8 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       'plan-loop',
       'plan',
       'chain-advance',
+      false,
+      1,
     );
 
     finishes[1](success);
@@ -1187,6 +1272,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1198,6 +1284,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1219,6 +1306,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     finishes[1]({
       ok: true,
       identity: {
+        kind: 'opened',
         pr: 43,
         branch: 'plan-loop/issue-79',
         issue: 79,
@@ -1234,6 +1322,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     expect(acceptBootstrap).toHaveBeenCalledWith(
       expect.objectContaining({ entryToken: 2, issue: 79 }),
       {
+        kind: 'opened',
         pr: 43,
         branch: 'plan-loop/issue-79',
         issue: 79,
@@ -1254,6 +1343,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const enterWork = vi.fn(() => 'entered' as const);
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1265,6 +1355,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1282,6 +1373,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const enterWork = vi.fn(() => 'entered' as const);
     const run = vi.fn(async () => success);
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1293,13 +1385,14 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
     c.enter(job());
 
     expect(run).not.toHaveBeenCalled();
-    expect(enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance');
+    expect(enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1);
   });
 
   it('treats a pickup-bearing step with no positive ticket identity as an async bootstrap failure', async () => {
@@ -1316,6 +1409,96 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       reason: expect.stringMatching(/ticket|issue/i),
     });
     expect(x.enterWork).not.toHaveBeenCalled();
+  });
+
+  it('reuses an adopted pickup for the same PR without adopting it again', () => {
+    const enterWork = vi.fn(() => 'entered' as const);
+    const adopt = vi.fn(async (): Promise<never> => {
+      throw new Error('the adoption must not run again');
+    });
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      adopt,
+      run: vi.fn(async () => success),
+      compensateBootstrap: vi.fn(async () => {}),
+      finalizeBootstrap: vi.fn(async () => {}),
+      hasBootstrapForJob: (candidate) => candidate.bootstrap !== null && 'adopt' in candidate.bootstrap && candidate.bootstrap.pr === 41,
+      isCurrentJob: () => true,
+      canEnterWork: () => true,
+      acceptBootstrap: vi.fn(),
+      rollbackStep: () => true,
+      enterWork,
+      emitError: vi.fn(),
+      emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
+      audit: vi.fn(),
+    });
+
+    c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: 41 } }));
+
+    expect(adopt).not.toHaveBeenCalled();
+    expect(enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1);
+  });
+
+  it('rolls back an adopt-form step whose flow names no PR, naming the pr input', async () => {
+    const x = coordinator(success);
+    x.c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: null } }));
+    await vi.waitFor(() => expect(x.rollbackStep).toHaveBeenCalledWith(expect.objectContaining({ repoDir: '/repo', stepId: 'plan', entryToken: 1 })));
+    expect(x.emitError).toHaveBeenCalledWith({ repoDir: '/repo', stepId: 'plan', reason: expect.stringMatching(/\bpr input\b/) });
+    expect(x.enterWork).not.toHaveBeenCalled();
+  });
+
+  it('tells the operator a stale adoption removed its fix branch, never a draft PR', async () => {
+    const emitError = vi.fn();
+    const compensateBootstrap = vi.fn(async () => {});
+    let current = true;
+    const ownership = { kind: 'adopted' as const, fixBranch: 'agent-terminal/review-pr-41-1700000000000', headOid: 'a'.repeat(40) };
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      adopt: async () => {
+        current = false;
+        return {
+          ok: true,
+          identity: {
+            kind: 'adopted',
+            pr: 41,
+            host: 'github.com',
+            fixBranch: ownership.fixBranch,
+            startedAt: 1_700_000_000_000,
+            headRef: 'feature/reviewed-change',
+            baseRef: 'main',
+            headRepo: 'owner/repo',
+            crossRepository: false,
+            tickets: [{ repo: 'owner/repo', number: 176 }],
+            primary: { repo: 'owner/repo', number: 176 },
+            headOid: ownership.headOid,
+            baseOid: 'b'.repeat(40),
+          },
+          ownership,
+        };
+      },
+      run: vi.fn(async () => success),
+      compensateBootstrap,
+      finalizeBootstrap: vi.fn(async () => {}),
+      hasBootstrapForJob: () => false,
+      isCurrentJob: () => current,
+      canEnterWork: () => true,
+      acceptBootstrap: vi.fn(),
+      rollbackStep: () => true,
+      enterWork: vi.fn(() => 'entered' as const),
+      emitError,
+      emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
+      audit: vi.fn(),
+    });
+
+    c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: 41 } }));
+
+    await vi.waitFor(() => expect(emitError).toHaveBeenCalled());
+    expect(compensateBootstrap).toHaveBeenCalledWith(expect.anything(), ownership);
+    const reason = String((emitError.mock.calls[0]?.[0] as { reason: string }).reason);
+    expect.soft(reason).toContain(ownership.fixBranch);
+    expect.soft(reason).not.toMatch(/draft PR/i);
   });
 
   it('compensates a stale success instead of entering work against a different step', async () => {
@@ -1350,6 +1533,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const acceptBootstrap = vi.fn();
     const emitError = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap,
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1365,6 +1549,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork,
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
@@ -1393,6 +1578,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const run = vi.fn(async () => success);
     const rollbackStep = vi.fn(() => true);
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1404,6 +1590,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'busy' as const),
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
@@ -1421,6 +1608,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1434,6 +1622,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1456,6 +1645,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1469,6 +1659,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1503,6 +1694,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const rollbackStep = vi.fn(() => true);
     const acceptBootstrap = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => success,
       compensateBootstrap,
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1514,6 +1706,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: () => 'busy',
       emitError: vi.fn(),
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
@@ -1543,6 +1736,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => success,
       compensateBootstrap,
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1554,6 +1748,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: () => 'busy',
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1574,6 +1769,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => success,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1587,6 +1783,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       },
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1634,6 +1831,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => ({ ok: false, kind: 'error' as const, error: 'draft PR creation failed' }),
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1647,6 +1845,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1664,7 +1863,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       ['/repo', 'failure', 'plan', 'draft PR creation failed'],
       [
         '/repo',
-        'rollback',
+        'rollback-failed',
         'plan',
         'draft PR creation failed; could not roll back step plan: ENOSPC while persisting rollback',
       ],
@@ -1711,6 +1910,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const audit = vi.fn();
     const finalizeBootstrap = vi.fn(async () => {});
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => success,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap,
@@ -1724,6 +1924,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1749,6 +1950,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const rollbackStep = vi.fn(() => true);
     const emitError = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => Promise.reject('runner exploded'),
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1760,6 +1962,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit: vi.fn(),
     });
 
@@ -1781,6 +1984,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
     const emitError = vi.fn();
     const audit = vi.fn();
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run: async () => ({ ok: false, kind: 'error' as const, error: 'late failure' }),
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1792,6 +1996,7 @@ describe('createAppLoopBootstrapCoordinator — async step identity + rollback (
       enterWork: vi.fn(() => 'entered' as const),
       emitError,
       emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
       audit,
     });
 
@@ -1806,12 +2011,14 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
   const success: AppLoopBootstrapResult = {
     ok: true,
     identity: {
+      kind: 'opened',
       pr: 42,
       branch: 'plan-loop/issue-78',
       issue: 78,
       initialStatus: 'planning',
     },
     ownership: {
+      kind: 'opened' as const,
       base: 'main',
       branch: 'plan-loop/issue-78',
       ownedOid: '1'.repeat(40),
@@ -1829,6 +2036,7 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
     const audit = vi.fn();
     let current = true;
     const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
       run,
       compensateBootstrap: vi.fn(async () => {}),
       finalizeBootstrap: vi.fn(async () => {}),
@@ -1840,6 +2048,7 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
       enterWork,
       emitError,
       emitConflict,
+      emitTicketChoice: vi.fn(),
       audit,
     });
     return {
@@ -1883,6 +2092,36 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it('a declined wipe whose rollback succeeds is audited as rolled back, never as a failed rollback (§25)', async () => {
+    const run = vi.fn(async () => ({ ok: false as const, kind: 'conflict' as const, conflict: target() }));
+    const x = conflictCoordinator(run);
+    x.c.enter(job());
+    await vi.waitFor(() => expect(x.emitConflict).toHaveBeenCalledTimes(1));
+
+    x.c.resolve('/repo', 'plan', false, target());
+
+    expect(x.audit).toHaveBeenCalledWith('/repo', 'rollback', 'plan', 'operator declined branch wipe');
+    expect(x.audit.mock.calls.map((call) => call[1])).not.toContain('rollback-failed');
+    expect(x.emitError).not.toHaveBeenCalled();
+  });
+
+  it('a declined wipe whose rollback throws is audited as a failed rollback, never as rolled back, and surfaced (§25)', async () => {
+    const run = vi.fn(async () => ({ ok: false as const, kind: 'conflict' as const, conflict: target() }));
+    const x = conflictCoordinator(run);
+    x.rollbackStep.mockImplementation(() => {
+      throw new Error('the run record could not be removed: EACCES');
+    });
+    x.c.enter(job());
+    await vi.waitFor(() => expect(x.emitConflict).toHaveBeenCalledTimes(1));
+
+    x.c.resolve('/repo', 'plan', false, target());
+
+    const reason = 'could not roll back step plan after a declined wipe: the run record could not be removed: EACCES';
+    expect(x.audit).toHaveBeenCalledWith('/repo', 'rollback-failed', 'plan', reason);
+    expect(x.audit.mock.calls.map((call) => call[1])).not.toContain('rollback');
+    expect(x.emitError).toHaveBeenCalledWith({ repoDir: '/repo', stepId: 'plan', reason });
+  });
+
   it('confirming re-runs the same job with the exact named wipe target', async () => {
     const run = vi
       .fn()
@@ -1900,7 +2139,7 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
       expect.objectContaining({ confirmedWipe: target() }),
     ]);
     await vi.waitFor(() =>
-      expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance'),
+      expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1),
     );
   });
 
@@ -1970,5 +2209,257 @@ describe('createAppLoopBootstrapCoordinator — confirm-first wipe (§27.10)', (
 
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
     expect(run.mock.calls[1][0]).toBe('/other');
+  });
+});
+
+describe('createAppLoopBootstrapCoordinator — deferred skill hand-off (AC10)', () => {
+  const successOwnership = {
+    kind: 'opened' as const,
+    base: 'main',
+    branch: 'plan-loop/issue-78',
+    ownedOid: '2'.repeat(40),
+    pr: { kind: 'known' as const, number: 42 },
+  };
+  const success: AppLoopBootstrapResult = {
+    ok: true,
+    identity: { kind: 'opened', pr: 42, branch: 'plan-loop/issue-78', issue: 78, initialStatus: 'planning' },
+    ownership: successOwnership,
+  };
+
+  function deferHarness(over: { busy?: boolean } = {}) {
+    const injected: string[] = [];
+    let injectOnComplete: (() => void) | null = null;
+    let deadlineOnLapse: (() => void) | null = null;
+    const cancelDeadline = vi.fn();
+    const enterWork = vi.fn(() => 'entered' as const);
+    const rollbackStep = vi.fn(() => true);
+    const emitError = vi.fn();
+    const emitNotice = vi.fn();
+    const triggerWork = vi.fn();
+    const cancelWork = vi.fn();
+    const audit = vi.fn();
+    const acceptBootstrap = vi.fn();
+    const finalizeBootstrap = vi.fn(async () => {});
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      run: async () => success,
+      compensateBootstrap: vi.fn(async () => {}),
+      finalizeBootstrap,
+      hasBootstrapForJob: () => false,
+      isCurrentJob: () => true,
+      canEnterWork: () => true,
+      acceptBootstrap,
+      rollbackStep,
+      enterWork,
+      emitError,
+      emitConflict: vi.fn(),
+      emitTicketChoice: vi.fn(),
+      audit,
+      inject: (text: string, onComplete: () => void) => {
+        injected.push(text);
+        injectOnComplete = onComplete;
+      },
+      isShellBusy: () => over.busy === true,
+      emitNotice,
+      triggerWork,
+      cancelWork,
+      armDeferDeadline: (onLapse: () => void) => {
+        deadlineOnLapse = onLapse;
+        return cancelDeadline;
+      },
+    });
+    return {
+      c,
+      injected,
+      enterWork,
+      rollbackStep,
+      emitError,
+      emitNotice,
+      triggerWork,
+      cancelWork,
+      cancelDeadline,
+      acceptBootstrap,
+      fireInjectComplete: () => injectOnComplete?.(),
+      fireDeadline: () => deadlineOnLapse?.(),
+    };
+  }
+
+  it('injects the step skill after work entry and defers the turn until the injection completes', async () => {
+    const x = deferHarness();
+    x.c.enter(job({ skill: '/plan' }));
+    await vi.waitFor(() => expect(x.injected).toEqual(['/plan']));
+    // The engine is told to accept-without-request so the skill lands ahead of the boundary (AC10).
+    expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', true, 1);
+    // The turn is NOT requested until the injection's own completion signal arrives.
+    expect(x.triggerWork).not.toHaveBeenCalled();
+    x.fireInjectComplete();
+    expect(x.triggerWork).toHaveBeenCalledTimes(1);
+    expect(x.cancelDeadline).toHaveBeenCalled();
+  });
+
+  it('refuses the skill over a busy shell, still starts the turn, and surfaces BUSY_NOTICE (§19.3)', async () => {
+    const x = deferHarness({ busy: true });
+    x.c.enter(job({ skill: '/plan' }));
+    await vi.waitFor(() =>
+      expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1),
+    );
+    expect(x.injected).toEqual([]);
+    expect(x.emitNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ repoDir: '/repo', stepId: 'plan', notice: BUSY_NOTICE }),
+    );
+    expect(x.triggerWork).not.toHaveBeenCalled();
+  });
+
+  it('reverts the step when the deferral deadline lapses with no completion signal (CWE-755)', async () => {
+    const x = deferHarness();
+    x.c.enter(job({ skill: '/plan' }));
+    await vi.waitFor(() => expect(x.injected).toEqual(['/plan']));
+    x.fireDeadline();
+    expect(x.cancelWork).toHaveBeenCalledTimes(1);
+    expect(x.rollbackStep).toHaveBeenCalled();
+    expect(x.emitError).toHaveBeenCalled();
+    expect(x.triggerWork).not.toHaveBeenCalled();
+  });
+
+  it('fires the turn exactly once — a deadline that lapses after completion is a no-op', async () => {
+    const x = deferHarness();
+    x.c.enter(job({ skill: '/plan' }));
+    await vi.waitFor(() => expect(x.injected).toEqual(['/plan']));
+    x.fireInjectComplete();
+    x.fireDeadline();
+    expect(x.triggerWork).toHaveBeenCalledTimes(1);
+    expect(x.cancelWork).not.toHaveBeenCalled();
+    expect(x.rollbackStep).not.toHaveBeenCalled();
+  });
+
+  it('neither injects nor defers when the pickup def carries no skill (AC2 fast start)', async () => {
+    const x = deferHarness();
+    x.c.enter(job());
+    await vi.waitFor(() =>
+      expect(x.enterWork).toHaveBeenCalledWith('/repo', 'plan-loop', 'plan', 'chain-advance', false, 1),
+    );
+    expect(x.injected).toEqual([]);
+    expect(x.emitNotice).not.toHaveBeenCalled();
+    expect(x.triggerWork).not.toHaveBeenCalled();
+  });
+});
+
+describe('createAppLoopBootstrapCoordinator — the ticket choice of an adopting step (#304 AC 4)', () => {
+  it('refuses an answer once the step is no longer current, adopting nothing and rolling nothing back', async () => {
+    let current = true;
+    const emitTicketChoice = vi.fn();
+    const adopt = vi.fn(async () => ({ ok: false as const, kind: 'choose-ticket' as const, pr: 41, tickets: [{ repo: 'owner/repo', number: 176 }, { repo: 'contributor/fork', number: 177 }] }));
+    const rollbackStep = vi.fn(() => true);
+    const audit = vi.fn();
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      adopt,
+      run: vi.fn(async (): Promise<never> => {
+        throw new Error('an adopting step never runs a ticket pickup');
+      }),
+      compensateBootstrap: vi.fn(async () => {}),
+      finalizeBootstrap: vi.fn(async () => {}),
+      hasBootstrapForJob: () => false,
+      isCurrentJob: () => current,
+      canEnterWork: () => true,
+      acceptBootstrap: vi.fn(),
+      rollbackStep,
+      enterWork: vi.fn(() => 'entered' as const),
+      emitError: vi.fn(),
+      emitConflict: vi.fn(),
+      emitTicketChoice,
+      audit,
+    });
+
+    c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: 41 } }));
+    await vi.waitFor(() => expect(emitTicketChoice).toHaveBeenCalledTimes(1));
+    const { choiceId } = emitTicketChoice.mock.calls[0]?.[0] as { choiceId: string };
+    current = false;
+
+    expect.soft(c.resolveTicket('/repo', 'plan', choiceId, { kind: 'ticket', ticket: { repo: 'contributor/fork', number: 177 } })).toMatchObject({ ok: false });
+    expect.soft(adopt).toHaveBeenCalledTimes(1);
+    expect.soft(rollbackStep).not.toHaveBeenCalled();
+    expect.soft(audit).toHaveBeenCalledWith('/repo', 'stale', 'plan');
+    expect.soft(audit.mock.calls.filter((call) => call[1] === 'rollback' || call[1] === 'rollback-failed')).toEqual([]);
+  });
+
+  it('Cancel rolls the step back and records the cancelled ticket choice, without an error', async () => {
+    const emitTicketChoice = vi.fn();
+    const emitError = vi.fn();
+    const audit = vi.fn();
+    const adopt = vi.fn(async () => ({ ok: false as const, kind: 'choose-ticket' as const, pr: 41, tickets: [{ repo: 'owner/repo', number: 176 }, { repo: 'contributor/fork', number: 177 }] }));
+    const rollbackStep = vi.fn(() => true);
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      adopt,
+      run: vi.fn(async (): Promise<never> => {
+        throw new Error('an adopting step never runs a ticket pickup');
+      }),
+      compensateBootstrap: vi.fn(async () => {}),
+      finalizeBootstrap: vi.fn(async () => {}),
+      hasBootstrapForJob: () => false,
+      isCurrentJob: () => true,
+      canEnterWork: () => true,
+      acceptBootstrap: vi.fn(),
+      rollbackStep,
+      enterWork: vi.fn(() => 'entered' as const),
+      emitError,
+      emitConflict: vi.fn(),
+      emitTicketChoice,
+      audit,
+    });
+
+    c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: 41 } }));
+    await vi.waitFor(() => expect(emitTicketChoice).toHaveBeenCalledTimes(1));
+    const { choiceId } = emitTicketChoice.mock.calls[0]?.[0] as { choiceId: string };
+
+    expect.soft(c.resolveTicket('/repo', 'plan', choiceId, { kind: 'cancel' })).toEqual({ ok: true });
+    expect.soft(adopt).toHaveBeenCalledTimes(1);
+    expect.soft(rollbackStep).toHaveBeenCalledTimes(1);
+    expect.soft(audit).toHaveBeenCalledWith('/repo', 'rollback', 'plan', 'operator cancelled the ticket choice');
+    expect.soft(audit.mock.calls.filter((call) => call[1] === 'rollback-failed' || call[1] === 'stale')).toEqual([]);
+    expect.soft(emitError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a pick', { kind: 'ticket' as const, ticket: { repo: 'contributor/fork', number: 177 } }],
+    ['Cancel', { kind: 'cancel' as const }],
+  ])('rolls the step back with the reason when %s answers a step whose currency cannot be checked', async (_answer, answer) => {
+    let check: () => boolean = () => true;
+    const emitTicketChoice = vi.fn();
+    const emitError = vi.fn();
+    const adopt = vi.fn(async () => ({ ok: false as const, kind: 'choose-ticket' as const, pr: 41, tickets: [{ repo: 'owner/repo', number: 176 }, { repo: 'contributor/fork', number: 177 }] }));
+    const rollbackStep = vi.fn(() => true);
+    const c = createAppLoopBootstrapCoordinator({
+      ...deferDepDefaults(),
+      adopt,
+      run: vi.fn(async (): Promise<never> => {
+        throw new Error('an adopting step never runs a ticket pickup');
+      }),
+      compensateBootstrap: vi.fn(async () => {}),
+      finalizeBootstrap: vi.fn(async () => {}),
+      hasBootstrapForJob: () => false,
+      isCurrentJob: () => check(),
+      canEnterWork: () => true,
+      acceptBootstrap: vi.fn(),
+      rollbackStep,
+      enterWork: vi.fn(() => 'entered' as const),
+      emitError,
+      emitConflict: vi.fn(),
+      emitTicketChoice,
+      audit: vi.fn(),
+    });
+
+    c.enter(job({ issue: null, bootstrap: { adopt: 'pr', pr: 41 } }));
+    await vi.waitFor(() => expect(emitTicketChoice).toHaveBeenCalledTimes(1));
+    const { choiceId } = emitTicketChoice.mock.calls[0]?.[0] as { choiceId: string };
+    check = () => {
+      throw new Error('the flow state could not be read');
+    };
+
+    expect.soft(c.resolveTicket('/repo', 'plan', choiceId, answer)).toEqual({ ok: true });
+    expect.soft(adopt).toHaveBeenCalledTimes(1);
+    expect.soft(rollbackStep).toHaveBeenCalledTimes(1);
+    expect.soft(emitError).toHaveBeenCalledWith(expect.objectContaining({ reason: expect.stringContaining('the flow state could not be read') }));
   });
 });

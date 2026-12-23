@@ -1,18 +1,13 @@
 // The session-JSONL layout is Claude Code's PRIVATE format — an external dependency the app does not
 // control (§27.11).
 
-import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { addTokens, sortedTotals, type ModelTokens } from '../shared/pricing';
+import { type ModelTokens } from '../shared/pricing';
 import { logFilesInWindow } from './sessionLogFiles';
 import { createLogStream } from './sessionLogStream';
-import { createRunTotals, parseTurnLine } from './sessionLogRecords';
+import { createRunTotals } from './sessionLogRecords';
 import { userConfigRootFrom } from './userConfig';
-
-/** Encode a repo path into Claude Code's project-dir name: every non-alphanumeric → `-`. */
-export function encodeProjectDir(repoPath: string): string {
-  return repoPath.replace(/[^A-Za-z0-9]/g, '-');
-}
+import { encodeProjectDir } from './agentUsage/logRoots';
 
 /** The directory the repo's session JSONL logs live in. `APP_SESSION_LOG_ROOT` overrides it with an EXACT
  *  directory (the test seam, where the fake-agent writes its fixtures); otherwise it hangs off the same
@@ -24,61 +19,6 @@ export function sessionLogDir(repoPath: string, env: NodeJS.ProcessEnv, home: st
   if (override && override.length > 0) return path.isAbsolute(override) ? override : null;
   const root = userConfigRootFrom(env, home);
   return root === null ? null : path.join(root, 'projects', encodeProjectDir(repoPath));
-}
-
-/** Every `*.jsonl` under `dir`, recursively — the main session's per-`/clear` segments at the top level plus
- *  the reviewer-subagent logs under `<session-uuid>/subagents/`. An unreadable directory yields none. */
-function jsonlFiles(dir: string): string[] {
-  let entries: import('node:fs').Dirent[];
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const e of entries) {
-    const full = path.join(dir, e.name);
-    if (e.isDirectory()) out.push(...jsonlFiles(full));
-    else if (e.name.endsWith('.jsonl')) out.push(full);
-  }
-  return out;
-}
-
-/** Sum per-model token totals from the session logs under `logDir` — the main session's per-`/clear` segments
- *  plus the reviewer-subagent logs (§26.10). Sorted by model for a stable result.
- *
- *  `since` (epoch ms) bounds the sweep to turns at or after that instant — the flow's start, so the readout is
- *  THIS run's cost and not the repo's lifetime spend, whose sessions share the same project dir. A turn whose
- *  timestamp is missing or unparseable cannot be placed in the run and is excluded once a bound is given.
- *
- *  A turn is counted ONCE per `message.id`+`requestId`: Claude Code writes one record per content block of an
- *  assistant message and repeats that message's whole usage on each, and the API bills it once.
- *
- *  Never throws: a refused root (`null`), an absent dir, an unreadable file, or an unparseable line is
- *  skipped — cost is display-only and must never abort the loop. */
-export function readSessionTokens(logDir: string | null, since?: number): ModelTokens[] {
-  if (logDir === null) return [];
-  const byModel = new Map<string, ModelTokens>();
-  const counted = new Set<string>();
-  for (const file of jsonlFiles(logDir)) {
-    let text: string;
-    try {
-      text = readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
-    for (const line of text.split('\n')) {
-      const turn = parseTurnLine(line);
-      if (!turn) continue;
-      if (since !== undefined && !(turn.at >= since)) continue;
-      if (turn.id !== null) {
-        if (counted.has(turn.id)) continue;
-        counted.add(turn.id);
-      }
-      addTokens(byModel, turn);
-    }
-  }
-  return sortedTotals(byModel);
 }
 
 export interface SessionSweepOptions {

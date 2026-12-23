@@ -1,6 +1,6 @@
 // electron-builder and BrowserWindow reject SVG icons, so build/icon.svg is rasterized to the PNG
 // they consume.
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -25,19 +25,20 @@ export function generateIcon({ svgPath, pngPath, hashPath, render }) {
   return { regenerated: true, fingerprint: fp };
 }
 
-// TODO(dylan): the committed build/icon.png is guarded only for PNG validity + 1024² dimensions and a
-// matching build/icon.svg.sha256, not byte-equality to the rasterized build/icon.svg (resvg output is
-// not deterministic across versions/platforms); the real @resvg render below runs only at
-// `pnpm run package`, so CI never exercises it — recorded gap.
+// untestable in CI: the @resvg render below runs only at package, and build/icon.png is guarded by hash +
+// dimensions, not byte-equality to the render (resvg output is non-deterministic) — §12 gap tracked in #153.
 const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
   const { Resvg } = await import('@resvg/resvg-js');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const result = generateIcon({
-    svgPath: path.join(root, 'build', 'icon.svg'),
-    pngPath: path.join(root, 'build', 'icon.png'),
-    hashPath: path.join(root, 'build', 'icon.svg.sha256'),
-    render: (svg) => new Resvg(svg, { fitTo: { mode: 'width', value: ICON_SIZE } }).render().asPng(),
-  });
-  console.log(result.regenerated ? 'gen-icon: wrote build/icon.png' : 'gen-icon: build/icon.svg unchanged, skipped');
+  const names = readdirSync(path.join(root, 'build')).filter(file => file.endsWith('.svg')).map(file => file.slice(0, -'.svg'.length));
+  for (const name of names) {
+    const result = generateIcon({
+      svgPath: path.join(root, 'build', `${name}.svg`),
+      pngPath: path.join(root, 'build', `${name}.png`),
+      hashPath: path.join(root, 'build', `${name}.svg.sha256`),
+      render: (svg) => new Resvg(svg, { fitTo: { mode: 'width', value: ICON_SIZE } }).render().asPng(),
+    });
+    console.log(result.regenerated ? `gen-icon: wrote build/${name}.png` : `gen-icon: build/${name}.svg unchanged, skipped`);
+  }
 }

@@ -28,7 +28,7 @@ async function stampOf(file: string): Promise<LogStamp | null> {
 
 /** Every `*.jsonl` under `dir` a run whose window opens at `since` could have been written to — the main
  *  session's per-`/clear` segments plus the reviewer-subagent logs under `<session-uuid>/subagents/`
- *  (§26.10). A log whose last write predates the window is skipped before it is opened; an append bumps
+ *  (§27.11). A log whose last write predates the window is skipped before it is opened; an append bumps
  *  the mtime, so a log that predates the window but grew inside it is still admitted. An absent directory
  *  yields nothing and an unreadable one THROWS (`dirEntries`), because a caller that read the second as
  *  the first would price the tree at a confident $0.00. Walks without occupying the main thread (AC 7). */

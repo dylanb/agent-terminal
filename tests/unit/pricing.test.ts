@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { PRICING, priceTokens, formatCost, addTokens, sortedTotals, type ModelTokens } from '../../src/shared/pricing';
 
-// §26.10 — the cost meter prices per-model token totals against a checked-in table and formats the readout.
+// §27.11 — the cost meter prices per-model token totals against a checked-in table and formats the readout.
 // An id absent from the table contributes ZERO dollars and is surfaced as `unknown` — the meter never NaN.
-describe('token pricing (§26.10)', () => {
+describe('token pricing (§27.11)', () => {
   const priced = Object.keys(PRICING)[0]; // any table id, so the test does not pin exact prices
 
   it('prices a known model from the table (input/cache/output summed, per-million)', () => {
@@ -82,14 +82,7 @@ describe('token pricing (§26.10)', () => {
     }
   });
 
-  // `CostResult` documents `usd` as always finite so the readout never renders `$NaN` and never blocks,
-  // but the counts come from Claude Code's private log format and reach the multiply unchecked on §26's
-  // path. `1e308 * 15` overflows BEFORE the divide, and one overflow to +Infinity beside one to -Infinity
-  // is NaN — a figure that then reaches the strip, the §25 record and the persisted state.yaml, where it
-  // reads back as `.nan`. A guard on the ACCUMULATED total buys that finiteness by discarding every
-  // correctly-priced dollar beside the overflowing term, which turns a loud wrong number into a silent
-  // `$0.00` — character-for-character what a genuinely-zero run reports. Each model's own contribution is
-  // therefore checked before it joins the sum (CWE-20, CWE-682, CWE-755, OWASP ASVS V5.1.4).
+  // A single model overflowing must never erase the priced dollars from other models.
   it('drops only the model whose own contribution is unpriceable, keeping the dollars beside it', () => {
     const unpriceable: ModelTokens[] = [
       { model: 'claude-opus-4-8', input: -1e308, cacheCreate: 1e308, cacheRead: 0, output: 1 },
@@ -140,9 +133,6 @@ describe('token pricing (§26.10)', () => {
   });
 });
 
-// The fold from per-turn tokens to per-model totals runs on both engines' paths — §26's whole-file
-// aggregate and §27's live per-turn banking. It belongs to the module that owns what a token total IS, so
-// a newly billed token category is a compile error at one site rather than a silent under-count at another.
 describe('folding per-turn tokens into per-model totals', () => {
   const zero = (model: string): ModelTokens => ({ model, input: 0, cacheCreate: 0, cacheRead: 0, output: 0 });
 
@@ -182,7 +172,7 @@ describe('folding per-turn tokens into per-model totals', () => {
   });
 });
 
-describe('cost readout formatting (§26.10 — never NaN)', () => {
+describe('cost readout formatting (§27.11 — never NaN)', () => {
   it('a fully-priced result reads $X.XX', () => {
     expect(formatCost({ usd: 0.42, unpricedModels: [] })).toBe('$0.42');
     expect(formatCost({ usd: 0, unpricedModels: [] })).toBe('$0.00');

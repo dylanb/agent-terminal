@@ -16,7 +16,7 @@ export interface SpawnConfig {
   };
 }
 
-/** Resolve a shell path: `APP_SHELL`, else `$SHELL`, else `loginShell`, else `bash` (§5, v2.79).
+/** Resolve a shell path: `APP_SHELL`, else `$SHELL`, else `loginShell`, else `bash` (§5).
  *  `loginShell` is an optional caller-supplied fallback, NOT always consulted: the session-spawn
  *  callers omit it (a no-`$SHELL` GUI session falls through to `bash`), while the installer passes
  *  the passwd-db login shell so a no-`$SHELL` GUI launch edits the profile that shell actually
@@ -28,6 +28,10 @@ export function resolveShellPath(env: NodeJS.ProcessEnv, loginShell?: string): s
 /** True when the shell is bash (the only shell whose OSC-133 hooks we install, §15.5). */
 function isBashShell(shellPath: string): boolean {
   return /(^|\/)bash$/.test(shellPath);
+}
+
+export function terminalShellArgs(platform: NodeJS.Platform): string[] {
+  return platform === 'darwin' ? ['-l'] : [];
 }
 
 export function buildSpawnConfig(input: {
@@ -61,8 +65,7 @@ export function buildSpawnConfig(input: {
 
   return {
     shellPath,
-    // Login shell on macOS (native terminals' convention), plain interactive on Linux (§5).
-    shellArgs: platform === 'darwin' ? ['-l'] : [],
+    shellArgs: terminalShellArgs(platform),
     options: {
       name: 'xterm-256color',
       cols: 80,
@@ -91,7 +94,7 @@ export function mergePaths(currentPath: string, probedPath: string): string {
   return merged.join(':');
 }
 
-/** The Linux GUI-launch PATH probe command (§5, v2.82), or undefined off Linux (macOS recovers
+/** The Linux GUI-launch PATH probe command (§5), or undefined off Linux (macOS recovers
  *  PATH via the `-l` login shell). Targets the resolved session shell so the probed PATH matches
  *  the shell the session runs. */
 export function probeShellCommand(
@@ -125,11 +128,12 @@ export function probeLoginPath(): Promise<string | undefined> {
 export async function spawnAgentShell(opts: {
   integrationScriptPath?: string;
   cwd: string;
+  env?: NodeJS.ProcessEnv;
 }): Promise<pty.IPty> {
   const probedPath = await probeLoginPath();
   const cfg = buildSpawnConfig({
     platform: process.platform,
-    env: process.env,
+    env: opts.env ?? process.env,
     cwd: opts.cwd,
     probedPath,
     integrationScriptPath: opts.integrationScriptPath,

@@ -10,8 +10,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { encodeProjectDir, sessionLogDir, readSessionTokens, openSessionSweep, type SessionSweep } from '../../src/main/sessionLogSweep';
-import { priceTokens, type ModelTokens } from '../../src/shared/pricing';
+import { encodeProjectDir } from '../../src/main/agentUsage/logRoots';
+import { sessionLogDir, openSessionSweep, type SessionSweep } from '../../src/main/sessionLogSweep';
+import { type ModelTokens } from '../../src/shared/pricing';
 import { ticksDuring } from '../helpers/eventLoop';
 import { logBytes, turnLine } from '../helpers/sessionLogFixtures';
 
@@ -303,8 +304,6 @@ describe("the §27 sweep's memory across drains", () => {
   });
 });
 
-// The §27 sweep, its log-root resolver and its project-dir encoder have ONE owner that the N8 sweep keeps,
-// so deleting §26 whole cannot take §27's log-root resolution or its environment override with it.
 describe('the §27-owned log-root resolution', () => {
   it("encodes a repo path into Claude Code's project-dir name", () => {
     expect(encodeProjectDir('/Users/x/src/agent-terminal.one')).toBe('-Users-x-src-agent-terminal-one');
@@ -329,73 +328,5 @@ describe('the §27-owned log-root resolution', () => {
     expect(sessionLogDir('/repo/foo', { CLAUDE_CONFIG_DIR: '/cfg' } as NodeJS.ProcessEnv, '/home/me')).toBe(
       join('/cfg', 'projects', '-repo-foo'),
     );
-  });
-});
-
-// AC 10 — the aggregate entry point §26 calls synchronously keeps its behaviour, including the one the §27
-// sweep deliberately differs on: with no lower bound every turn counts, timestamped or not.
-describe('the aggregate entry point §26 still calls', () => {
-  let dir: string;
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'sweep-aggregate-'));
-  });
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('counts an un-timestamped turn when no lower bound is given', () => {
-    writeFileSync(
-      join(dir, 'session.jsonl'),
-      [turnLine({ ts: '2026-07-01T00:00:00.000Z', input: 5000 }), turnLine({ ts: 'nonsense', input: 7 })].join('\n'),
-    );
-    expect(readSessionTokens(dir)[0].input).toBe(5007);
-  });
-
-  it("opens a log whose mtime predates the bound — the pre-filter is the sweep's, not the aggregate's", () => {
-    const stale = join(dir, 'stale.jsonl');
-    writeFileSync(stale, turnLine({ ts: '2026-07-09T12:00:05.000Z', input: 11 }));
-    const before = (FLOOR - 60_000) / 1000;
-    utimesSync(stale, before, before);
-    expect(readSessionTokens(dir, FLOOR)[0].input).toBe(11);
-  });
-
-  it('reports an unreadable log root as no tokens, exactly as it does today', () => {
-    const notADir = join(dir, 'regular-file');
-    writeFileSync(notADir, 'this is not a directory');
-    expect(readSessionTokens(notADir)).toEqual([]);
-  });
-
-  // AC 10 — every §27 admission rule sits on the §27 fold, so the decoder both engines share is
-  // `origin/main`'s byte for byte. Each of the three below is a §26-observable value the sweep's own
-  // window bounds and the aggregate deliberately does not.
-  it('reports a model id exactly as the log stamps it, however long', () => {
-    const long = `claude-${'x'.repeat(500)}`;
-    writeFileSync(join(dir, 'session.jsonl'), turnLine({ ts: '2026-07-09T12:00:01.000Z', model: long, input: 12 }));
-    expect(readSessionTokens(dir)).toEqual([{ model: long, input: 12, cacheCreate: 0, cacheRead: 0, output: 0 }]);
-  });
-
-  it('reports an out-of-range usage count exactly as it reads it', () => {
-    writeFileSync(join(dir, 'session.jsonl'), turnLine({ ts: '2026-07-09T12:00:01.000Z', input: -5, output: 1e308 }));
-    expect(readSessionTokens(dir)).toEqual([
-      { model: 'claude-sonnet-5', input: -5, cacheCreate: 0, cacheRead: 0, output: 1e308 },
-    ]);
-  });
-
-  // The regression the §27 identity cap introduced when it sat on the shared decoder: a rejected identity
-  // reads as an ABSENT one here, and an absent identity skips the dedup block entirely — so a resumed
-  // session's replayed turn was counted once per file it appeared in, doubling the run's §26 dollars.
-  it('counts a replayed turn once however long its billing identity is', () => {
-    const long = 'x'.repeat(254);
-    const replay = turnLine({ ts: '2026-07-09T12:00:01.000Z', msgId: long, reqId: long, input: 1000 });
-    writeFileSync(join(dir, 'session.jsonl'), replay);
-    writeFileSync(join(dir, 'resumed.jsonl'), replay);
-    expect(readSessionTokens(dir)[0].input).toBe(1000);
-  });
-
-  // AC 4 / AC 10 — §26's aggregate leaves an out-of-range count unclamped, so the finiteness guard that
-  // keeps `usd` priceable belongs to pricing and must not zero the correctly-priced dollars beside it.
-  it('prices an out-of-range §26 total as an unpriced gap rather than as a confident $0.00', () => {
-    writeFileSync(join(dir, 'session.jsonl'), turnLine({ ts: '2026-07-09T12:00:01.000Z', input: -5, output: 1e308 }));
-    expect(priceTokens(readSessionTokens(dir))).toEqual({ usd: 0, unpricedModels: ['claude-sonnet-5'] });
   });
 });

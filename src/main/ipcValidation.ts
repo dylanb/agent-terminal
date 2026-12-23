@@ -3,32 +3,47 @@
 
 import path from 'node:path';
 import { githubHttpsHref } from '../shared/githubUrl';
-import { isAppBootstrapConflictTarget } from '../shared/appBootstrap';
+import { isAppBootstrapConflictTarget, isTicketRef } from '../shared/appBootstrap';
 import { TITLE_MAX } from '../shared/statusBar';
+import { isSafeCatalogId, MAX_CATALOG_ID_LENGTH } from '../shared/pathSegment';
+import { MAX_ECHOED_REASON_LENGTH } from '../shared/controlChars';
+import { RUN_IDENTITY_KEYS } from '../shared/runIdentity';
 import {
   APP_ROUTE_OUT_ACTIONS,
   GATE_DECISION_OPTIONS,
   INSTALL_DESTINATION_IDS,
+  isTheme,
   SESSION_ID,
   type FlowAppRouteOutMsg,
   type FlowAppGateDecisionMsg,
   type FlowAppRequestChangesMsg,
   type FlowAppRedoMsg,
+  type FlowAppBackToRedMsg,
   type FlowArmInterruptMsg,
   type AgentInjectMsg,
   type ClipboardWriteMsg,
   type CaptureLastMsg,
   type CliInstallMsg,
+  type ClaudeCodeIntegrationMsg,
   type InstallExamplesPreviewMsg,
   type InstallExamplesApplyMsg,
   type DismissAllMsg,
   type DismissMsg,
   type FlowRequestMsg,
+  type FlowAdvanceMsg,
   type FlowProvideInputMsg,
   type FlowSetTitleMsg,
-  type FlowGateDecisionMsg,
-  type FlowResolveBootstrapConflictMsg,
+  type FlowSetActiveFlowMsg,
+  type FlowClearActiveFlowMsg,
+  type FlowListCatalogMsg,
+  type FlowRebindHeldRunMsg,
+  type FlowConfirmRunPickupMsg,
+  type RebindChoice,
+  type StepMissingConsent,
+  CATALOG_ORIGINS,
   type FlowResolveAppBootstrapConflictMsg,
+  type FlowResolveAdoptTicketMsg,
+  type FlowResolveEpicPromotionMsg,
   type FlowGithubRefMsg,
   type AppOpenExternalMsg,
   type TodoTemplateListMsg,
@@ -47,6 +62,9 @@ import {
   type UiSetSettingsMsg,
   type ViewerReadMsg,
   type ViewerTreeMsg,
+  type SetupAgentStateMsg,
+  type SetupDismissMsg,
+  type SetupStatusMsg,
 } from '../shared/ipc';
 
 const TODO_SOURCE_TYPES: readonly TodoSourceType[] = [
@@ -67,7 +85,7 @@ function isLiveSession(m: Record<string, unknown>): boolean {
 }
 
 function isPositiveInt(n: unknown): n is number {
-  return typeof n === 'number' && Number.isInteger(n) && n > 0;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
 }
 
 export function isValidInput(m: unknown): m is PtyInputMsg {
@@ -98,6 +116,10 @@ export function isValidCliInstall(m: unknown): m is CliInstallMsg {
   return isRecord(m) && isLiveSession(m);
 }
 
+export function isValidClaudeCodeIntegration(m: unknown): m is ClaudeCodeIntegrationMsg {
+  return isRecord(m) && isLiveSession(m);
+}
+
 /** examples:preview (§6) — a live-session request; no other payload (the bundle + target are
  *  computed by main from the running build). */
 export function isValidInstallExamplesPreview(m: unknown): m is InstallExamplesPreviewMsg {
@@ -114,7 +136,8 @@ export function isValidInstallExamplesApply(m: unknown): m is InstallExamplesApp
     typeof m.previewId !== 'string' ||
     m.previewId.length === 0 ||
     m.previewId.length > INSTALL_PREVIEW_ID_MAX ||
-    !Array.isArray(m.replace)
+    !Array.isArray(m.replace) ||
+    typeof m.removeRetired !== 'boolean'
   ) {
     return false;
   }
@@ -140,7 +163,7 @@ export function isValidSetSettings(m: unknown): m is UiSetSettingsMsg {
   const s = m.settings;
   if ('splitRatio' in s && (typeof s.splitRatio !== 'number' || !Number.isFinite(s.splitRatio))) return false;
   if ('lastTab' in s && s.lastTab !== 'capture' && s.lastTab !== 'todo') return false;
-  if ('theme' in s && s.theme !== 'light' && s.theme !== 'dark') return false;
+  if ('theme' in s && !isTheme(s.theme)) return false;
   // Artifact viewer widths (§20.2).
   for (const k of ['artifactTreeWidth', 'artifactFullscreenTreeWidth'] as const) {
     if (k in s && (typeof s[k] !== 'number' || !Number.isFinite(s[k]))) return false;
@@ -152,6 +175,11 @@ export function isValidSetSettings(m: unknown): m is UiSetSettingsMsg {
  *  same safe-path guard as the todo channels. */
 export function isValidFlowRequest(m: unknown): m is FlowRequestMsg {
   return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
+}
+
+/** flow:advance (§6, #137 S2). */
+export function isValidFlowAdvance(m: unknown): m is FlowAdvanceMsg {
+  return isValidFlowRequest(m) && isRecord(m) && (m.step === undefined || (typeof m.step === 'string' && m.step.length > 0));
 }
 
 /** flow:provideInput — the typed input answers persisted to flow-state (§18.4 / §24.2.3 T3). */
@@ -180,20 +208,102 @@ export function isValidFlowSetTitle(m: unknown): m is FlowSetTitleMsg {
   );
 }
 
-/** flow:gateDecision — the human's gate option (§26.6 / L5). `option` is confined to the known set;
- *  `note` (optional) is the free-text reason written to human-notes/{iter}.md. */
-export function isValidFlowGateDecision(m: unknown): m is FlowGateDecisionMsg {
+/** flow:setActiveFlow — the catalog id the operator picked (§18.7.2/§18.7.4). Shape + bound only here
+ *  (CWE-1284); the started-ness gate (activeFlowGate) and the safe-catalog-ID check (writeActiveFlow) live
+ *  behind the write. */
+export function isValidFlowSetActiveFlow(m: unknown): m is FlowSetActiveFlowMsg {
   return (
     isRecord(m) &&
     isLiveSession(m) &&
     isSafeRepoKey(m.repoKey) &&
-    (GATE_DECISION_OPTIONS as readonly unknown[]).includes(m.option) &&
-    (m.note === undefined || typeof m.note === 'string')
+    typeof m.id === 'string' &&
+    m.id.length > 0 &&
+    m.id.length <= MAX_CATALOG_ID_LENGTH
   );
 }
 
-/** flow:appRouteOut — the §27-only work-turn route-out (§27.12c). The `action` is confined to the §27 set
- *  (never a §26 gate option); `repoKey` becomes a filesystem path so it gets the safe-path guard; `step`
+export function isValidSetupStatus(m: unknown): m is SetupStatusMsg {
+  return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
+}
+
+export function isValidSetupAgentState(m: unknown): m is SetupAgentStateMsg {
+  return isRecord(m) && isLiveSession(m);
+}
+
+export function isValidSetupDismiss(m: unknown): m is SetupDismissMsg {
+  if (!isRecord(m) || !isLiveSession(m) || !isRecord(m.dismissal)) return false;
+  const { dismissal } = m;
+  if (dismissal.kind === 'repo') return isSafeRepoKey(dismissal.repoKey);
+  return dismissal.kind === 'examples' && typeof dismissal.appVersion === 'string';
+}
+
+/** flow:clearActiveFlow (§18.7.2/§18.7.4) — shape only; the started-ness gate lives behind the write. */
+export function isValidFlowClearActiveFlow(m: unknown): m is FlowClearActiveFlowMsg {
+  return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
+}
+
+/** flow:listCatalog (§18.7.6) */
+export function isValidFlowListCatalog(m: unknown): m is FlowListCatalogMsg {
+  return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
+}
+
+const hasExactKeys = (r: Record<string, unknown>, keys: readonly string[]): boolean => {
+  const own = Object.keys(r);
+  return own.length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(r, k));
+};
+
+function isValidRebindChoice(c: unknown): c is RebindChoice {
+  if (!isRecord(c)) return false;
+  if (c.origin === 'local' || c.origin === 'fallback') return hasExactKeys(c, ['origin']);
+  return (
+    (CATALOG_ORIGINS as readonly unknown[]).includes(c.origin) &&
+    hasExactKeys(c, ['origin', 'id']) &&
+    typeof c.id === 'string' &&
+    isSafeCatalogId(c.id)
+  );
+}
+
+/** flow:rebindHeldRun (§18.7.3, §6) */
+export function isValidFlowRebindHeldRun(m: unknown): m is FlowRebindHeldRunMsg {
+  return (
+    isRecord(m) &&
+    hasExactKeys(m, ['sessionId', 'repoKey', 'choice', 'ifStepMissing']) &&
+    isLiveSession(m) &&
+    isSafeRepoKey(m.repoKey) &&
+    isValidRebindChoice(m.choice) &&
+    isValidStepMissingConsent(m.ifStepMissing)
+  );
+}
+
+/** flow:confirmRunPickup (§27.13, §6) */
+export function isValidFlowConfirmRunPickup(m: unknown): m is FlowConfirmRunPickupMsg {
+  return (
+    isRecord(m) &&
+    hasExactKeys(m, ['sessionId', 'repoKey', 'run', 'pr', 'ticket']) &&
+    isLiveSession(m) &&
+    isSafeRepoKey(m.repoKey) &&
+    isRecord(m.run) &&
+    hasExactKeys(m.run, RUN_IDENTITY_KEYS) &&
+    typeof m.run.flow === 'string' &&
+    typeof m.run.startedAt === 'number' &&
+    Number.isFinite(m.run.startedAt) &&
+    isPositiveInt(m.pr) &&
+    isPositiveInt(m.ticket)
+  );
+}
+
+function isValidStepMissingConsent(c: unknown): c is StepMissingConsent {
+  if (c === 'refuse') return true;
+  return (
+    isRecord(c) &&
+    hasExactKeys(c, ['endRunHeldAt']) &&
+    typeof c.endRunHeldAt === 'string' &&
+    c.endRunHeldAt.length <= MAX_ECHOED_REASON_LENGTH
+  );
+}
+
+/** flow:appRouteOut — the §27-only work-turn route-out (§27.12c). The `action` is confined to the §27 set;
+ *  `repoKey` becomes a filesystem path so it gets the safe-path guard; `step`
  *  and `turnKey` are the non-empty identity the receiver acts on (§6). */
 export function isValidFlowAppRouteOut(m: unknown): m is FlowAppRouteOutMsg {
   return (
@@ -246,6 +356,19 @@ export function isValidFlowAppRequestChanges(m: unknown): m is FlowAppRequestCha
  *  filesystem path so it gets the safe-path guard; `step`/`turnKey` are the non-empty identity the receiver
  *  acts on (§6); the human `instruction` is required and non-empty (the whole point — a blank one re-enters
  *  nothing). */
+export function isValidFlowAppBackToRed(m: unknown): m is FlowAppBackToRedMsg {
+  return (
+    isRecord(m) &&
+    isLiveSession(m) &&
+    isSafeRepoKey(m.repoKey) &&
+    typeof m.step === 'string' &&
+    m.step.length > 0 &&
+    typeof m.turnKey === 'string' &&
+    m.turnKey.length > 0 &&
+    typeof m.brief === 'string'
+  );
+}
+
 export function isValidFlowAppRedo(m: unknown): m is FlowAppRedoMsg {
   return (
     isRecord(m) &&
@@ -266,13 +389,6 @@ export function isValidFlowArmInterrupt(m: unknown): m is FlowArmInterruptMsg {
   return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey) && typeof m.step === 'string' && m.step.length > 0;
 }
 
-/** flow:resolveBootstrapConflict — the operator's answer to a §26.9 bootstrap conflict. `wipe` selects
- *  wipe-and-retry (true) vs roll-back (false); `repoKey` becomes a filesystem path, so it gets the same
- *  safe-path guard as the other flow channels. */
-export function isValidFlowResolveBootstrapConflict(m: unknown): m is FlowResolveBootstrapConflictMsg {
-  return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey) && typeof m.wipe === 'boolean';
-}
-
 export function isValidFlowResolveAppBootstrapConflict(
   m: unknown,
 ): m is FlowResolveAppBootstrapConflictMsg {
@@ -284,6 +400,28 @@ export function isValidFlowResolveAppBootstrapConflict(
     m.step.length > 0 &&
     typeof m.wipe === 'boolean' &&
     isAppBootstrapConflictTarget(m)
+  );
+}
+
+/** flow:resolveAdoptTicket — the operator's answer to one ticket-choice offer. */
+export function isValidFlowResolveAdoptTicket(m: unknown): m is FlowResolveAdoptTicketMsg {
+  if (!isRecord(m) || !isLiveSession(m) || !isSafeRepoKey(m.repoKey)) return false;
+  if (typeof m.step !== 'string' || m.step.length === 0 || typeof m.choiceId !== 'string' || m.choiceId.length === 0) return false;
+  const answer = m.answer;
+  if (!isRecord(answer)) return false;
+  return answer.kind === 'cancel' || (answer.kind === 'ticket' && isTicketRef(answer.ticket));
+}
+
+/** flow:resolveEpicPromotion — the operator's confirm/decline of the §28.7 confirm-first preview. `repoKey`
+ *  gets the safe-path guard; `step` is the non-empty gate identity the coordinator's held-key matches (§6). */
+export function isValidFlowResolveEpicPromotion(m: unknown): m is FlowResolveEpicPromotionMsg {
+  return (
+    isRecord(m) &&
+    isLiveSession(m) &&
+    isSafeRepoKey(m.repoKey) &&
+    typeof m.step === 'string' &&
+    m.step.length > 0 &&
+    typeof m.confirm === 'boolean'
   );
 }
 

@@ -92,19 +92,33 @@ describe('createRealAppBootstrapGit — owned remote-ref compensation', () => {
     await expect(port.branchState('plan-loop/issue-78')).rejects.toThrow(/remote branch probe failed/i);
   });
 
-  it('rejects command-capable repository-local Git configuration before it can execute', async () => {
+  it('bootstraps a repo whose own config sets core.hooksPath, without running those hooks', async () => {
+    const hooks = join(root, 'repo-hooks');
+    const marker = join(root, 'repo-hook-ran');
+    mkdirSync(hooks);
+    for (const hook of ['post-checkout', 'pre-commit', 'commit-msg', 'post-commit', 'pre-push', 'reference-transaction']) {
+      writeFileSync(join(hooks, hook), `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o755 });
+    }
+    runGit(repo, ['config', 'core.hooksPath', hooks]);
+
+    const { port, ownedOid } = await createOwnedBranch();
+    await expect(port.pushBranchUpstream(branch, ownedOid)).resolves.toBe(ownedOid);
+
+    expect(runGit(remote, ['rev-parse', `refs/heads/${branch}`])).toBe(ownedOid);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('never runs a repository-local core.sshCommand', async () => {
     const marker = join(root, 'ssh-command-ran');
     runGit(repo, [
       'config',
       'core.sshCommand',
       `sh -c 'touch "${marker}"; exit 1'`,
     ]);
-    runGit(repo, ['remote', 'set-url', 'origin', 'ssh://example.invalid/repo.git']);
+    runGit(repo, ['remote', 'set-url', 'origin', 'ssh://127.0.0.1:1/repo.git']);
     const port = createRealAppBootstrapGit(repo);
 
-    await expect(port.branchState(branch)).rejects.toThrow(
-      /unsafe repository-local git configuration/i,
-    );
+    await expect(port.branchState(branch)).rejects.toThrow(/remote branch probe failed/i);
 
     expect(existsSync(marker)).toBe(false);
   });
@@ -115,9 +129,7 @@ describe('createRealAppBootstrapGit — owned remote-ref compensation', () => {
     runGit(repo, ['config', 'core.worktree', redirectedTree]);
     const port = createRealAppBootstrapGit(repo);
 
-    await expect(port.branchState(branch)).rejects.toThrow(
-      /unsafe repository-local git configuration/i,
-    );
+    await expect(port.branchState(branch)).rejects.toThrow(/repository identity mismatch/i);
   });
 
   // Inherited repository-selection variables are stripped from every child, so the port operates on the
@@ -174,24 +186,24 @@ describe('createRealAppBootstrapGit — owned remote-ref compensation', () => {
     );
   });
 
-  it('rejects a repository-local upload-pack override before a read operation', async () => {
-    runGit(repo, ['config', 'remote.origin.uploadpack', 'git-upload-pack']);
+  it('never runs a repository-local upload-pack override on a read operation', async () => {
+    const marker = join(root, 'upload-pack-ran');
+    runGit(repo, ['config', 'remote.origin.uploadpack', `touch "${marker}"; git-upload-pack`]);
     const port = createRealAppBootstrapGit(repo);
 
-    await expect(port.branchState(branch)).rejects.toThrow(
-      /unsafe repository-local git configuration/i,
-    );
+    await expect(port.branchState(branch)).resolves.toEqual({ localOid: null, remoteOid: null });
+
+    expect(existsSync(marker)).toBe(false);
   });
 
-  it('rejects a repository-local receive-pack override before a push operation', async () => {
-    const port = createRealAppBootstrapGit(repo);
-    await port.createBranchFromBase(branch, 'main');
-    const ownedOid = await port.commitEmptyStart('[skip ci] start work on #78');
-    runGit(repo, ['config', 'remote.origin.receivepack', 'git-receive-pack']);
+  it('never runs a repository-local receive-pack override on a push operation', async () => {
+    const marker = join(root, 'receive-pack-ran');
+    const { port, ownedOid } = await createOwnedBranch();
+    runGit(repo, ['config', 'remote.origin.receivepack', `touch "${marker}"; git-receive-pack`]);
 
-    await expect(port.pushBranchUpstream(branch, ownedOid)).rejects.toThrow(
-      /unsafe repository-local git configuration/i,
-    );
+    await expect(port.pushBranchUpstream(branch, ownedOid)).resolves.toBe(ownedOid);
+
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('neutralizes command-capable inherited Git configuration', async () => {
@@ -282,11 +294,33 @@ describe('createRealAppBootstrapGit — owned remote-ref compensation', () => {
     expect(existsSync(receiveMarker)).toBe(false);
   });
 
+  it('neutralizes an inherited command-capable core.fsmonitor on an index-refreshing operation', async () => {
+    // core.fsmonitor is the OTHER command lever the shared hardening covers: git runs it to refresh the index
+    // (e.g. during `git status`). An inherited value is not caught by the local-config allow-list, so the
+    // `-c core.fsmonitor=false` override is what stops it — dropping that arg makes this marker appear.
+    const inheritedConfig = join(root, 'fsmonitor.gitconfig');
+    const fsmonitorMarker = join(root, 'inherited-fsmonitor-ran');
+    const fsmonitor = join(root, 'fsmonitor-hook');
+    writeFileSync(fsmonitor, `#!/bin/sh\ntouch '${fsmonitorMarker}'\n`, { mode: 0o755 });
+    runGit(root, ['config', '--file', inheritedConfig, 'core.fsmonitor', fsmonitor]);
+
+    const previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = inheritedConfig;
+    try {
+      await createRealAppBootstrapGit(repo).isCleanTree(); // `git status --porcelain` refreshes the index
+    } finally {
+      if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    }
+
+    expect(existsSync(fsmonitorMarker)).toBe(false);
+  });
+
   it('rejects a staged app-state file before creating the empty start commit', async () => {
     const report = join(repo, '.agent-terminal', 'loop', 'reports', '1.md');
     mkdirSync(join(repo, '.agent-terminal', 'loop', 'reports'), { recursive: true });
     writeFileSync(report, 'operator-private report\n');
-    runGit(repo, ['add', report]);
+    runGit(repo, ['add', '-f', report]);
     const port = createRealAppBootstrapGit(repo);
 
     expect(await port.isCleanTree()).toBe(false);
@@ -969,7 +1003,7 @@ describe('createRealAppBootstrapGitHub — repository pinning', () => {
       '#!/usr/bin/env bash\n' +
         'printf \'%s GH_REPO=%s\\n\' "$*" "${GH_REPO-unset}" >> "$FAKE_GH_LOG"\n' +
         'if [ "$1" = "repo" ]; then printf \'%s\\n\' \'{"nameWithOwner":"owner/repository","url":"https://github.com/owner/repository","defaultBranchRef":{"name":"main"}}\'; exit 0; fi\n' +
-        'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then printf \'%s\\n\' "https://github.com/owner/repository/pull/7"; exit 0; fi\n' +
+        'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then case " $* " in *" --body-file - "*) cat > "$FAKE_GH_LOG.stdin";; esac; printf \'%s\\n\' "https://github.com/owner/repository/pull/7"; exit 0; fi\n' +
         'exit 0\n',
       { mode: 0o755 },
     );
@@ -1018,11 +1052,24 @@ describe('createRealAppBootstrapGitHub — repository pinning', () => {
     }
   });
 
+  it('sends the draft PR body on stdin, never on the command line', async () => {
+    const github = createRealAppBootstrapGitHub(repo, createGitHubRepositorySource(repo));
+    const body = 'Closes #78\n\nA body that must not travel as an argument.';
+
+    await github.createDraftPr({ base: 'main', head: 'plan-loop/issue-78', title: 'title', body });
+
+    const argv = readFileSync(log, 'utf8');
+    expect.soft(argv).not.toContain('must not travel');
+    expect.soft(argv.split('\n').find((line) => line.startsWith('pr create'))).toContain('--body-file -');
+    expect.soft(readFileSync(`${log}.stdin`, 'utf8')).toBe(body);
+  });
+
   it('refuses a created PR URL that names another repository', async () => {
     writeFileSync(
       join(root, 'gh'),
       '#!/usr/bin/env bash\n' +
         'if [ "$1" = "repo" ]; then printf \'%s\\n\' \'{"nameWithOwner":"owner/repository","url":"https://github.com/owner/repository","defaultBranchRef":{"name":"main"}}\'; exit 0; fi\n' +
+        'case " $* " in *" --body-file - "*) cat > /dev/null;; esac\n' +
         'printf \'%s\\n\' "https://github.com/attacker/other/pull/7"\n',
       { mode: 0o755 },
     );

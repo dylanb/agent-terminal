@@ -5,8 +5,13 @@
 
 import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { resolveExampleCommandsDir, resolveExampleFlowDir, resolveExampleLoopsDir, resolveExampleLoopsV2Dir } from './exampleAssets';
-import { skillNameConflicts } from './exampleSkills';
+import {
+  resolveExampleCodexSkillsDir,
+  resolveExampleCommandsDir,
+  resolveExampleFlowsDir,
+  resolveExampleLoopsV2Dir,
+  resolveExampleStepsDir,
+} from './exampleAssets';
 
 /** CWE-59: `copyFileSync` FOLLOWS a symlink and materializes the target's bytes as a regular file, so a
  *  link committed under `example/` would be laundered into the bundle — and the install-time walker, which
@@ -22,21 +27,9 @@ function copyTree(src: string, dest: string): void {
   }
 }
 
-export function copyExampleFlow(rootDir: string, mainOutDir: string): string {
-  const dest = resolveExampleFlowDir({ packaged: false, appPath: mainOutDir });
-  copyTree(path.join(rootDir, 'example', 'flow'), dest);
-  return dest;
-}
-
-export function copyExampleLoops(rootDir: string, mainOutDir: string): string {
-  const src = path.join(rootDir, 'example', 'loops');
-  const conflicts = skillNameConflicts(src);
-  if (conflicts.length > 0) {
-    const detail = conflicts.map((c) => `${c.name} (${c.loops.join(', ')})`).join('; ');
-    throw new Error(`Bundled loops ship colliding skill names that would collapse on install (§26.5): ${detail}`);
-  }
-  const dest = resolveExampleLoopsDir({ packaged: false, appPath: mainOutDir });
-  copyTree(src, dest);
+export function copyExampleFlows(rootDir: string, mainOutDir: string): string {
+  const dest = resolveExampleFlowsDir({ packaged: false, appPath: mainOutDir });
+  copyTree(path.join(rootDir, 'example', 'flows'), dest);
   return dest;
 }
 
@@ -49,5 +42,17 @@ export function copyExampleLoopsV2(rootDir: string, mainOutDir: string): string 
 export function copyExampleCommands(rootDir: string, mainOutDir: string): string {
   const dest = resolveExampleCommandsDir({ packaged: false, appPath: mainOutDir });
   copyTree(path.join(rootDir, 'example', 'commands'), dest);
+  return dest;
+}
+
+export function copyExampleSteps(rootDir: string, mainOutDir: string): string {
+  const dest = resolveExampleStepsDir({ packaged: false, appPath: mainOutDir });
+  copyTree(path.join(rootDir, 'example', 'steps'), dest);
+  return dest;
+}
+
+export function copyExampleCodexSkills(rootDir: string, mainOutDir: string): string {
+  const dest = resolveExampleCodexSkillsDir({ packaged: false, appPath: mainOutDir });
+  copyTree(path.join(rootDir, 'example', 'codex-skills'), dest);
   return dest;
 }

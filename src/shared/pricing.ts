@@ -1,9 +1,6 @@
-// Model→dollar pricing for the §26.10 and §27.11 cost meters. Shared (CLAUDE.md src/shared rule) so the
-// §26/§27 main-process meters, the `.agent-loop/state.yaml` writer/reader pair and the §25 audit record
-// cannot drift on `CostResult` or on the string it renders as. Prices are per MILLION tokens (the published
-// unit). The table is a checked-in default kept current by hand; an id absent from it is UNPRICED (§26.10).
+// §27.11 — USD prices per million tokens, shared by the status strip and audit record.
 
-/** Per-model token totals summed from the session JSONL (§26.10) — one entry per distinct `message.model`. */
+/** Per-model token totals summed from the session JSONL (§27.11) — one entry per distinct `message.model`. */
 export interface ModelTokens {
   model: string;
   input: number;
@@ -12,7 +9,7 @@ export interface ModelTokens {
   output: number;
 }
 
-/** A priced result (§26.10): `usd` is the summed dollars of every PRICED model; `unpricedModels` names each
+/** A priced result (§27.11): `usd` is the summed dollars of every PRICED model; `unpricedModels` names each
  *  model that consumed tokens whose dollars could not be computed — absent from the table, or present but
  *  with a contribution outside the finite range (each contributes zero, surfaced as `unknown`).
  *  `usd` is always finite — never NaN — so the readout never renders `$NaN` and never blocks. */
@@ -29,7 +26,7 @@ interface ModelPrice {
   output: number;
 }
 
-/** The checked-in default pricing table (§26.10) — current Claude model ids at their per-Mtoken USD prices,
+/** The checked-in default pricing table (§27.11) — current Claude model ids at their per-Mtoken USD prices,
  *  refreshed by hand. An id absent here (a new, aliased, `[1m]`-suffixed, or non-Claude id) is UNPRICED:
  *  it contributes zero dollars and surfaces as `unknown` (a display gap, never an error). */
 export const PRICING: Record<string, ModelPrice> = {
@@ -58,17 +55,14 @@ export function sortedTotals(byModel: Map<string, ModelTokens>): ModelTokens[] {
   return [...byModel.values()].sort((a, b) => a.model.localeCompare(b.model));
 }
 
-/** Price per-model token totals against PRICING (§26.10). A model absent from the table contributes zero
+/** Price per-model token totals against PRICING (§27.11). A model absent from the table contributes zero
  *  dollars and is named once in `unpricedModels`; the returned `usd` is always finite. A model that consumed
  *  no tokens bills nothing, so it is never a pricing gap however unfamiliar its id — Claude Code logs a
  *  `<synthetic>` model on API-error turns with every token field at zero, and reporting that as unpriced
  *  would append `+unknown` to a readout that is in fact complete.
  *
  *  Each model's own contribution is checked before it joins the sum, and a model that cannot join it is
- *  named unpriced rather than discarding the correctly-priced dollars beside it: §26's aggregate leaves an
- *  out-of-range count exactly as it reads it (AC 10), and a guard on the accumulated total would report a
- *  run that really spent $3.00 as `$0.00` — character-for-character what a genuinely-zero run reports
- *  (CWE-682, CWE-755). */
+ *  named unpriced so an overflow cannot erase other models’ spend. */
 export function priceTokens(totals: ModelTokens[]): CostResult {
   let usd = 0;
   const unpricedModels: string[] = [];
@@ -95,7 +89,7 @@ export function priceTokens(totals: ModelTokens[]): CostResult {
   return { usd, unpricedModels };
 }
 
-/** The status-strip / audit-viewer readout for a cost (§26.10). Never `$NaN`: an all-unpriced result reads
+/** The status-strip / audit-viewer readout for a cost (§27.11). Never `$NaN`: an all-unpriced result reads
  *  `unknown`, a partially-priced one appends ` +unknown`, a fully-priced one is `$X.XX`. */
 export function formatCost(result: CostResult): string {
   const priced = `$${result.usd.toFixed(2)}`;

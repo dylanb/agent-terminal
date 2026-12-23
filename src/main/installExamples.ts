@@ -1,37 +1,42 @@
-// §18.1/§23.4/§26.5; writes route through atomicWriteFileSync (CWE-59).
+// §18.1/§23.4; writes route through atomicWriteFileSync (CWE-59).
 
-import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { atomicWriteFileSync, isRealContainer } from './atomicFile';
+import { atomicWriteFileSync, isWritableContainer } from './atomicFile';
 import { confinedRealPathResult, resolveOwnedDirJail, type PathRefusal } from './confinedPath';
 import { readDirEntries } from './dirEntries';
 import { errMsg, isErrno } from './errno';
 import type { BundleLocation } from './bundleLocation';
 import {
   resolveExampleCommandsDir,
-  resolveExampleFlowDir,
-  resolveExampleLoopsDir,
+  resolveExampleFlowsDir,
+  resolveFeatureDevFlowDir,
   resolveExampleLoopsV2Dir,
+  resolveExampleCodexSkillsDir,
+  resolveExampleStepsDir,
 } from './exampleAssets';
-import { listBundledSkills } from './exampleSkills';
-import { FLOW_DEF_FILE, flowHomeDir } from './flow';
+import { STEP_DEF_EXT, stepLibraryDir } from './stepLibrary';
+import { FLOW_DEF_FILE, flowCatalogDir, flowHomeDir, readFlowDefinitionName } from './flow';
 import { TODO_TEMPLATES_SUBDIR, isTodoTemplateFile, todoTemplatesDir } from './todoTemplate';
-import {
-  userConfigCommandsDir,
-  userConfigLoopsDir,
-  userConfigLoopsV2Dir,
-  userConfigSkillsDir,
-} from './userConfig';
+import { isSafeCatalogId } from '../shared/pathSegment';
+import { userConfigAgentsDir, userConfigCommandsDir, userConfigLoopsV2Dir } from './userConfig';
+import { codexAgentsDir, codexLoopsV2Dir, codexSkillsDir } from './codexConfig';
+import { CODEX_REVIEWER_AGENT, planReviewerAgents, type ReviewerAgentFormat } from './reviewerAgents';
+import { movedClaudeReviewerAgents, retiredCatalogEntries, removeRetiredEntry, retiredLoopFolders, retiredReviewerAgents, type RetiredLister } from './retiredExamples';
+import { RETIRED_FLOW_IDS } from '../shared/retiredFlows';
 import {
   INSTALL_DESTINATION_IDS,
   type DestRelativePath,
   type InstallDestinationFiles,
   type InstallDestinationId,
+  type InstallDestinationNotInstalled,
   type InstallDestinationPreview,
   type InstallExamplesPreview,
   type InstallExamplesResult,
   type InstallPreviewId,
+  type RetiredExample,
+  type RetiredKind,
 } from '../shared/ipc';
 import { isValidInstallExamplesPreview, isValidInstallExamplesApply } from './ipcValidation';
 
@@ -46,11 +51,15 @@ export function destRelative(rel: string): DestRelativePath {
   return norm as DestRelativePath;
 }
 
-/** A file the action installs: where it lands under its destination, and the bundle file it copies from. */
+/** A file the action installs: where it lands under its destination, the bundle file it comes from, and the
+ *  bytes it installs — a copy of that file, or a file generated from it. */
 export interface PlannedFile {
   rel: DestRelativePath;
   src: string;
+  bytes: () => Buffer;
 }
+
+const copyOf = (rel: DestRelativePath, src: string): PlannedFile => ({ rel, src, bytes: () => readFileSync(src) });
 
 /** `null` when the bundle source is absent — a mispackaged build, not an empty tree (§18.1). */
 type Plan = PlannedFile[] | null;
@@ -87,7 +96,7 @@ function walkFiles(dir: string, base: string = dir): DestRelativePath[] {
 
 function filesUnder(bundleDir: string): Plan {
   if (absent(bundleDir)) return null;
-  return walkFiles(bundleDir).map((rel) => ({ rel, src: path.join(bundleDir, rel) }));
+  return walkFiles(bundleDir).map((rel) => copyOf(rel, path.join(bundleDir, rel)));
 }
 
 /** A required bundle member must be a REGULAR file, or absent. Absent is still planned, so a mispackaged
@@ -122,95 +131,196 @@ function isRealDir(p: string): boolean {
 /** §18.6. The subdir and the extension come from `todoTemplate`'s own definitions — the reader's — so the
  *  installer cannot seed a location or a file type the picker does not read (CLAUDE.md writer↔reader). Each
  *  planned source is a REGULAR file inside a REAL directory: a symlinked flow.yaml, or a symlinked
- *  todo-templates dir, is skipped rather than read through (CWE-59). */
-function flowFiles(bundleDir: string): Plan {
-  if (absent(bundleDir)) return null;
+ *  todo-templates dir, is refused rather than read through (CWE-59). `null` when the flow-home dir is absent
+ *  (a mispackaged bundle, not an empty tree). Shared by the global-fallback `flow` destination and each
+ *  catalog entry, so a catalog flow home is read exactly as the fallback one is. */
+function flowHomeRels(flowHomeBundleDir: string): DestRelativePath[] | null {
+  if (absent(flowHomeBundleDir)) return null;
   const rels: DestRelativePath[] = [];
-  requireRegularIfPresent(path.join(bundleDir, FLOW_DEF_FILE));
+  requireRegularIfPresent(path.join(flowHomeBundleDir, FLOW_DEF_FILE));
   rels.push(destRelative(FLOW_DEF_FILE));
-  const templates = todoTemplatesDir(bundleDir);
+  const templates = todoTemplatesDir(flowHomeBundleDir);
   if (isRealDir(templates)) {
     for (const entry of readDirEntries(templates)) {
       if (!entry.isFile || !isTodoTemplateFile(entry.name)) continue;
       rels.push(destRelative(path.join(TODO_TEMPLATES_SUBDIR, entry.name)));
     }
   }
-  return rels.map((rel) => ({ rel, src: path.join(bundleDir, rel) }));
+  return rels;
 }
 
-/** Claude Code discovers a skill only as `<skills root>/<skill name>/`, while §26.5 requires each skill
- *  under its own loop directory. Colliding names across loops are refused at build time (exampleSkills). */
-function skillFiles(loopsBundleDir: string): Plan {
-  if (absent(loopsBundleDir)) return null;
+function flowFiles(bundleDir: string): Plan {
+  const rels = flowHomeRels(bundleDir);
+  if (rels === null) return null;
+  return rels.map((rel) => copyOf(rel, path.join(bundleDir, rel)));
+}
+
+/** A catalog entry whose directory name is not a safe catalog id (§18.7.6): the name becomes a path segment
+ *  the resolver later walks, so a bundle that ships one is refused rather than seeded (CWE-22). */
+const unsafeCatalogId = (p: string, name: string): Error =>
+  new Error(`the bundled examples are damaged: the catalog entry ${JSON.stringify(name)} at ${p} is not a valid flow id`);
+
+/** An existing-but-empty catalog root (CWE-754): the shipped catalog always carries feature-dev-v3 and at least
+ *  one more (§18.1/§18.7.1), so a zero-flow tree is a mispackaged bundle. It is a named refusal — never
+ *  resolved as zero files and reported as a successful install of nothing (§18.1). `null` stays reserved for
+ *  an ABSENT tree (the `Plan` contract), so present-but-empty gets its own reason rather than "missing". */
+const emptyCatalog = (p: string): Error =>
+  new Error(`the bundled examples are damaged: the flow catalog at ${p} contains no flows`);
+
+/** §18.7.1. `null` when the catalog bundle is absent, so a mispackaged tree is a named refusal, never a
+ *  successful install of nothing — present-but-damaged throws instead (§18.1, the `Plan` null contract). */
+function catalogFiles(catalogBundleDir: string): Plan {
+  if (absent(catalogBundleDir)) return null;
+  const entries = readDirEntries(catalogBundleDir);
+  if (entries.length === 0) throw emptyCatalog(catalogBundleDir);
   const out: PlannedFile[] = [];
-  for (const skill of listBundledSkills(loopsBundleDir)) {
-    for (const rel of walkFiles(skill.dir)) {
-      out.push({ rel: destRelative(path.join(skill.name, rel)), src: path.join(skill.dir, rel) });
-    }
+  for (const entry of entries) {
+    const abs = path.join(catalogBundleDir, entry.name);
+    if (!entry.isDirectory) throw bundleAnomaly(abs);
+    if (!isSafeCatalogId(entry.name)) throw unsafeCatalogId(abs, entry.name);
+    const rels = flowHomeRels(abs);
+    if (rels === null) throw bundleAnomaly(abs);
+    for (const rel of rels) out.push(copyOf(destRelative(path.join(entry.name, rel)), path.join(abs, rel)));
   }
   return out;
+}
+
+/** §18.2. Each member is a `<name>.yaml` whose name the step library resolver accepts, so the install never
+ *  seeds a definition no reference can name. `null` when the tree is absent, as for every bundle. */
+function stepFiles(stepsBundleDir: string): Plan {
+  if (absent(stepsBundleDir)) return null;
+  const entries = readDirEntries(stepsBundleDir);
+  if (entries.length === 0) throw new Error(`the bundled examples are damaged: the step library at ${stepsBundleDir} is empty`);
+  return entries.map((entry) => {
+    const abs = path.join(stepsBundleDir, entry.name);
+    if (!entry.isFile) throw bundleAnomaly(abs);
+    const name = entry.name.endsWith(STEP_DEF_EXT) ? entry.name.slice(0, -STEP_DEF_EXT.length) : '';
+    if (!isSafeCatalogId(name))
+      throw new Error(`the bundled examples are damaged: ${abs} is not a step definition with a valid name`);
+    return copyOf(destRelative(entry.name), abs);
+  });
 }
 
 export interface InstallDestination {
   id: InstallDestinationId;
   bundleDir: string;
   overwrite: { mode: 'confirm-overwrite' } | { mode: 'forbid-overwrite' };
-  /** `null` when this destination has no absolute install location — a relative CLAUDE_CONFIG_DIR (config
-   *  destinations) or a relative launch home from an empty $HOME (flow). `resolveAll` turns it into a
-   *  refusal the user sees rather than a guessed path. */
+  /** `null` when this destination's root has no absolute location. `resolveAll` turns it into a refusal the
+   *  user sees rather than a guessed path. */
   targetDir: string | null;
   /** What the user must fix when `targetDir` is null: the root THIS destination derives from, and no other.
-   *  The flow home comes from $HOME, the config branches from CLAUDE_CONFIG_DIR — so one refusal text for
-   *  both names a variable that is blameless for whichever destination actually failed. */
+   *  The roots are independent, so a refusal text shared between them would name a variable that is
+   *  blameless for whichever destination actually failed. */
   rootFix: string;
   plan: (bundleDir: string) => Plan;
+  /** Set only on a destination that installs where its tool is: when this directory does not exist, the
+   *  destination is skipped rather than created (§18.1). Unset, the destination always installs. */
+  toolHome?: string;
+  /** §18.1. Unset on a destination where no older build left a retired flow's files or a moved loop's copy. */
+  retired?: RetiredLister;
+}
+
+export interface InstallRoots {
+  flowGlobalDir: string;
+  configDir?: string;
+  codexHome: string | null;
 }
 
 interface DestinationSpec {
   bundle: (loc: BundleLocation) => string;
-  target: (flowGlobalDir: string, configDir?: string) => string | null;
+  target: (roots: InstallRoots) => string | null;
+  toolHome?: (roots: InstallRoots) => string | null;
   rootFix: string;
   plan: (bundleDir: string) => Plan;
   overwrite: InstallDestination['overwrite'];
+  retired?: RetiredLister;
 }
+
+/** §27.4. */
+const reviewerAgentFiles =
+  (format: ReviewerAgentFormat) =>
+  (loopsBundleDir: string): Plan => {
+    if (absent(loopsBundleDir)) return null;
+    return planReviewerAgents(loopsBundleDir, format).map((a) => ({ rel: destRelative(a.rel), src: a.src, bytes: a.bytes }));
+  };
 
 const CONFIG_ROOT_FIX = 'Set CLAUDE_CONFIG_DIR to an absolute path, or unset it to use ~/.claude.';
 const HOME_ROOT_FIX = 'Set $HOME to an absolute path.';
+const CODEX_ROOT_FIX = 'Set CODEX_HOME to an absolute path, or unset it to use ~/.codex.';
 
-/** §18.1/§26.5/§27.15. */
+const inCodexHome = (dir: (home: string) => string): Pick<DestinationSpec, 'target' | 'toolHome'> => ({
+  target: ({ codexHome }) => (codexHome === null ? null : dir(codexHome)),
+  toolHome: ({ codexHome }) => codexHome,
+});
+
+/** §18.1/§27.15. */
 const DESTINATIONS: Record<InstallDestinationId, DestinationSpec> = {
   flow: {
-    bundle: resolveExampleFlowDir,
-    target: (flowGlobalDir) => (path.isAbsolute(flowGlobalDir) ? flowHomeDir(flowGlobalDir) : null),
+    bundle: resolveFeatureDevFlowDir,
+    target: ({ flowGlobalDir }) => (path.isAbsolute(flowGlobalDir) ? flowHomeDir(flowGlobalDir) : null),
     rootFix: HOME_ROOT_FIX,
     plan: flowFiles,
     overwrite: { mode: 'confirm-overwrite' },
   },
+  flowCatalog: {
+    bundle: resolveExampleFlowsDir,
+    target: ({ flowGlobalDir }) => (path.isAbsolute(flowGlobalDir) ? flowCatalogDir(flowGlobalDir) : null),
+    rootFix: HOME_ROOT_FIX,
+    plan: catalogFiles,
+    overwrite: { mode: 'confirm-overwrite' },
+    retired: retiredCatalogEntries,
+  },
+  stepLibrary: {
+    bundle: resolveExampleStepsDir,
+    target: ({ flowGlobalDir }) => (path.isAbsolute(flowGlobalDir) ? stepLibraryDir(flowGlobalDir) : null),
+    rootFix: HOME_ROOT_FIX,
+    plan: stepFiles,
+    overwrite: { mode: 'confirm-overwrite' },
+  },
   appLoops: {
     bundle: resolveExampleLoopsV2Dir,
-    target: (_flow, cfg) => userConfigLoopsV2Dir(cfg),
+    target: ({ configDir }) => userConfigLoopsV2Dir(configDir),
     rootFix: CONFIG_ROOT_FIX,
     plan: filesUnder,
     overwrite: { mode: 'confirm-overwrite' },
-  },
-  loops: {
-    bundle: resolveExampleLoopsDir,
-    target: (_flow, cfg) => userConfigLoopsDir(cfg),
-    rootFix: CONFIG_ROOT_FIX,
-    plan: filesUnder,
-    overwrite: { mode: 'confirm-overwrite' },
-  },
-  skills: {
-    bundle: resolveExampleLoopsDir,
-    target: (_flow, cfg) => userConfigSkillsDir(cfg),
-    rootFix: CONFIG_ROOT_FIX,
-    plan: skillFiles,
-    overwrite: { mode: 'confirm-overwrite' },
+    retired: retiredLoopFolders,
   },
   commands: {
     bundle: resolveExampleCommandsDir,
-    target: (_flow, cfg) => userConfigCommandsDir(cfg),
+    target: ({ configDir }) => userConfigCommandsDir(configDir),
     rootFix: CONFIG_ROOT_FIX,
+    plan: filesUnder,
+    overwrite: { mode: 'confirm-overwrite' },
+  },
+  // §27.4 — each run installs its own Claude reviewers; this destination only offers to remove older copies.
+  agents: {
+    bundle: resolveExampleLoopsV2Dir,
+    target: ({ configDir }) => userConfigAgentsDir(configDir),
+    rootFix: CONFIG_ROOT_FIX,
+    plan: (loopsBundleDir) => (absent(loopsBundleDir) ? null : []),
+    overwrite: { mode: 'confirm-overwrite' },
+    retired: movedClaudeReviewerAgents,
+  },
+  codexLoops: {
+    bundle: resolveExampleLoopsV2Dir,
+    ...inCodexHome(codexLoopsV2Dir),
+    rootFix: CODEX_ROOT_FIX,
+    plan: filesUnder,
+    overwrite: { mode: 'confirm-overwrite' },
+    retired: retiredLoopFolders,
+  },
+  codexAgents: {
+    bundle: resolveExampleLoopsV2Dir,
+    ...inCodexHome(codexAgentsDir),
+    rootFix: CODEX_ROOT_FIX,
+    plan: reviewerAgentFiles(CODEX_REVIEWER_AGENT),
+    overwrite: { mode: 'confirm-overwrite' },
+    retired: retiredReviewerAgents(CODEX_REVIEWER_AGENT),
+  },
+  codexSkills: {
+    bundle: resolveExampleCodexSkillsDir,
+    ...inCodexHome(codexSkillsDir),
+    rootFix: CODEX_ROOT_FIX,
     plan: filesUnder,
     overwrite: { mode: 'confirm-overwrite' },
   },
@@ -218,16 +328,19 @@ const DESTINATIONS: Record<InstallDestinationId, DestinationSpec> = {
 
 /** Resolve every destination for the running build: its bundle source from `loc`, its install target
  *  from the user's surfaces. Order is the contract's, so the report cannot be reordered against it. */
-export function exampleInstallDirs(loc: BundleLocation, flowGlobalDir: string, configDir?: string): InstallDestination[] {
+export function exampleInstallDirs(loc: BundleLocation, roots: InstallRoots): InstallDestination[] {
   return INSTALL_DESTINATION_IDS.map((id) => {
     const d = DESTINATIONS[id];
+    const toolHome = d.toolHome?.(roots);
     return {
       id,
       bundleDir: d.bundle(loc),
-      targetDir: d.target(flowGlobalDir, configDir),
+      targetDir: d.target(roots),
       rootFix: d.rootFix,
       plan: d.plan,
       overwrite: d.overwrite,
+      ...(toolHome != null ? { toolHome } : {}),
+      ...(d.retired !== undefined ? { retired: d.retired } : {}),
     };
   });
 }
@@ -240,7 +353,7 @@ function allowsOverwrite(
   return overwrite.mode === 'confirm-overwrite';
 }
 
-function classify(bundleFile: string, targetFile: string): Classification {
+function classify(bytes: Buffer, targetFile: string): Classification {
   let target: Buffer;
   try {
     target = readFileSync(targetFile);
@@ -250,7 +363,7 @@ function classify(bundleFile: string, targetFile: string): Classification {
     if (isErrno(e, 'ENOENT')) return 'create';
     throw e;
   }
-  return readFileSync(bundleFile).equals(target) ? 'identical' : 'differ';
+  return bytes.equals(target) ? 'identical' : 'differ';
 }
 
 /** A destination resolved for work: its plan, and the symlink-free real path each file resolves to inside
@@ -260,6 +373,7 @@ function classify(bundleFile: string, targetFile: string): Classification {
 interface ResolvedFile {
   rel: DestRelativePath;
   src: string;
+  bytes: () => Buffer;
   real: string;
 }
 interface ResolvedDestination {
@@ -270,8 +384,24 @@ interface ResolvedDestination {
   jail: string;
   files: ResolvedFile[];
   overwrite: InstallDestination['overwrite'];
+  retired: { rel: DestRelativePath; kind: RetiredKind }[];
 }
-type Resolution = { ok: true; destinations: ResolvedDestination[] } | { ok: false; error: string };
+type Resolution =
+  | { ok: true; destinations: ResolvedDestination[]; notInstalled: InstallDestinationNotInstalled[] }
+  | { ok: false; error: string };
+
+/** §18.1. */
+function toolPresent(root: string): boolean {
+  let isDir: boolean;
+  try {
+    isDir = statSync(root).isDirectory();
+  } catch (e) {
+    if (isErrno(e, 'ENOENT')) return false;
+    throw e;
+  }
+  if (!isDir) throw new Error(`${root} exists but is not a directory`);
+  return true;
+}
 
 /** The two refusals call for opposite fixes — replace the link vs. fix the permissions — so the message
  *  names the one that actually happened. */
@@ -282,17 +412,19 @@ const refusal = (what: string, dir: string, cause: PathRefusal): string =>
 
 function resolveAll(destinations: InstallDestination[]): Resolution {
   const out: ResolvedDestination[] = [];
+  const notInstalled: InstallDestinationNotInstalled[] = [];
   for (const dest of destinations) {
     if (dest.targetDir === null) {
-      // Every install target must be an absolute directory. A relative one — a relative CLAUDE_CONFIG_DIR
-      // (loops/skills/commands) or a relative launch home from an empty $HOME (flow) — has no single meaning
-      // and would seed into the process cwd, so the whole install refuses rather than guessing (CWE-829).
-      // The remediation is the destination's own: the two roots are independent, and either can be the
-      // sole cause while the other is absolute and blameless.
+      // A relative install target has no single meaning and would seed into the process cwd, so the whole
+      // install refuses rather than guessing (CWE-829), naming the fix for this destination's own root.
       return {
         ok: false,
         error: `Could not install the ${dest.id} examples: its install location is not an absolute path. ${dest.rootFix}`,
       };
+    }
+    if (dest.toolHome !== undefined && !toolPresent(dest.toolHome)) {
+      notInstalled.push({ destination: dest.id, root: dest.toolHome });
+      continue;
     }
     const files = dest.plan(dest.bundleDir);
     if (files === null) {
@@ -304,7 +436,7 @@ function resolveAll(destinations: InstallDestination[]): Resolution {
     for (const file of files) {
       const real = confinedRealPathResult(jail, path.join(jail, file.rel));
       if (!real.ok) return { ok: false, error: refusal(file.rel, dest.targetDir, real.cause) };
-      resolved.push({ rel: file.rel, src: file.src, real: real.path });
+      resolved.push({ rel: file.rel, src: file.src, bytes: file.bytes, real: real.path });
     }
     out.push({
       id: dest.id,
@@ -312,27 +444,10 @@ function resolveAll(destinations: InstallDestination[]): Resolution {
       jail,
       files: resolved,
       overwrite: dest.overwrite,
+      retired: (dest.retired?.(jail, dest.bundleDir) ?? []).map((r) => ({ rel: destRelative(r.rel), kind: r.kind })),
     });
   }
-  return { ok: true, destinations: out };
-}
-
-/** CWE-59: a symlinked container would land the write outside the destination, and the loops container
- *  confers §26.6 `exec` authority on what lands there (CWE-829). */
-function isWritableContainer(dir: string): boolean {
-  if (!isRealContainer(dir)) return false;
-  let probe = dir;
-  for (;;) {
-    try {
-      accessSync(probe, constants.W_OK);
-      return true;
-    } catch (e) {
-      if (!isErrno(e, 'ENOENT')) return false;
-      const parent = path.dirname(probe);
-      if (parent === probe) return false;
-      probe = parent;
-    }
-  }
+  return { ok: true, destinations: out, notInstalled };
 }
 
 type Groups = Map<InstallDestinationId, DestRelativePath[]>;
@@ -362,6 +477,24 @@ interface InstallFileSnapshot {
 interface InstallAuthorization {
   files: InstallFileSnapshot[];
   conflicts: Set<InstallDestinationId>;
+  retired: RetiredExample[];
+}
+
+/** What installing would do to one planned file, the one verdict the consent preview and the setup warning share. */
+function installFileVerdict(file: InstallFileSnapshot): 'create' | 'replace' | 'identical' {
+  if (file.targetHash === null) return 'create';
+  return file.targetHash === file.sourceHash ? 'identical' : 'replace';
+}
+
+const retiredOf = (destinations: ResolvedDestination[]): RetiredExample[] =>
+  destinations.flatMap((d) => d.retired.map((r) => ({ destination: d.id, rel: r.rel, kind: r.kind })));
+
+/** The retired flow the installed fallback flow.yaml still is (§18.7.3). */
+function retiredFallbackOf(destinations: ResolvedDestination[]): string | null {
+  const file = destinations.find((d) => d.id === 'flow')?.files.find((f) => f.rel === FLOW_DEF_FILE);
+  if (file === undefined) return null;
+  const name = readFlowDefinitionName(file.real);
+  return name !== null && RETIRED_FLOW_IDS.includes(name) ? name : null;
 }
 
 function hash(bytes: Buffer): string {
@@ -386,7 +519,7 @@ function snapshotFile(
     rel: file.rel,
     src: file.src,
     real: file.real,
-    sourceHash: hash(readFileSync(file.src)),
+    sourceHash: hash(file.bytes()),
     targetHash: targetHash(file.real),
   };
 }
@@ -445,6 +578,8 @@ function verifyAuthorization(
 
 interface PreparedInstallExamples {
   destinations: InstallDestinationPreview[];
+  retired: RetiredExample[];
+  retiredFallback: string | null;
   authorization: InstallAuthorization;
 }
 
@@ -471,12 +606,7 @@ function prepareInstallExamples(
     const conflicts = new Set<InstallDestinationId>();
     const previews = resolution.destinations.map((destination) => {
       const differing = files
-        .filter(
-          (file) =>
-            file.destination === destination.id &&
-            file.targetHash !== null &&
-            file.targetHash !== file.sourceHash,
-        )
+        .filter((file) => file.destination === destination.id && installFileVerdict(file) === 'replace')
         .map((file) => file.rel);
       if (differing.length === 0) {
         return {
@@ -496,11 +626,14 @@ function prepareInstallExamples(
         files: differing,
       };
     });
+    const retired = retiredOf(resolution.destinations);
     return {
       ok: true,
       prepared: {
         destinations: previews,
-        authorization: { files, conflicts },
+        retired,
+        retiredFallback: retiredFallbackOf(resolution.destinations),
+        authorization: { files, conflicts, retired },
       },
     };
   } catch (error) {
@@ -512,7 +645,7 @@ function prepareInstallExamples(
 }
 
 export type InstallExamplesInspection =
-  | { ok: true; destinations: InstallDestinationPreview[] }
+  | { ok: true; destinations: InstallDestinationPreview[]; retired: RetiredExample[]; retiredFallback: string | null }
   | { ok: false; error: string };
 
 export function previewInstallExamples(
@@ -523,15 +656,41 @@ export function previewInstallExamples(
   return {
     ok: true,
     destinations: preparation.prepared.destinations,
+    retired: preparation.prepared.retired,
+    retiredFallback: preparation.prepared.retiredFallback,
   };
+}
+
+export type ExamplesCurrency = { ok: true; current: boolean } | { ok: false; error: string };
+
+/** Whether installing the bundled examples would change anything: create or replace a file, or offer to remove a
+ *  retired example. */
+export function inspectExamplesCurrency(destinations: InstallDestination[]): ExamplesCurrency {
+  const fail = (error: unknown): ExamplesCurrency => ({ ok: false, error: `Could not check the installed examples: ${errMsg(error)}` });
+  try {
+    const resolution = resolveAll(destinations);
+    if (!resolution.ok) return resolution;
+    const files = captureInstallSnapshot(resolution.destinations);
+    const current =
+      files.every((file) => installFileVerdict(file) === 'identical') && retiredOf(resolution.destinations).length === 0;
+    return { ok: true, current };
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+export interface ApplyOptions {
+  removeRetired: boolean;
+  removeLeftover?: (jail: string, rel: string, kind: RetiredKind) => void;
 }
 
 function applyInstallExamplesWithAuthorization(
   destinations: InstallDestination[],
   replace: InstallDestinationId[],
+  options: ApplyOptions,
   authorization?: InstallAuthorization,
 ): InstallExamplesResult {
-  const empty = { created: [], overwritten: [], skipped: [] };
+  const empty = { created: [], overwritten: [], skipped: [], notInstalled: [], removed: [] };
   let resolution: Resolution;
   try {
     resolution = resolveAll(destinations);
@@ -567,7 +726,7 @@ function applyInstallExamplesWithAuthorization(
     for (const dest of plan) {
       if (
         !allowsOverwrite(dest.overwrite) &&
-        dest.files.some((file) => classify(file.src, file.real) === 'differ')
+        dest.files.some((file) => classify(file.bytes(), file.real) === 'differ')
       ) {
         return {
           ok: false,
@@ -603,12 +762,15 @@ function applyInstallExamplesWithAuthorization(
   const created: Groups = new Map();
   const overwritten: Groups = new Map();
   const skipped: Groups = new Map();
+  const removed: RetiredExample[] = [];
   const fail = (error: string): InstallExamplesResult => ({
     ok: false,
     error,
     created: report(created),
     overwritten: report(overwritten),
     skipped: report(skipped),
+    notInstalled: resolution.notInstalled,
+    removed,
   });
 
   for (const dest of plan) {
@@ -625,7 +787,7 @@ function applyInstallExamplesWithAuthorization(
             );
           }
         }
-        const cls = classify(file.src, file.real);
+        const cls = classify(file.bytes(), file.real);
         if (cls === 'identical' || (cls === 'differ' && !consented.has(dest.id))) {
           record(skipped, dest.id, file.rel);
           continue;
@@ -635,21 +797,45 @@ function applyInstallExamplesWithAuthorization(
         }
         // Bytes, not text: the bundle is a tree the build ships, and decoding a non-UTF-8 asset would both
         // corrupt it and leave it permanently `differ` against the byte-compare that classifies it.
-        if (!atomicWriteFileSync(file.real, readFileSync(file.src))) return fail(refusal(file.rel, dest.targetDir, 'escapes'));
+        if (!atomicWriteFileSync(file.real, file.bytes())) return fail(refusal(file.rel, dest.targetDir, 'escapes'));
         record(cls === 'create' ? created : overwritten, dest.id, file.rel);
       } catch (e) {
         return fail(`Could not install ${file.rel}: ${errMsg(e)}`);
       }
     }
   }
-  return { ok: true, created: report(created), overwritten: report(overwritten), skipped: report(skipped) };
+
+  if (options.removeRetired) {
+    const removeLeftover = options.removeLeftover ?? removeRetiredEntry;
+    const offered = authorization === undefined ? null : new Set(authorization.retired.map((r) => snapshotKey(r.destination, r.rel)));
+    for (const dest of resolution.destinations) {
+      for (const { rel, kind } of dest.retired) {
+        if (offered !== null && !offered.has(snapshotKey(dest.id, rel))) continue;
+        try {
+          removeLeftover(dest.jail, rel, kind);
+        } catch (e) {
+          return fail(`Could not remove the ${kind === 'retired-flow' ? 'retired' : 'old'} ${rel} from ${dest.targetDir}: ${errMsg(e)}`);
+        }
+        removed.push({ destination: dest.id, rel, kind });
+      }
+    }
+  }
+  return {
+    ok: true,
+    created: report(created),
+    overwritten: report(overwritten),
+    skipped: report(skipped),
+    notInstalled: resolution.notInstalled,
+    removed,
+  };
 }
 
 export function applyInstallExamples(
   destinations: InstallDestination[],
   replace: InstallDestinationId[],
+  options: ApplyOptions = { removeRetired: false },
 ): InstallExamplesResult {
-  return applyInstallExamplesWithAuthorization(destinations, replace);
+  return applyInstallExamplesWithAuthorization(destinations, replace, options);
 }
 
 function failedInstall(error: string): InstallExamplesResult {
@@ -659,6 +845,8 @@ function failedInstall(error: string): InstallExamplesResult {
     created: [],
     overwritten: [],
     skipped: [],
+    notInstalled: [],
+    removed: [],
   };
 }
 
@@ -691,6 +879,8 @@ export function createInstallExamplesCoordinator(
         ok: true,
         previewId,
         destinations: preparation.prepared.destinations,
+        retired: preparation.prepared.retired,
+        retiredFallback: preparation.prepared.retiredFallback,
       };
     },
     apply(message) {
@@ -717,9 +907,13 @@ export function createInstallExamplesCoordinator(
           'install request names a replacement that was not offered in its preview',
         );
       }
+      if (message.removeRetired && confirmation.authorization.retired.length === 0) {
+        return failedInstall('install request asks to remove retired examples its preview did not offer');
+      }
       return applyInstallExamplesWithAuthorization(
         dirs(),
         message.replace,
+        { removeRetired: message.removeRetired },
         confirmation.authorization,
       );
     },

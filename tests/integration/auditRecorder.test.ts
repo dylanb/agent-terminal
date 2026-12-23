@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createAuditRecorder } from '../../src/main/auditRecorder';
-import { boundExternalText, parseAuditStream, reconstructTimeline, type AuditEvent } from '../../src/shared/audit';
+import { auditTimestamp, parseAuditStream, reconstructTimeline, type AuditEvent } from '../../src/shared/audit';
 import { auditFilePath, auditRepoDir } from '../../src/main/auditPaths';
 
-const D = new Date('2026-06-23T10:00:01.000Z');
+const D = new Date('2026-06-23T10:00:01.250Z');
 const NOT_STARTED = { status: 'not_started' as const, stepName: 'plan' };
 const IN_PROGRESS = { status: 'in_progress' as const, stepName: 'plan' };
 
@@ -25,7 +25,7 @@ describe('audit recorder — start opens the run file (§25.3/§25.4)', () => {
 
   const recorder = () => createAuditRecorder({ root, now: () => D, flowName: () => 'feature-dev' });
 
-  it('writes a header document and a flow.started event to <root>/<basename>/<flow>_<ts>.yaml', () => {
+  it('writes a header document, its start to the second, and a flow.started event to the millisecond to <root>/<basename>/<flow>_<ts>.yaml', () => {
     recorder().recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
 
     const file = auditFilePath(root, repo, 'feature-dev', D);
@@ -36,7 +36,7 @@ describe('audit recorder — start opens the run file (§25.3/§25.4)', () => {
       repoPath: repo,
       started: '2026-06-23T10:00:01Z',
     });
-    expect(parsed.events).toEqual([{ ts: '2026-06-23T10:00:01Z', type: 'flow.started', step: 'plan' }]);
+    expect(parsed.events).toEqual([{ ts: '2026-06-23T10:00:01.250Z', type: 'flow.started', step: 'plan' }]);
   });
 
   it('records nothing when the start did not take in_progress', () => {
@@ -93,6 +93,84 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
   const eventsIn = (file: string) =>
     parseAuditStream(readFileSync(join(auditRepoDir(root, repo), file), 'utf8')).events.map((e) => e.type);
 
+  it('neither appends to a file the repo\'s pointer names outside the audit root nor opens a run for it', () => {
+    const outside = join(repo, 'elsewhere.yaml');
+    const header = 'kind: header\nflow: feature-dev\nrepoPath: /somewhere/else\nstarted: 2026-06-23T10:00:01Z\n';
+    writeFileSync(outside, `---\n${header}`);
+    mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+    writeFileSync(join(repo, '.agent-terminal', 'audit-pointer.yaml'), `file: ${outside}\n`);
+
+    recorder().recordCommand(repo, 'flow', 'echo hi', 0);
+
+    expect({ outside: readFileSync(outside, 'utf8'), runDir: existsSync(auditRepoDir(root, repo)) }).toEqual({ outside: `---\n${header}`, runDir: false });
+  });
+
+  it('does not append to another repo\'s record that this repo\'s pointer names inside the audit root', () => {
+    const other = mkdtempSync(join(tmpdir(), 'audit-other-'));
+    try {
+      recorder().recordTransition(other, 'start', NOT_STARTED, IN_PROGRESS);
+      const otherFile = join(auditRepoDir(root, other), readdirSync(auditRepoDir(root, other)).find((f) => f.endsWith('.yaml'))!);
+      const before = readFileSync(otherFile, 'utf8');
+      mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+      writeFileSync(join(repo, '.agent-terminal', 'audit-pointer.yaml'), `file: ${otherFile}\n`);
+
+      const fresh = recorder();
+      fresh.recordCommand(repo, 'flow', 'echo hi', 0);
+      fresh.recordTransition(repo, 'advance', IN_PROGRESS, { status: 'in_progress', stepName: 'build' });
+
+      expect(readFileSync(otherFile, 'utf8')).toBe(before);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('logs a refused pointer once, without the raw control characters its text carries', () => {
+    const logged: unknown[][] = [];
+    mkdirSync(join(repo, '.agent-terminal'), { recursive: true });
+    writeFileSync(join(repo, '.agent-terminal', 'audit-pointer.yaml'), 'file: "/x\\e]0;PWNED\\a\\n[fake] audit ok"\n');
+    const rec = createAuditRecorder({ root, now: () => clock, flowName: () => 'feature-dev', log: (...args) => void logged.push(args) });
+
+    for (let i = 0; i < 3; i++) rec.recordCommand(repo, 'flow', 'echo hi', 0);
+
+    expect({ entries: logged.length, raw: logged.some((args) => args.some((a) => typeof a === 'string' && /[\u0000-\u001f\u007f]/.test(a))) }).toEqual({ entries: 1, raw: false });
+  });
+
+  it('does not append to the record of a same-named repo elsewhere that this repo\'s pointer names', () => {
+    const parents = [mkdtempSync(join(tmpdir(), 'audit-twin-a-')), mkdtempSync(join(tmpdir(), 'audit-twin-b-'))];
+    const [first, second] = parents.map((p) => join(p, 'proj'));
+    try {
+      for (const dir of [first, second]) mkdirSync(dir);
+      recorder().recordTransition(first, 'start', NOT_STARTED, IN_PROGRESS);
+      const firstFile = join(auditRepoDir(root, first), readdirSync(auditRepoDir(root, first)).find((f) => f.endsWith('.yaml'))!);
+      const before = readFileSync(firstFile, 'utf8');
+      mkdirSync(join(second, '.agent-terminal'), { recursive: true });
+      writeFileSync(join(second, '.agent-terminal', 'audit-pointer.yaml'), `file: ${firstFile}\n`);
+
+      const fresh = recorder();
+      fresh.recordCommand(second, 'flow', 'echo hi', 0);
+      fresh.recordTransition(second, 'advance', IN_PROGRESS, { status: 'in_progress', stepName: 'build' });
+
+      expect(readFileSync(firstFile, 'utf8')).toBe(before);
+    } finally {
+      for (const p of parents) rmSync(p, { recursive: true, force: true });
+    }
+  });
+
+  it('after a restart, keeps recording a run started through a link to the repo when the repo is reached by its real path', () => {
+    const linkParent = mkdtempSync(join(tmpdir(), 'audit-link-'));
+    const viaLink = join(linkParent, basename(repo));
+    try {
+      symlinkSync(repo, viaLink);
+      recorder().recordTransition(viaLink, 'start', NOT_STARTED, IN_PROGRESS);
+
+      recorder().recordTransition(repo, 'advance', IN_PROGRESS, { status: 'in_progress', stepName: 'build' });
+
+      expect(eventsIn(runFiles()[0])).toEqual(['flow.started', 'step.entered']);
+    } finally {
+      rmSync(linkParent, { recursive: true, force: true });
+    }
+  });
+
   it('appends advance/done events to the open run file', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
@@ -141,7 +219,7 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     expect(existsSync(auditRepoDir(root, repo))).toBe(false);
   });
 
-  it('records loop status/iteration/pr changes from the state.yaml mirror to the open run file', () => {
+  it('records loop status/iteration/pr changes from the §27 loop view to the open run file', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
     rec.recordLoop(repo, { status: 'planning', iteration: 1, pr: null });
@@ -165,40 +243,8 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     expect(existsSync(auditRepoDir(root, repo))).toBe(false);
   });
 
-  // §26.10 — the per-iteration cost event: the priced dollars + any unpriced model ids, tagged by iteration.
-  it('records a per-iteration cost event to the open run file', () => {
-    const rec = recorder();
-    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
-    rec.recordCost(repo, 2, { usd: 0.42, unpricedModels: ['x-unknown'] });
-    const events = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events;
-    expect(events.map((e) => e.type)).toEqual(['flow.started', 'loop.cost']);
-    expect(events[1]).toMatchObject({ type: 'loop.cost', iteration: 2, usd: 0.42, unpriced: ['x-unknown'] });
-  });
-
-  it('records nothing for a cost event when no run is open', () => {
-    recorder().recordCost(repo, 1, { usd: 1, unpricedModels: [] });
-    expect(existsSync(auditRepoDir(root, repo))).toBe(false);
-  });
-
-  // The model ids in BOTH cost events come from the same decoder over Claude Code's private log format, so
-  // the §26 event bounds them exactly as the §27 one does rather than writing the class raw into the same
-  // append-only file (CWE-117 / CWE-770). Authorized against AC 10 by the operator at the iter-10 gate:
-  // what the RECORD carries moves, §26's numbers and rendering do not.
-  it('bounds the model ids a per-iteration cost event writes into the append-only record', () => {
-    const hostile = `claude\u200e${'x'.repeat(500)}`;
-    const rec = recorder();
-    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
-    rec.recordCost(repo, 3, { usd: 1, unpricedModels: [hostile, ...Array.from({ length: 60 }, (_, i) => `m-${i}`)] });
-    const events = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events;
-    const carried = (events[1] as Extract<AuditEvent, { type: 'loop.cost' }>).unpriced;
-
-    expect(carried[0]).toBe(boundExternalText(hostile));
-    expect(carried.length).toBeLessThan(61);
-    expect(carried.every((m) => m.length <= 200 && !m.includes('\u200e'))).toBe(true);
-  });
-
-  // §27.11 — the §27 whole-run figure, recorded additively while the run is open. It carries no iteration:
-  // a whole-run total that fabricated one would be indistinguishable from §26's per-iteration series.
+  // §24.2.3 T4 — the OS can refuse to deliver a raise (macOS denies an unsigned bundle outright). A
+  // rejected raise must never look like a raise that was never attempted.
   it('records the §27 whole-run cost event to the open run file', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
@@ -241,18 +287,7 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     expect(recorder().recordAppCost(repo, { usd: 1, unpricedModels: [] })).toBe(true);
   });
 
-  // §26.7 — the per-iteration CI snapshot: display-only, recorded best-effort at the iteration boundary.
-  it('records a per-iteration CI snapshot event to the open run file', () => {
-    const rec = recorder();
-    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
-    rec.recordCi(repo, 2, { total: 4, passed: 2, failed: 1, pending: 1 });
-    const events = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events;
-    expect(events.map((e) => e.type)).toEqual(['flow.started', 'loop.ci']);
-    expect(events[1]).toMatchObject({ type: 'loop.ci', iteration: 2, total: 4, passed: 2, failed: 1, pending: 1 });
-  });
 
-  // §24.2.3 T4 — the OS can refuse to deliver a raise (macOS denies an unsigned bundle outright). A
-  // rejected raise must never look like a raise that was never attempted.
   it('records a rejected OS notification to the open run file', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
@@ -276,11 +311,6 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     expect(existsSync(auditRepoDir(root, repo))).toBe(false);
   });
 
-  it('records nothing for a CI event when no run is open', () => {
-    recorder().recordCi(repo, 1, { total: 1, passed: 1, failed: 0, pending: 0 });
-    expect(existsSync(auditRepoDir(root, repo))).toBe(false);
-  });
-
   it('re-records the initial loop status after a fresh start (per-run diff resets)', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
@@ -298,6 +328,20 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
     rec.recordInputs(repo, { ticket: '176' }, { ticket: 'github-ticket' });
     expect(eventsIn(runFiles()[0])).toEqual(['flow.started', 'input.resolved', 'ticket.assoc']);
+  });
+
+  it('records a step\'s decision to the open run file', () => {
+    const rec = recorder();
+    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
+    rec.recordDecision(repo, 'plan', 'b');
+    const events = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events;
+    expect(events.map((e) => e.type)).toEqual(['flow.started', 'decision']);
+    expect(events[1]).toMatchObject({ type: 'decision', step: 'plan', value: 'b' });
+  });
+
+  it('records nothing for a decision when no run is open', () => {
+    recorder().recordDecision(repo, 'plan', 'b');
+    expect(existsSync(auditRepoDir(root, repo))).toBe(false);
   });
 
   it('records nothing for resolved inputs when no run is open', () => {
@@ -372,7 +416,7 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
     const cmd = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events.find(
       (e): e is Extract<AuditEvent, { type: 'command' }> => e.type === 'command',
     );
-    expect(cmd).toEqual({ ts: '2026-06-23T10:00:01Z', type: 'command', source: 'bootstrap', cmd: 'agent-loop pickup 176', exit: 127 });
+    expect(cmd).toEqual({ ts: '2026-06-23T10:00:01.250Z', type: 'command', source: 'bootstrap', cmd: 'agent-loop pickup 176', exit: 127 });
   });
 
   it('records nothing for a command when no run is open', () => {
@@ -480,5 +524,52 @@ describe('audit recorder — terminate finalization (§25.4 / #26)', () => {
     clock = new Date('2026-06-25T14:12:00Z');
     recorder().recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
     expect(runFiles()).toHaveLength(2);
+  });
+});
+
+// `loop.cost` and `loop.ci` are CLOSED to new writers. The READER still folds both (audit.test.ts)
+// so a pre-sweep stream reconstructs whole, but the writer half is retired: NO production emitter may
+// produce either kind, or one union member would carry two meanings on the unversioned, never-migrated
+// append-only log and `reconstructTimeline` would merge pre- and post-sweep records (N7/#92 takes distinct
+// `app.cost`/`app.ci` names instead). This guards the failure mode the sweep left unpinned: a re-added emitter
+// method on the §25 writer compiles clean and leaves the behavioural suite green because nothing drives it.
+describe('audit writer — the retired cost/ci kinds stay closed to new writers', () => {
+  const writerSrc = readFileSync(new URL('../../src/main/auditRecorder.ts', import.meta.url), 'utf8');
+
+  // The writer neither declares the retired union (that is the reader, `audit.ts`) nor reads these kinds, so
+  // the token appears in the writer ONLY if something emits it. Match the whole `loop.cost` / `loop.ci` token
+  // (a trailing non-word boundary rules out `loop.circular`) in ANY quote form — `'…'`, `"…"`, or a template
+  // `` `…` `` — so the guard cannot be evaded by swapping quotes, the exact escape a string-literal match left open.
+  for (const kind of ['loop.cost', 'loop.ci']) {
+    it(`the §25 writer constructs no ${kind} event`, () => {
+      const token = new RegExp(`\\bloop\\.${kind.slice('loop.'.length)}\\b`);
+      expect(token.test(writerSrc), `src/main/auditRecorder.ts must not name a ${kind} event (§H.1: closed to new writers)`).toBe(false);
+    });
+  }
+});
+
+// #137 — the Start reads the clock once: the run's §25 file and header take the Start's instant and flow name,
+// never the recorder's own clock or a live flow-name read.
+describe('audit recorder — the start leg takes the run\'s Start identity (#137)', () => {
+  let root: string;
+  let repo: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'audit-root-'));
+    repo = mkdtempSync(join(tmpdir(), 'audit-repo-'));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  it('names the file and stamps the header from the Start instant and flow, a second before the recorder\'s clock', () => {
+    const startedAt = Date.parse('2026-06-23T10:00:01.999Z');
+    const later = new Date(startedAt + 1_000);
+    createAuditRecorder({ root, now: () => later, flowName: () => 'another-flow' }).recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS, { startedAt, flow: 'Auto Gate Flow' });
+
+    const file = auditFilePath(root, repo, 'Auto Gate Flow', new Date(startedAt));
+    expect(readdirSync(auditRepoDir(root, repo))).toEqual([basename(file)]);
+    expect(parseAuditStream(readFileSync(file, 'utf8')).header).toMatchObject({ flow: 'Auto Gate Flow', started: auditTimestamp(new Date(startedAt)) });
   });
 });

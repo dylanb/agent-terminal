@@ -1,17 +1,41 @@
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { treeIsClean } from './gitTreeState';
 import { errMsg } from './errno';
 import { run, CommandFailure } from './appBootstrapCommand';
 import { createAppGitRemote, type AppGitRemote } from './appCommand';
 import {
   createOriginConfigReader,
-  soleOriginUrl,
-  type OriginDirection,
+  soleRemoteUrl,
+  type RemoteDirection,
 } from './originUrl';
 import { isGitObjectId } from '../shared/appBootstrap';
+import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
+
+// The remote-op-facing hardening: repository/protocol/credential neutralizers the fetch/push/ref paths need
+// on top of the shared local-exec set. A local read (frozen-tests §28.5.1) deliberately does not use these.
+const NETWORK_OP_HARDENING_ARGS = [
+  '-c',
+  'core.sshCommand=ssh',
+  '-c',
+  'credential.interactive=false',
+  '-c',
+  'protocol.allow=never',
+  '-c',
+  'protocol.ext.allow=never',
+  '-c',
+  'protocol.file.allow=always',
+  '-c',
+  'protocol.https.allow=always',
+  '-c',
+  'protocol.ssh.allow=always',
+];
+
+/** Every neutralizing `-c` arg prepended to each git invocation in the bootstrap wrapper: the shared
+ *  local-exec hardening (single-sourced in gitHardening.ts) followed by the remote-op hardening. */
+export function bootstrapProtectedArgs(disabledHooksPath: string): string[] {
+  return [...coreExecHardeningArgs(disabledHooksPath), ...NETWORK_OP_HARDENING_ARGS];
+}
 import {
   createGitHubRepositorySource,
   type GitHubRepositorySource,
@@ -23,23 +47,7 @@ import {
   type AppBootstrapGitFaults,
 } from './bootstrapPorts';
 
-function isUnsafeLocalGitConfigKey(key: string): boolean {
-  const normalized = key.toLowerCase();
-  return (
-    normalized === 'core.askpass' ||
-    normalized === 'core.fsmonitor' ||
-    normalized === 'core.gitproxy' ||
-    normalized === 'core.hookspath' ||
-    normalized === 'core.sshcommand' ||
-    normalized === 'core.worktree' ||
-    /^credential(?:\..+)?\.helper$/.test(normalized) ||
-    /^filter\..+\.(?:clean|process|smudge)$/.test(normalized) ||
-    /^protocol\..+\.allow$/.test(normalized) ||
-    /^remote\..+\.(?:receivepack|uploadpack|vcs)$/.test(normalized)
-  );
-}
-
-function isApprovedGitRemote(url: string): boolean {
+export function isApprovedGitRemote(url: string): boolean {
   if (/[\0-\x1f\x7f]/.test(url)) return false;
   if (/^(?:https|ssh):\/\/\S+$/i.test(url)) return true;
   if (/^(?:[^@:/\s]+@)?[^:/\s]+:[^\r\n]+$/.test(url)) return true;
@@ -81,44 +89,12 @@ export function createRealAppBootstrapGit(
   const originConfig = createOriginConfigReader((args) =>
     git(args, 'origin resolution failed'),
   );
-  const disabledHooksPath = join(
-    tmpdir(),
-    `agent-terminal-disabled-hooks-${randomUUID()}`,
-  );
-  const protectedArgs = [
-    '-c',
-    `core.hooksPath=${disabledHooksPath}`,
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'core.sshCommand=ssh',
-    '-c',
-    'credential.interactive=false',
-    '-c',
-    'protocol.allow=never',
-    '-c',
-    'protocol.ext.allow=never',
-    '-c',
-    'protocol.file.allow=always',
-    '-c',
-    'protocol.https.allow=always',
-    '-c',
-    'protocol.ssh.allow=always',
-  ];
+  const disabledHooksPath = freshDisabledHooksDir();
+  const protectedArgs = bootstrapProtectedArgs(disabledHooksPath);
   const git = (args: string[], failure: string): Promise<string> =>
     run('git', [...protectedArgs, ...args], repoDir, failure);
   remote = createAppGitRemote(repoDir, protectedArgs);
-  const assertSafeLocalConfig = async (): Promise<void> => {
-    const keys = await git(
-      ['config', '--local', '--name-only', '--null', '--list'],
-      'repository-local Git configuration check failed',
-    );
-    if (keys.split('\0').some(isUnsafeLocalGitConfigKey)) {
-      throw new Error('unsafe repository-local Git configuration');
-    }
-  };
   const assertSafeRepository = async (): Promise<void> => {
-    await assertSafeLocalConfig();
     const topLevel = (
       await git(
         ['rev-parse', '--show-toplevel'],
@@ -137,15 +113,10 @@ export function createRealAppBootstrapGit(
   };
   // One read, graded and used: a check over its own read of config leaves a window in which the value
   // the operation reaches is not the value the allow-list approved.
-  // TODO(dylanb): the destination is still config at operation time rather than the pushUrl/fetchUrl
-  // resolveGitHubRepository already validated against the pinned identity. Binding it there would make
-  // every fetch/push/ref-delete — including the offline rollback path — require a live `gh repo view`,
-  // and would refuse the non-GitHub remotes the port supports today. That is a design decision, not a
-  // local fix: it narrows this port to GitHub-only.
   const approvedOriginUrl = async (
-    direction: OriginDirection,
+    direction: RemoteDirection,
   ): Promise<string> => {
-    const url = await soleOriginUrl(originConfig, direction);
+    const url = await soleRemoteUrl(originConfig, direction);
     if (url === null || !isApprovedGitRemote(url)) {
       throw new Error('unsafe origin transport configuration');
     }

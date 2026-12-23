@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createFlowMachine, type FlowLoad } from '../../src/main/flow';
+import { createFlowMachine, MAX_SLICES, type FlowLoad, type FlowStepDef } from '../../src/main/flow';
 import { createFlowStateStore, type FlowStateStore, type PersistedFlowState } from '../../src/main/flowState';
-import { mkGate } from '../helpers/loopGate';
+import type { FlowLoopView } from '../../src/shared/ipc';
+import { MAX_ECHOED_LOAD_ERROR_LENGTH } from '../../src/shared/controlChars';
 
 // §24.2.2 S1 — the walking-skeleton workflow state machine (lifecycle not_started → in_progress → done,
 // done terminal). The observable contract is the state view and thrown errors on illegal transitions.
@@ -13,7 +14,7 @@ const LOAD: FlowLoad = { ok: true, definition: { name: 'f', steps: [{ id: 'step-
 
 /** An in-memory store over a caller-owned progression slot. `write` replaces the whole document, as the
  *  real store's does, so a name absent from the written state is a name cleared — not one retained. */
-const memStore = (read: () => PersistedFlowState | null, set: (s: PersistedFlowState) => void): FlowStateStore => {
+const memStore = (read: () => PersistedFlowState | null, set: (s: PersistedFlowState) => void): Omit<FlowStateStore, 'clearProgression'> => {
   let named: string | null = null;
   return {
     read,
@@ -271,80 +272,14 @@ describe('flow state machine — multi-step (§24.2.3 T1)', () => {
   });
 });
 
-// §26.10 — starting a flow records WHEN it started, so the cost meter can price only the turns this run
-// produced. The instant survives every transition within the run and is re-stamped by a fresh run.
-describe('flow state machine — the run`s start instant (§26.10)', () => {
-  const THREE: FlowLoad = {
-    ok: true,
-    definition: { name: 'f', steps: [{ id: 'groom', kind: 'manual' }, { id: 'plan', kind: 'manual' }] },
-    flowDir: '/tmp/f/.agent-terminal',
-  };
-  let dir: string;
-  const at = (ms: number) => () => ms;
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'flow-started-'));
-  });
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('stamps the start instant when the flow begins', () => {
-    const store = createFlowStateStore(dir);
-    createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, at(1000)).start();
-    expect(store.read()?.startedAt).toBe(1000);
-  });
-
-  it('a not_started flow has no start instant', () => {
-    const store = createFlowStateStore(dir);
-    createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, at(1000)).state();
-    expect(store.read()?.startedAt).toBeUndefined();
-  });
-
-  it('advancing through the flow preserves the original start instant', () => {
-    const store = createFlowStateStore(dir);
-    const flow = createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, at(1000));
-    flow.start();
-    flow.advance();
-    expect(store.read()?.startedAt).toBe(1000);
-  });
-
-  it('terminating clears the start instant, so the next run cannot inherit it', () => {
-    const store = createFlowStateStore(dir);
-    const flow = createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, at(1000));
-    flow.start();
-    flow.terminate();
-    expect(store.read()?.startedAt).toBeUndefined();
-  });
-
-  it('restarting a finished flow re-stamps the instant, so its cost starts from zero', () => {
-    const store = createFlowStateStore(dir);
-    let clock = 1000;
-    const flow = createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, () => clock);
-    flow.start();
-    flow.advance();
-    flow.advance(); // → done
-    clock = 5000;
-    flow.restart();
-    expect(store.read()?.startedAt).toBe(5000);
-  });
-
-  it('reverting from the first step to not_started clears the instant, like terminate (no window for a run that did not begin)', () => {
-    const store = createFlowStateStore(dir);
-    const flow = createFlowMachine(THREE, store, undefined, undefined, undefined, undefined, at(1000));
-    flow.start(); // in_progress on the first step, stamps startedAt
-    flow.revertStep('groom'); // first step has no previous → not_started
-    expect(flow.state().status).toBe('not_started');
-    expect(store.read()?.startedAt).toBeUndefined();
-  });
-});
-
-// Slice B (§26.9) — a bootstrap that fails after its step was entered must not strand the flow on a
+// §18.3 / §27 — a bootstrap that fails after its step was entered must not strand the flow on a
 // half-entered loop step. revertStep(fromStepId) walks ONE step back, staying in_progress, WITHOUT
 // re-running the previous step's entry actions (the inverse of an advance, like undo but mid-flow) and
-// PRESERVING resolved inputs so the operator can fix the cause and re-advance. It is a no-op guard, not
+// PRESERVING resolved inputs so the operator can fix the cause and re-advance; from the first step there is no
+// previous step, so it resets the run to never-started as a Terminate does (§18.7.4). It is a no-op guard, not
 // a throwing transition: it fires from an async pickup `.then()`, so a stale call (the flow already
 // moved on) must be inert rather than an unhandled rejection.
-describe('flow state machine — revertStep (§26.9 bootstrap-failure rollback)', () => {
+describe('flow state machine — revertStep (§18.3 bootstrap-failure rollback)', () => {
   const THREE: FlowLoad = {
     ok: true,
     definition: {
@@ -411,7 +346,7 @@ describe('flow state machine — revertStep (§26.9 bootstrap-failure rollback)'
     expect(flow.revertStep('implement').status).toBe('done');
   });
 
-  it('reverts a first-step loop to not_started (no previous step), a recoverable state', () => {
+  it('resets a first-step rollback to never-started as a Terminate does, discarding resolved inputs (§18.7.4)', () => {
     const FIRST_LOOP: FlowLoad = {
       ok: true,
       definition: {
@@ -420,16 +355,26 @@ describe('flow state machine — revertStep (§26.9 bootstrap-failure rollback)'
       },
       flowDir: '/tmp/f/.agent-terminal',
     };
-    const flow = createFlowMachine(FIRST_LOOP);
-    flow.start(); // in_progress on the only (loop) step
-    const v = flow.revertStep('plan');
-    expect(v.status).toBe('not_started'); // Start re-enters the step and re-fires pickup
+    const dir = mkdtempSync(join(tmpdir(), 'flow-revert-first-'));
+    try {
+      const store = createFlowStateStore(dir);
+      store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: '176' } });
+      const flow = createFlowMachine(FIRST_LOOP, store);
+      const v = flow.revertStep('plan');
+      expect(v.status).toBe('not_started');
+      const persisted = createFlowStateStore(dir).read();
+      expect(persisted?.status).toBe('not_started');
+      expect(persisted?.inputs ?? {}).toEqual({});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
-// §24.2.3 T2 — a loop step folds its agent-loop state.yaml as the view's read-only `loop` field; a
-// manual step never mirrors, and the mirror is re-read on each view so it stays live.
-describe('flow state machine — loop-step state.yaml mirror (§24.2.3 T2)', () => {
+// §27.15 — a loop step folds the §27 loop-view provider's result as the view's read-only `loop` field;
+// a manual step never consults the provider, and the provider is re-read on each view so the loop view
+// stays live. (Engine selection by binding is flowLoopNamespace.test.ts; def→view is loopViewV2.)
+describe('flow state machine — loop-step §27 loop view (§27.15)', () => {
   const MIXED: FlowLoad = {
     ok: true,
     definition: {
@@ -441,65 +386,35 @@ describe('flow state machine — loop-step state.yaml mirror (§24.2.3 T2)', () 
     },
     flowDir: '/tmp/f/.agent-terminal',
   };
-  const mirror = { status: 'awaiting-human-pr-approval', iteration: 9, pr: 179, branch: 'b', linkedIssues: [176] };
+  const gateView: FlowLoopView = { status: 'awaiting-human-pr-approval', iteration: 9, pr: 179, branch: 'b', ready: false, actionable: true, humanNeeded: true };
 
-  it('folds the mirror onto a loop step view but NOT a manual step view', () => {
-    const flow = createFlowMachine(MIXED, undefined, undefined, () => mirror);
-    expect(flow.state().loop).toBeUndefined();
+  it('folds the provider view onto a loop step view but NOT a manual step view', () => {
+    const flow = createFlowMachine(MIXED, undefined, undefined, () => gateView);
+    expect(flow.state().loop).toBeUndefined(); // still on the manual groom step
     flow.start();
-    const v = flow.advance();
-    expect(v.loop).toMatchObject({ status: 'awaiting-human-pr-approval', iteration: 9, pr: 179 });
+    const v = flow.advance(); // enter the loop step
+    expect(v.loop).toEqual(gateView);
   });
 
-  it('omits loop when the mirror is unavailable (missing/corrupt state.yaml → null)', () => {
-    const flow = createFlowMachine(MIXED, undefined, undefined, () => null);
-    flow.start();
-    expect(flow.advance().loop).toBeUndefined();
-  });
-
-  it('reflects the live mirror — a later read sees the updated state.yaml', () => {
-    let live = mirror;
+  it('reflects the live provider — a later read sees the updated loop view', () => {
+    let live: FlowLoopView = gateView;
     const flow = createFlowMachine(MIXED, undefined, undefined, () => live);
     flow.start();
     flow.advance();
     expect(flow.state().loop?.status).toBe('awaiting-human-pr-approval');
-    live = { status: 'awaiting-team-review', iteration: 10, pr: 179, branch: 'b', linkedIssues: [176] };
+    live = { status: 'awaiting-team-review', iteration: 10, pr: 179, branch: 'b', ready: true, actionable: false, humanNeeded: false };
     expect(flow.state().loop?.status).toBe('awaiting-team-review');
     expect(flow.state().loop?.iteration).toBe(10);
-  });
-
-  it('resolves the step\'s bound LoopDef so readiness + gate options are gate-driven', () => {
-    const def = {
-      name: 'impl-loop',
-      phases: [],
-      rosters: [],
-      defaultRosterId: '',
-      artifacts: {},
-      workArtifact: '',
-      origin: 'operator-config' as const,
-      gates: [
-        mkGate({ id: 'awaiting-human-pr-approval', kind: 'approve-required', humanOptions: ['approve', 'request-changes', 'impasse'], terminal: false }),
-        mkGate({ id: 'awaiting-team-review', kind: 'terminal', humanOptions: [], terminal: true }),
-      ],
-    };
-    let live = mirror;
-    const flow = createFlowMachine(MIXED, undefined, undefined, () => live, (name) => (name === 'impl-loop' ? def : null));
-    flow.start();
-    flow.advance();
-    expect(flow.state().loop?.ready).toBe(false);
-    expect(flow.state().loop?.gateOptions).toEqual(['approve', 'request-changes', 'impasse']);
-    live = { status: 'awaiting-team-review', iteration: 10, pr: 179, branch: 'b', linkedIssues: [176] };
-    expect(flow.state().loop?.ready).toBe(true);
-    expect(flow.state().loop?.gateOptions).toBeUndefined();
   });
 });
 
 // The ticket + PR a flow is working surface as a `refs` field GATED BY FLOW PROGRESS (§24.2.3 T7): the
-// github-ticket / pr inputs surface only once the step that requests them is entered; the loop's
-// linked_issues ticket, its state.yaml pr, and the loop mirror surface only once a loop step is entered,
-// staying until a terminate/restart resets the flow. Numbers only — descriptions are fetched lazily by
-// the renderer.
+// github-ticket / pr typed inputs surface only once the step that requests them is entered, and stay
+// until a terminate/restart resets the flow. Numbers only — descriptions are fetched lazily by the
+// renderer. Refs come from the flow's typed inputs ALONE; the retired engine's state-mirror
+// linked_issues/pr fallback went with its bridge.
 describe('flow state machine — ticket/PR refs (progress-gated)', () => {
+  const APP_LOOP_VIEW: FlowLoopView = { status: 'planning', iteration: 1, pr: null, branch: null, ready: false, actionable: false, humanNeeded: false };
   const TICKET_FLOW: FlowLoad = {
     ok: true,
     definition: {
@@ -511,101 +426,46 @@ describe('flow state machine — ticket/PR refs (progress-gated)', () => {
     },
     flowDir: '/tmp/f/.agent-terminal',
   };
-  const mirror = (over: Partial<{ pr: number | null; linkedIssues: number[] }> = {}) => ({
-    status: 'planning',
-    iteration: 1,
-    pr: over.pr ?? null,
-    branch: null,
-    linkedIssues: over.linkedIssues ?? [],
-  });
 
   // --- the github-ticket input is gated on entering the step that requests it ---
   it('does NOT surface a persisted github-ticket input value until its step is entered', () => {
     // The value is on disk (inputs are flow-wide), but the flow is still on the pre-input groom step.
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'groom', status: 'in_progress', inputs: { ticket: '176' } });
-    const flow = createFlowMachine(TICKET_FLOW, store, undefined, () => mirror());
+    const flow = createFlowMachine(TICKET_FLOW, store);
     expect(flow.state().refs).toBeUndefined();
   });
 
   it('surfaces the github-ticket input value once its requesting step is entered', () => {
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: '176' } });
-    const flow = createFlowMachine(TICKET_FLOW, store, undefined, () => mirror());
+    const flow = createFlowMachine(TICKET_FLOW, store);
     expect(flow.state().refs?.ticket).toBe(176);
   });
 
-  it('prefers the github-ticket input over linked_issues when BOTH are present', () => {
-    // Pins precedence: a mutation swapping the `??` operands would otherwise pass the suite.
-    const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
-    store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: '176' } });
-    const flow = createFlowMachine(TICKET_FLOW, store, undefined, () => mirror({ linkedIssues: [999] }));
-    expect(flow.state().refs?.ticket).toBe(176);
-  });
-
-  // --- the loop's linked_issues ticket, state.yaml pr, and mirror are gated on entering a loop step ---
-  it('does NOT surface the loop linked_issues, pr, or mirror on a pre-loop manual step', () => {
-    const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
-    flow.start(); // step 0 is the manual `groom` step — the loop step has not been entered
-    const v = flow.state();
-    expect(v.refs).toBeUndefined();
-    expect(v.loop).toBeUndefined();
-  });
-
-  it('surfaces the loop linked_issues ticket, pr, and mirror once the loop step is entered', () => {
-    const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25, 26] }));
-    flow.start();
-    flow.advance(); // enter the plan loop step
-    const v = flow.state();
-    expect(v.refs).toEqual({ ticket: 25, pr: 179 });
-    expect(v.loop?.pr).toBe(179);
-  });
-
-  it('falls back to linked_issues when the github-ticket input is present but non-numeric', () => {
+  it('omits the ticket ref when the only github-ticket input is non-numeric', () => {
+    // numericInput rejects a non-digit value, and there is no other ticket source now — no linked_issues fallback.
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: 'abc' } });
-    const flow = createFlowMachine(TICKET_FLOW, store, undefined, () => mirror({ linkedIssues: [25] }));
-    expect(flow.state().refs?.ticket).toBe(25);
-  });
-
-  it('omits refs entirely when neither a ticket nor a PR resolves, even on the loop step', () => {
-    const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror());
-    flow.start();
-    flow.advance();
+    const flow = createFlowMachine(TICKET_FLOW, store);
     expect(flow.state().refs).toBeUndefined();
   });
 
-  // --- the pr branch's precedence/fallback twins of the github-ticket tests above ---
-  // A loop step that also declares a pr-typed input, so entering it makes BOTH the pr input and the
-  // loop's state.yaml pr eligible — the only shape that pins which source wins.
-  const PR_LOOP_FLOW: FlowLoad = {
-    ok: true,
-    definition: {
-      name: 'f',
-      steps: [
-        { id: 'groom', kind: 'manual' },
-        { id: 'ship', kind: 'loop', loop: 'ship-loop', bootstrap: 'pickup', inputs: [{ name: 'thepr', type: 'pr', required: true }] },
-      ],
-    },
-    flowDir: '/tmp/f/.agent-terminal',
-  };
-
-  it('prefers the pr-typed input over the loop state.yaml pr when BOTH are present', () => {
-    // Pins precedence: a mutation swapping the `??` operands on the pr branch would otherwise pass.
+  it.each(['0', '042', '1e2'])('omits the ticket ref when the github-ticket input is %j, which is not an issue number', (value) => {
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
-    store.write({ step: 'ship', status: 'in_progress', inputs: { thepr: '512' } });
-    const flow = createFlowMachine(PR_LOOP_FLOW, store, undefined, () => mirror({ pr: 179 }));
-    expect(flow.state().refs?.pr).toBe(512);
+    store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: value } });
+    const flow = createFlowMachine(TICKET_FLOW, store);
+    expect(flow.state().refs).toBeUndefined();
   });
 
-  it('falls back to the loop state.yaml pr when the pr-typed input is present but non-numeric', () => {
-    const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
-    store.write({ step: 'ship', status: 'in_progress', inputs: { thepr: 'abc' } });
-    const flow = createFlowMachine(PR_LOOP_FLOW, store, undefined, () => mirror({ pr: 179 }));
-    expect(flow.state().refs?.pr).toBe(179);
+  it('omits refs entirely when no typed input resolves, even on the loop step', () => {
+    const flow = createFlowMachine(TICKET_FLOW);
+    flow.start();
+    flow.advance(); // enter the plan loop step with no input provided
+    expect(flow.state().refs).toBeUndefined();
   });
 
-  // --- a pr-typed input surfaces refs.pr with no loop at all, once its step is entered ---
+  // --- a pr-typed input surfaces refs.pr, gated on entering its step; no loop needed ---
   const PR_INPUT_FLOW: FlowLoad = {
     ok: true,
     definition: { name: 'f', steps: [{ id: 'review', kind: 'manual', inputs: [{ name: 'thepr', type: 'pr', required: true }] }] },
@@ -615,12 +475,12 @@ describe('flow state machine — ticket/PR refs (progress-gated)', () => {
   it('surfaces a pr-typed input value as refs.pr once its step is entered (no loop needed)', () => {
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'review', status: 'in_progress', inputs: { thepr: '512' } });
-    const flow = createFlowMachine(PR_INPUT_FLOW, store, undefined, () => null);
+    const flow = createFlowMachine(PR_INPUT_FLOW, store);
     expect(flow.state().refs?.pr).toBe(512);
   });
 
   it('does NOT surface the pr input before its step is entered (not_started)', () => {
-    const flow = createFlowMachine(PR_INPUT_FLOW, undefined, undefined, () => null);
+    const flow = createFlowMachine(PR_INPUT_FLOW);
     expect(flow.state().refs).toBeUndefined();
   });
 
@@ -640,88 +500,10 @@ describe('flow state machine — ticket/PR refs (progress-gated)', () => {
   it('does NOT surface a persisted pr-input value until its requesting (later) step is entered', () => {
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'a', status: 'in_progress', inputs: { thepr: '512' } });
-    const flow = createFlowMachine(PR_INPUT_LATER_FLOW, store, undefined, () => null);
+    const flow = createFlowMachine(PR_INPUT_LATER_FLOW, store);
     expect(flow.state().refs).toBeUndefined(); // on step 'a', before the pr step
     flow.advance(); // enter 'review' (the pr step)
     expect(flow.state().refs?.pr).toBe(512);
-  });
-
-  // --- sticky within a run: once a loop step is entered, its refs + mirror persist onto a later step ---
-  const STICKY_FLOW: FlowLoad = {
-    ok: true,
-    definition: {
-      name: 'f',
-      steps: [
-        { id: 'groom', kind: 'manual' },
-        { id: 'build', kind: 'loop', loop: 'impl-loop' },
-        { id: 'wrap', kind: 'manual' },
-      ],
-    },
-    flowDir: '/tmp/f/.agent-terminal',
-  };
-
-  it('keeps the loop refs and mirror visible on a post-loop manual step (sticky for the run)', () => {
-    const flow = createFlowMachine(STICKY_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
-    flow.start();
-    flow.advance(); // enter build (the loop step)
-    flow.advance(); // advance to wrap (a manual step AFTER the loop)
-    const v = flow.state();
-    expect(v.refs).toEqual({ ticket: 25, pr: 179 });
-    expect(v.loop?.pr).toBe(179);
-  });
-
-  // The not_started gate (entered=[]) must hold even when the FIRST step is a loop/input step — an index
-  // reset alone would otherwise reopen the gate at step 0. Pins the `status === 'not_started'` branch.
-  const LOOP_FIRST_FLOW: FlowLoad = {
-    ok: true,
-    definition: {
-      name: 'f',
-      steps: [{ id: 'build', kind: 'loop', loop: 'impl-loop', inputs: [{ name: 'ticket', type: 'github-ticket', required: true }] }],
-    },
-    flowDir: '/tmp/f/.agent-terminal',
-  };
-
-  it('keeps the display closed at not_started even when the first step is the loop step', () => {
-    const flow = createFlowMachine(LOOP_FIRST_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
-    const v = flow.state(); // not_started — nothing entered, so the gate is closed
-    expect(v.refs).toBeUndefined();
-    expect(v.loop).toBeUndefined();
-  });
-
-  it('recloses the display after terminate even when the first step is the loop step', () => {
-    const flow = createFlowMachine(LOOP_FIRST_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
-    flow.start(); // enter the loop step → visible
-    expect(flow.state().refs).toEqual({ ticket: 25, pr: 179 });
-    flow.terminate(); // → not_started, index 0
-    expect(flow.state().refs).toBeUndefined();
-    expect(flow.state().loop).toBeUndefined();
-  });
-
-  // Two loop steps bound to DISTINCT LoopDefs: the mirror binds to the most-recently-entered loop step's
-  // def, including on a later manual step (a first-wins reduce would surface the wrong gate options).
-  const TWO_LOOP_FLOW: FlowLoad = {
-    ok: true,
-    definition: {
-      name: 'f',
-      steps: [
-        { id: 'first', kind: 'loop', loop: 'loop-a' },
-        { id: 'second', kind: 'loop', loop: 'loop-b' },
-        { id: 'wrap', kind: 'manual' },
-      ],
-    },
-    flowDir: '/tmp/f/.agent-terminal',
-  };
-  const defA = { name: 'loop-a', phases: [], rosters: [], defaultRosterId: '', artifacts: {}, workArtifact: '', origin: 'operator-config' as const, gates: [mkGate({ id: 'planning', kind: 'approve-required', humanOptions: ['approve'], terminal: false })] };
-  const defB = { name: 'loop-b', phases: [], rosters: [], defaultRosterId: '', artifacts: {}, workArtifact: '', origin: 'operator-config' as const, gates: [mkGate({ id: 'planning', kind: 'approve-required', humanOptions: ['approve', 'impasse'], terminal: false })] };
-
-  it('binds the mirror to the most recently entered loop step LoopDef, across two loops and onto a later manual step', () => {
-    const flow = createFlowMachine(TWO_LOOP_FLOW, undefined, undefined, () => mirror(), (name) => (name === 'loop-a' ? defA : name === 'loop-b' ? defB : null));
-    flow.start(); // first (loop-a)
-    expect(flow.state().loop?.gateOptions).toEqual(['approve']);
-    flow.advance(); // second (loop-b)
-    expect(flow.state().loop?.gateOptions).toEqual(['approve', 'impasse']);
-    flow.advance(); // wrap (manual, post-loop) → still loop-b, the most-recently-entered loop
-    expect(flow.state().loop?.gateOptions).toEqual(['approve', 'impasse']);
   });
 
   // Two github-ticket inputs in different steps: the ref VALUE comes from the FIRST such input and the
@@ -741,54 +523,125 @@ describe('flow state machine — ticket/PR refs (progress-gated)', () => {
   it('resolves the ticket from the first github-ticket input, gated on entering that first step', () => {
     const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
     store.write({ step: 'a', status: 'in_progress', inputs: { ta: '11', tb: '22' } });
-    const flow = createFlowMachine(TWO_TICKET_FLOW, store, undefined, () => null);
+    const flow = createFlowMachine(TWO_TICKET_FLOW, store);
     expect(flow.state().refs?.ticket).toBe(11);
   });
 
+  // --- the §27 loop view is gated on entering a loop step, and is sticky within the run ---
+  const STICKY_FLOW: FlowLoad = {
+    ok: true,
+    definition: {
+      name: 'f',
+      steps: [
+        { id: 'groom', kind: 'manual' },
+        { id: 'build', kind: 'loop', loop: 'impl-loop' },
+        { id: 'wrap', kind: 'manual' },
+      ],
+    },
+    flowDir: '/tmp/f/.agent-terminal',
+  };
+
+  it('does NOT surface the loop view on a pre-loop manual step', () => {
+    const flow = createFlowMachine(STICKY_FLOW, undefined, undefined, () => APP_LOOP_VIEW);
+    flow.start(); // on the manual groom step — the loop step has not been entered
+    expect(flow.state().loop).toBeUndefined();
+  });
+
+  it('keeps the loop view visible on a post-loop manual step (sticky for the run)', () => {
+    const flow = createFlowMachine(STICKY_FLOW, undefined, undefined, () => APP_LOOP_VIEW);
+    flow.start();
+    flow.advance(); // enter build (the loop step) → visible
+    flow.advance(); // advance to wrap (a manual step AFTER the loop)
+    expect(flow.state().loop).toEqual(APP_LOOP_VIEW);
+  });
+
+  // The not_started gate (entered=[]) must hold even when the FIRST step is a loop/input step — an index
+  // reset alone would otherwise reopen the gate at step 0. Pins the `status === 'not_started'` branch.
+  const LOOP_FIRST_FLOW: FlowLoad = {
+    ok: true,
+    definition: {
+      name: 'f',
+      steps: [{ id: 'build', kind: 'loop', loop: 'impl-loop', inputs: [{ name: 'ticket', type: 'github-ticket', required: true }] }],
+    },
+    flowDir: '/tmp/f/.agent-terminal',
+  };
+
+  it('keeps the display closed at not_started even when the first step is the loop step', () => {
+    const flow = createFlowMachine(LOOP_FIRST_FLOW, undefined, undefined, () => APP_LOOP_VIEW);
+    const v = flow.state(); // not_started — nothing entered, so the gate is closed
+    expect(v.refs).toBeUndefined();
+    expect(v.loop).toBeUndefined();
+  });
+
+  // Two loop steps bound to DISTINCT §27 defs: the loop view binds to the MOST-RECENTLY-ENTERED loop
+  // step, including on a later manual step (a first-wins reduce would surface the wrong loop's view).
+  const TWO_LOOP_FLOW: FlowLoad = {
+    ok: true,
+    definition: {
+      name: 'f',
+      steps: [
+        { id: 'first', kind: 'loop', loop: 'loop-a' },
+        { id: 'second', kind: 'loop', loop: 'loop-b' },
+        { id: 'wrap', kind: 'manual' },
+      ],
+    },
+    flowDir: '/tmp/f/.agent-terminal',
+  };
+  const viewA: FlowLoopView = { status: 'planning', iteration: 1, pr: null, branch: null, ready: false, actionable: false, humanNeeded: false, gateOptions: ['approve'] };
+  const viewB: FlowLoopView = { status: 'planning', iteration: 1, pr: null, branch: null, ready: false, actionable: false, humanNeeded: false, gateOptions: ['approve', 'impasse'] };
+
+  it('binds the loop view to the most recently entered loop step, across two loops and onto a later manual step', () => {
+    const byName = (name: string): FlowLoopView => (name === 'loop-a' ? viewA : viewB);
+    const flow = createFlowMachine(TWO_LOOP_FLOW, undefined, undefined, byName);
+    flow.start(); // first (loop-a)
+    expect(flow.state().loop?.gateOptions).toEqual(['approve']);
+    flow.advance(); // second (loop-b)
+    expect(flow.state().loop?.gateOptions).toEqual(['approve', 'impasse']);
+    flow.advance(); // wrap (manual, post-loop) → still loop-b, the most-recently-entered loop
+    expect(flow.state().loop?.gateOptions).toEqual(['approve', 'impasse']);
+  });
+
   // Terminate/Restart reset the flow to its first step, closing every progress gate: the prior run's
-  // ticket/PR display clears with NO state.yaml write and stays clear until the flow re-enters a loop
-  // step (§24.2.3 T7).
+  // ticket/PR display and loop view clear with NO state write and stay clear until the flow re-enters a
+  // loop step (§24.2.3 T7).
   describe('terminate/restart close the progress gates', () => {
-    it('terminate() clears the loop-derived refs and mirror', () => {
-      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
-      flow.start();
-      flow.advance(); // on the loop step → refs visible
-      expect(flow.state().refs).toEqual({ ticket: 25, pr: 179 });
+    it('terminate() clears the typed-input refs and the loop view', () => {
+      const store = createFlowStateStore(mkdtempSync(join(tmpdir(), 'flow-refs-')));
+      store.write({ step: 'plan', status: 'in_progress', inputs: { ticket: '176' } });
+      const flow = createFlowMachine(TICKET_FLOW, store, undefined, () => APP_LOOP_VIEW);
+      expect(flow.state().refs).toEqual({ ticket: 176 });
+      expect(flow.state().loop).toEqual(APP_LOOP_VIEW);
       flow.terminate();
       const after = flow.state();
       expect(after.refs).toBeUndefined();
       expect(after.loop).toBeUndefined();
     });
 
-    it('restart() clears the display until the loop step is re-entered — state.yaml unchanged throughout', () => {
-      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
+    it('restart() clears the loop view until the loop step is re-entered', () => {
+      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => APP_LOOP_VIEW);
       flow.start();
-      flow.advance();
+      flow.advance(); // enter the loop step → visible
       flow.advance(); // → done (past the last step)
-      expect(flow.state().refs).toEqual({ ticket: 25, pr: 179 });
+      expect(flow.state().loop).toEqual(APP_LOOP_VIEW);
       flow.restart(); // → in_progress at the groom step; the loop step is no longer entered
-      expect(flow.state().refs).toBeUndefined();
       expect(flow.state().loop).toBeUndefined();
-      flow.advance(); // re-enter the loop step → the live loop is shown again
-      expect(flow.state().refs).toEqual({ ticket: 25, pr: 179 });
+      flow.advance(); // re-enter the loop step → the loop view is shown again
+      expect(flow.state().loop).toEqual(APP_LOOP_VIEW);
     });
 
-    it('does NOT re-reveal the loop while the same loop merely advances after a terminate', () => {
-      // The SAME agent loop keeps running and rewrites its state.yaml (iteration/status bump). With the
-      // flow at not_started and no loop step entered, the display must stay clear.
-      let live = mirror({ pr: 179, linkedIssues: [25] });
-      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => live);
+    it('does NOT re-reveal the loop view while the provider still answers after a terminate', () => {
+      // The §27 provider keeps answering (the underlying loop is still running), but with the flow at
+      // not_started and no loop step entered, the display must stay clear.
+      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => APP_LOOP_VIEW);
       flow.start();
       flow.advance();
-      expect(flow.state().refs).toEqual({ ticket: 25, pr: 179 });
+      expect(flow.state().loop).toEqual(APP_LOOP_VIEW);
       flow.terminate();
-      expect(flow.state().refs).toBeUndefined();
-      live = { status: 'building', iteration: 10, pr: 179, branch: null, linkedIssues: [25] }; // same loop, advanced
-      expect(flow.state().refs).toBeUndefined();
+      expect(flow.state().loop).toBeUndefined();
     });
 
     it('surfaces a typed-input ticket provided after restart once its requesting step is re-entered', () => {
-      const flow = createFlowMachine(TICKET_FLOW, undefined, undefined, () => mirror({ pr: 179, linkedIssues: [25] }));
+      const flow = createFlowMachine(TICKET_FLOW);
       flow.start();
       flow.advance();
       flow.advance(); // → done
@@ -796,7 +649,7 @@ describe('flow state machine — ticket/PR refs (progress-gated)', () => {
       expect(flow.state().refs).toBeUndefined();
       flow.advance(); // re-enter the plan step (which requests the ticket)
       flow.provideInput({ ticket: '99' }); // a fresh, flow-owned ticket
-      expect(flow.state().refs).toEqual({ ticket: 99, pr: 179 });
+      expect(flow.state().refs).toEqual({ ticket: 99 });
     });
   });
 });
@@ -1089,6 +942,24 @@ describe('flow machine typed-input bootstrap (§24.2.3 T3)', () => {
     const flow = createFlowMachine(LOAD, undefined, bootEnter);
     expect(() => flow.provideInput({ ticket: '176' })).toThrow();
   });
+
+  it('resolveInputs persists the value WITHOUT re-entering the step (§28.4.1 programmatic sourcing, not a prompt answer)', () => {
+    const store = createFlowStateStore(dir);
+    const flow = createFlowMachine(LOAD, store, bootEnter);
+    flow.start();
+    bootEnter.mockClear();
+    flow.resolveInputs({ slices: '3' });
+    // Unlike provideInput (which answers a step-entry prompt and re-enters), resolveInputs sets the input quietly:
+    // the plan-bundle gate resolves `slices` for the DOWNSTREAM refactor step, so re-entering plan-bundle here
+    // would wrongly restart its loop.
+    expect(bootEnter).not.toHaveBeenCalled();
+    expect(store.read()?.inputs).toEqual({ slices: '3' });
+  });
+
+  it('resolveInputs is illegal unless a step is being worked (in_progress)', () => {
+    const flow = createFlowMachine(LOAD, undefined, bootEnter);
+    expect(() => flow.resolveInputs({ slices: '3' })).toThrow();
+  });
 });
 
 // The flow-state.yaml on disk is the source of truth (§19.1): another process (the agent-loop CLI
@@ -1133,5 +1004,738 @@ describe('flow state machine — state() reflects external disk changes (§19.1)
     const s = flow.state();
     expect(s.status).toBe('not_started');
     expect(s.stepName).toBe('groom'); // back to the first step
+  });
+});
+
+// §28.4 loop-back (repeat) primitive — the flow-machine mechanism §28.2's slice-loop×N needs. A step
+// carrying `repeat: { backTo, countInput }` turns advance() OFF that step into a conditional back-jump:
+// while it has looped back fewer than `count` times (the value of the `countInput` flow input, the slice
+// count the plan decides), `index` jumps to `backTo`; otherwise advance() falls through as normal. The
+// observable contract is purely the step sequence advance() produces and what survives a relaunch — never
+// which private counter moved. Count is clamped [1, MAX_SLICES] so untrusted plan data can neither disable
+// the loop nor run it unbounded (CWE-20/770).
+describe('flow machine loop-back (repeat) primitive (§28.4 — impl-slice×N)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'flow-repeat-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // plan → red → green → refactor(repeat back_to=red, count_input=slices) → finalize
+  const repeatLoad: FlowLoad = {
+    ok: true,
+    definition: {
+      name: 'f',
+      steps: [
+        { id: 'plan', kind: 'manual' },
+        { id: 'red', kind: 'manual' },
+        { id: 'green', kind: 'manual' },
+        { id: 'refactor', kind: 'manual', repeat: { backTo: 'red', countInput: 'slices' } },
+        { id: 'finalize', kind: 'manual' },
+      ],
+    },
+    flowDir: '/tmp/f/.agent-terminal',
+  };
+
+  /** Advance to `done` (or a generous budget guarding against a runaway), counting how many times each
+   *  named step is entered — the only thing a caller can observe about the loop-back. */
+  const runCounting = (flow: ReturnType<typeof createFlowMachine>): Record<string, number> => {
+    const visits: Record<string, number> = {};
+    for (let i = 0; i < 10 * MAX_SLICES && flow.state().status !== 'done'; i++) {
+      const s = flow.state().stepName;
+      visits[s] = (visits[s] ?? 0) + 1;
+      flow.advance();
+    }
+    return visits;
+  };
+
+  it('loops back to back_to once per slice until the count is reached, then falls through to done', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: '3' });
+    const visits = runCounting(flow);
+    expect(flow.state().status).toBe('done');
+    expect(visits.red).toBe(3); // red re-entered once per slice
+    expect(visits.refactor).toBe(3);
+    expect(visits.finalize).toBe(1); // reached exactly once, after the last slice
+  });
+
+  it('advances a repeat step only once when no slice count is resolved (count defaults to 1 — no runaway)', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start(); // no provideInput: `slices` is unset
+    const visits = runCounting(flow);
+    expect(flow.state().status).toBe('done');
+    expect(visits.red).toBe(1);
+    expect(visits.refactor).toBe(1);
+  });
+
+  it('currentSlice() reports the impl-slice in progress — 1 at first RED, incrementing on each loop-back', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start(); // plan
+    flow.provideInput({ slices: '3' });
+    flow.advance(); // → red (slice 1)
+    expect([flow.state().stepName, flow.currentSlice()]).toEqual(['red', 1]);
+    flow.advance(); // → green
+    flow.advance(); // → refactor
+    flow.advance(); // loops back → red (slice 2)
+    expect([flow.state().stepName, flow.currentSlice()]).toEqual(['red', 2]);
+    flow.advance(); // → green
+    flow.advance(); // → refactor
+    flow.advance(); // loops back → red (slice 3)
+    expect([flow.state().stepName, flow.currentSlice()]).toEqual(['red', 3]);
+  });
+
+  it('currentSlice() is 1 for a flow with no repeat step (the unsliced default)', () => {
+    const noRepeat: FlowLoad = {
+      ok: true,
+      definition: { name: 'f', steps: [{ id: 'a', kind: 'manual' }, { id: 'b', kind: 'manual' }] },
+      flowDir: '/tmp/f/.agent-terminal',
+    };
+    const flow = createFlowMachine(noRepeat, createFlowStateStore(dir));
+    flow.start();
+    flow.advance();
+    expect(flow.currentSlice()).toBe(1);
+  });
+
+  it('clamps an over-cap slice count to MAX_SLICES (a plan cannot drive an unbounded loop, CWE-770)', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: String(MAX_SLICES + 25) });
+    const visits = runCounting(flow);
+    expect(flow.state().status).toBe('done');
+    expect(visits.refactor).toBe(MAX_SLICES);
+  });
+
+  it('treats a non-integer / negative slice count as 1 (validated at the read boundary, CWE-20)', () => {
+    for (const bad of ['-5', 'abc', '', '2.5']) {
+      const d = mkdtempSync(join(tmpdir(), 'flow-repeat-bad-'));
+      const flow = createFlowMachine(repeatLoad, createFlowStateStore(d));
+      flow.start();
+      flow.provideInput({ slices: bad });
+      const visits = runCounting(flow);
+      expect(visits.refactor).toBe(1);
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('persists the repeat iteration so a relaunch resumes the same slice, not slice 1', () => {
+    const flow1 = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow1.start();
+    flow1.provideInput({ slices: '3' });
+    flow1.advance(); // red (slice 1)
+    flow1.advance(); // green
+    flow1.advance(); // refactor (slice 1)
+    flow1.advance(); // loop back → red (slice 2)
+    expect(flow1.state().stepName).toBe('red');
+
+    // A fresh machine over the same on-disk state must know it is on slice 2: only slices 2 and 3 remain,
+    // so refactor is entered exactly twice more — not three times (which is what a lost counter would do).
+    const flow2 = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    const visits = runCounting(flow2);
+    expect(flow2.state().status).toBe('done');
+    expect(visits.refactor).toBe(2);
+  });
+
+  it('restart() clears the repeat counters so the next run loops afresh', () => {
+    const store = createFlowStateStore(dir);
+    const flow = createFlowMachine(repeatLoad, store);
+    flow.start();
+    flow.provideInput({ slices: '2' });
+    runCounting(flow); // run one full 2-slice pass to done
+    expect(flow.state().status).toBe('done');
+
+    flow.restart(); // done → in_progress at the first step, counters and inputs cleared
+    flow.provideInput({ slices: '2' });
+    const visits = runCounting(flow);
+    expect(visits.refactor).toBe(2); // loops again, not stuck at the exhausted prior count
+  });
+
+  it('terminate() clears the repeat counters so a fresh start loops afresh, not stuck at the exhausted count', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: '2' });
+    runCounting(flow); // run one full 2-slice pass to done
+    expect(flow.state().status).toBe('done');
+
+    flow.terminate(); // done → not_started; an abandoned flow carries no loop-back state forward
+    expect(flow.state().status).toBe('not_started');
+    flow.start(); // a fresh run must loop its slices from scratch, not resume the exhausted prior count
+    flow.provideInput({ slices: '2' });
+    const visits = runCounting(flow);
+    expect(visits.refactor).toBe(2); // full count again — a surviving stale counter would force just 1
+  });
+});
+
+// §28.4.2 manual back-to-RED (reopen the current slice) — the human counterpart to the count-driven
+// loop-back. reopenSlice() jumps the flow back to the slice's RED step (the repeat step's `backTo`) WITHOUT
+// touching the slice count, so a human who sees the agent stopped short at any phase gate can send it back to
+// redo the current iteration's missed work. The count-driven loop-back and this manual reopen must not fight:
+// a reopen redoes THIS slice, it does not consume or add one.
+describe('flow machine reopen-slice / manual back-to-RED (§28.4.2)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'flow-reopen-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const repeatLoad: FlowLoad = {
+    ok: true,
+    definition: {
+      name: 'f',
+      steps: [
+        { id: 'plan', kind: 'manual' },
+        { id: 'red', kind: 'manual' },
+        { id: 'green', kind: 'manual' },
+        { id: 'refactor', kind: 'manual', repeat: { backTo: 'red', countInput: 'slices' } },
+        { id: 'finalize', kind: 'manual' },
+      ],
+    },
+    flowDir: '/tmp/f/.agent-terminal',
+  };
+
+  const countRefactor = (flow: ReturnType<typeof createFlowMachine>): number => {
+    let refactor = 0;
+    for (let i = 0; i < 10 * MAX_SLICES && flow.state().status !== 'done'; i++) {
+      if (flow.state().stepName === 'refactor') refactor++;
+      flow.advance();
+    }
+    return refactor;
+  };
+
+  it('jumps the flow back to the slice RED step from any later phase, and re-enters it', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: '3' });
+    flow.advance(); // red (slice 1)
+    flow.advance(); // green
+    expect(flow.state().stepName).toBe('green');
+    expect(flow.reopenSlice().stepName).toBe('red'); // back to RED from the green gate
+    expect(flow.state().status).toBe('in_progress');
+  });
+
+  it('does NOT consume or add a slice — the reopened slice is redone, then the plan finishes on schedule', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: '3' });
+    flow.advance(); // red (slice 1)
+    flow.advance(); // green
+    flow.advance(); // refactor (slice 1)
+    flow.advance(); // loop back → red (slice 2)
+    flow.advance(); // green (slice 2)
+    flow.reopenSlice(); // human: back to RED, redo slice 2
+    expect(flow.state().stepName).toBe('red');
+    // From the reopened slice 2: refactor is entered for slice 2 (redone) then slice 3 = exactly twice more,
+    // and the run still ends after slice 3 — the reopen neither consumed slice 2 nor added a fourth.
+    expect(countRefactor(flow)).toBe(2);
+    expect(flow.state().status).toBe('done');
+  });
+
+  it('persists the jump so a relaunch resumes at RED, not where the gate was', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start();
+    flow.provideInput({ slices: '2' });
+    flow.advance(); // red
+    flow.advance(); // green
+    flow.advance(); // refactor
+    flow.reopenSlice(); // back to RED (slice 1 still)
+    const resumed = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    expect(resumed.state().stepName).toBe('red');
+    expect(resumed.state().status).toBe('in_progress');
+  });
+
+  it('names the step a slice restarts at, so a caller can tell a landed reopen from an inert one', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    expect(flow.sliceStartStep()).toBe('red');
+    const noRepeat: FlowLoad = {
+      ok: true,
+      definition: { name: 'f', steps: [{ id: 'a', kind: 'manual' }, { id: 'b', kind: 'manual' }] },
+      flowDir: '/tmp/f/.agent-terminal',
+    };
+    expect(createFlowMachine(noRepeat, createFlowStateStore(dir)).sliceStartStep()).toBeNull();
+  });
+
+  it('is a no-op when the flow is not in progress', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    expect(flow.reopenSlice().status).toBe('not_started'); // never started
+    expect(flow.state().stepName).toBe('plan');
+  });
+
+  it('is a no-op for a flow with no repeat step (nothing declares where RED is)', () => {
+    const noRepeat: FlowLoad = {
+      ok: true,
+      definition: { name: 'f', steps: [{ id: 'a', kind: 'manual' }, { id: 'b', kind: 'manual' }] },
+      flowDir: '/tmp/f/.agent-terminal',
+    };
+    const flow = createFlowMachine(noRepeat, createFlowStateStore(dir));
+    flow.start();
+    flow.advance(); // b
+    expect(flow.reopenSlice().stepName).toBe('b'); // unchanged
+  });
+
+  it('is a no-op before the slice RED step — a reopen is backward-or-self, never a forward jump', () => {
+    const flow = createFlowMachine(repeatLoad, createFlowStateStore(dir));
+    flow.start(); // at 'plan', BEFORE the repeat step's back_to ('red')
+    expect(flow.state().stepName).toBe('plan');
+    expect(flow.reopenSlice().stepName).toBe('plan'); // RED is ahead — a stale reopen must not skip the flow forward
+    expect(flow.state().status).toBe('in_progress');
+  });
+
+  it('is inert on a load-error machine', () => {
+    const flow = createFlowMachine({ ok: false, error: 'no flow.yaml' });
+    expect(flow.reopenSlice().status).toBe('error');
+  });
+});
+
+// §18.7.6 (CWE-116/400) — a load error interpolates repo-authored text (a step id, a kind:, a YAML snippet), so
+// the error view echoes it display-safe and length-bounded.
+describe('flow state machine — the load-error echo (§18.7.6)', () => {
+  it('bounds and sanitizes a load error carrying hostile repo-authored text', () => {
+    const hostile = `flow.yaml step "${'s'.repeat(5000)}‍‮" has an unknown kind`;
+
+    const error = createFlowMachine({ ok: false, error: hostile }).state().error ?? '';
+
+    expect(error).toMatch(/flow\.yaml step/);
+    expect(error).not.toMatch(/[‍‮]/u);
+    expect(error.length).toBeLessThanOrEqual(MAX_ECHOED_LOAD_ERROR_LENGTH);
+  });
+});
+
+describe('flow machine branching on a recorded decision', () => {
+  const branched = (...steps: FlowStepDef[]): FlowLoad => ({ ok: true, definition: { name: 'f', steps }, flowDir: '/tmp/f/.agent-terminal' });
+  const d: FlowStepDef = { id: 'd', kind: 'loop', loop: 'l', decides: ['a', 'b'] };
+  const x: FlowStepDef = { id: 'x', kind: 'manual', when: { step: 'd', value: 'a' } };
+  const y: FlowStepDef = { id: 'y', kind: 'manual', when: { step: 'd', value: 'b' } };
+  const z: FlowStepDef = { id: 'z', kind: 'manual' };
+
+  it('advance after a recorded decision skips the steps it rules out', () => {
+    const flow = createFlowMachine(branched(d, x, y, z));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    const v = flow.advance();
+    expect(v.stepName).toBe('y');
+    expect(v.position).toBe(3);
+  });
+
+  it('never lands on a step the decision rules out', () => {
+    const flow = createFlowMachine(branched(d, x, y, z));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    const landed: string[] = [];
+    for (let v = flow.advance(); v.status === 'in_progress'; v = flow.advance()) {
+      expect(v.stepRuns[v.position - 1]).toBe('runs');
+      landed.push(v.stepName);
+    }
+    expect(landed).toEqual(['y', 'z']);
+  });
+
+  it('advance completes the run when every later step is skipped', () => {
+    const flow = createFlowMachine(branched(d, x));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.advance().status).toBe('done');
+  });
+
+  it('advance does not move into an unresolved step', () => {
+    const flow = createFlowMachine(branched(d, x));
+    flow.start();
+    const v = flow.advance();
+    expect(v.position).toBe(1);
+    expect(v.status).toBe('in_progress');
+  });
+
+  it('names the step whose missing decision keeps Advance from moving', () => {
+    const flow = createFlowMachine(branched(d, x, y, z));
+    flow.start();
+    expect(flow.pendingDecision()).toBe('d');
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.pendingDecision()).toBeNull();
+  });
+
+  it('names the first undecided step when the step Advance waits on hangs off another undecided one', () => {
+    const p: FlowStepDef = { id: 'p', kind: 'manual' };
+    const e: FlowStepDef = { id: 'e', kind: 'loop', loop: 'l', decides: ['a', 'b'], when: { step: 'd', value: 'a' } };
+    const ea: FlowStepDef = { id: 'ea', kind: 'manual', when: { step: 'e', value: 'a' } };
+    const flow = createFlowMachine(branched(d, p, e, ea));
+    flow.start();
+    flow.advance();
+    expect(flow.pendingDecision()).toBe('d');
+  });
+
+  it('Advance on a deciding step that has not decided stays put even when the next step runs on every path, and the step can still decide', () => {
+    const flow = createFlowMachine(branched(d, z, x));
+    flow.start();
+    const v = flow.advance();
+    expect([v.stepName, v.status]).toEqual(['d', 'in_progress']);
+    expect(flow.pendingDecision()).toBe('d');
+    flow.recordDecision('d', { value: 'a' });
+    expect(flow.state().decisions).toEqual({ d: { value: 'a' } });
+    expect(flow.advance().stepName).toBe('z');
+    expect(flow.advance().stepName).toBe('x');
+  });
+
+  it('Advance on a last deciding step that has not decided stays put', () => {
+    const flow = createFlowMachine(branched(z, d));
+    flow.start();
+    flow.advance();
+    expect(flow.advance().status).toBe('in_progress');
+    expect(flow.pendingDecision()).toBe('d');
+  });
+
+  it('names no step when Advance moves on: a step with no condition next, the run end, or a loop-back', () => {
+    const flow = createFlowMachine(branched(d, z, x));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.pendingDecision()).toBeNull();
+    flow.advance();
+    expect(flow.pendingDecision()).toBeNull();
+    const done = createFlowMachine(branched(d));
+    done.start();
+    done.recordDecision('d', { value: 'b' });
+    expect(done.pendingDecision()).toBeNull();
+    const looped = createFlowMachine(branched(d, { id: 'r', kind: 'manual', repeat: { backTo: 'd', countInput: 'slices' } }, x), memStore(() => ({ step: 'r', status: 'in_progress', inputs: { slices: '2' } }), () => undefined));
+    expect(looped.pendingDecision()).toBeNull();
+  });
+
+  it('names no step while the run is not in progress', () => {
+    const flow = createFlowMachine(branched(d, x));
+    expect(flow.pendingDecision()).toBeNull();
+  });
+
+  it('recordDecision ignores a step that is not current or a value it does not declare', () => {
+    const p: FlowStepDef = { id: 'p', kind: 'manual' };
+    const flow = createFlowMachine(branched(p, d, x));
+    flow.recordDecision('d', { value: 'a' });
+    expect(flow.state().decisions).toEqual({});
+    flow.start();
+    flow.recordDecision('d', { value: 'a' });
+    flow.recordDecision('p', { value: 'a' });
+    expect(flow.state().decisions).toEqual({});
+    flow.advance();
+    flow.recordDecision('d', { value: 'c' });
+    expect(flow.state().decisions).toEqual({});
+  });
+
+  it('the view carries the recorded decision', () => {
+    const flow = createFlowMachine(branched(d, x, y, z));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.state().decisions).toEqual({ d: { value: 'b' } });
+    expect(flow.state().stepRuns).toEqual(['runs', 'skipped', 'runs', 'runs']);
+  });
+
+  it('a failed bootstrap on the chosen path reverts past the steps the decision rules out', () => {
+    const pickup: FlowStepDef = { ...y, bootstrap: 'pickup' };
+    const flow = createFlowMachine(branched(d, x, pickup, z));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.advance().stepName).toBe('y');
+    const v = flow.revertStep('y');
+    expect(v.stepName).toBe('d');
+    expect(v.stepRuns[v.position - 1]).toBe('runs');
+  });
+
+  it('back to red stays put when the slice it returns to is ruled out', () => {
+    const red: FlowStepDef = { id: 'red', kind: 'manual', when: { step: 'd', value: 'a' } };
+    const refactor: FlowStepDef = { id: 'refactor', kind: 'manual', when: { step: 'd', value: 'a' }, repeat: { backTo: 'red', countInput: 'slices' } };
+    const flow = createFlowMachine(branched(d, red, refactor, z));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.advance().stepName).toBe('z');
+    const v = flow.reopenSlice();
+    expect(v.stepName).toBe('z');
+    expect(v.stepRuns[v.position - 1]).toBe('runs');
+  });
+
+  it('undo after every later step is ruled out returns to the deciding step', () => {
+    const flow = createFlowMachine(branched(d, x));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    expect(flow.advance().status).toBe('done');
+    const v = flow.undo();
+    expect([v.status, v.stepName]).toEqual(['in_progress', 'd']);
+  });
+
+  it('undo or a bootstrap rollback onto a deciding step keeps its decision and the run takes its path again', () => {
+    const pickup: FlowStepDef = { ...y, bootstrap: 'pickup' };
+    const reverted = createFlowMachine(branched(d, x, pickup, z));
+    reverted.start();
+    reverted.recordDecision('d', { value: 'b' });
+    reverted.advance();
+    const back = reverted.revertStep('y');
+    expect(back.stepName).toBe('d');
+    expect(back.decisions).toEqual({ d: { value: 'b' } });
+    expect(reverted.advance().stepName).toBe('y');
+
+    const undone = createFlowMachine(branched(d, x));
+    undone.start();
+    undone.recordDecision('d', { value: 'b' });
+    undone.advance();
+    const v = undone.undo();
+    expect([v.stepName, v.status]).toEqual(['d', 'in_progress']);
+    expect(v.decisions).toEqual({ d: { value: 'b' } });
+    expect(undone.advance().status).toBe('done');
+  });
+
+  it('a bootstrap rollback clears the decisions recorded after the step it lands on', () => {
+    const e: FlowStepDef = { id: 'e', kind: 'loop', loop: 'l', decides: ['c', 'f'], bootstrap: 'pickup' };
+    const u: FlowStepDef = { id: 'u', kind: 'manual', when: { step: 'e', value: 'c' } };
+    const flow = createFlowMachine(branched(d, y, e, u));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    flow.advance();
+    flow.advance();
+    flow.recordDecision('e', { value: 'c' });
+    const v = flow.revertStep('e');
+    expect(v.stepName).toBe('y');
+    expect(v.decisions).toEqual({ d: { value: 'b' } });
+    expect(v.stepRuns).toEqual(['runs', 'runs', 'runs', 'unresolved']);
+  });
+
+  it('re-entering a deciding step clears its decision and every later one', () => {
+    const e: FlowStepDef = { id: 'e', kind: 'loop', loop: 'l', decides: ['c', 'f'] };
+    const u: FlowStepDef = { id: 'u', kind: 'manual', when: { step: 'e', value: 'c' } };
+
+    const r: FlowStepDef = { id: 'r', kind: 'manual', repeat: { backTo: 'd', countInput: 'slices' } };
+    const reopened = createFlowMachine(branched(d, y, e, u, r));
+    reopened.start();
+    reopened.recordDecision('d', { value: 'b' });
+    reopened.advance();
+    reopened.advance();
+    reopened.recordDecision('e', { value: 'f' });
+    expect(reopened.advance().stepName).toBe('r');
+    const v = reopened.reopenSlice();
+    expect(v.stepName).toBe('d');
+    expect(v.decisions).toEqual({});
+    expect(v.stepRuns).toEqual(['runs', 'unresolved', 'runs', 'unresolved', 'runs']);
+
+    const looped = createFlowMachine(branched(d, y, e, u, r));
+    looped.start();
+    looped.resolveInputs({ slices: '2' });
+    looped.recordDecision('d', { value: 'b' });
+    looped.advance();
+    looped.advance();
+    looped.recordDecision('e', { value: 'f' });
+    looped.advance();
+    const back = looped.advance();
+    expect(back.stepName).toBe('d');
+    expect(back.decisions).toEqual({});
+
+    const first = createFlowMachine(branched({ ...d, bootstrap: 'pickup' }, x));
+    first.start();
+    first.recordDecision('d', { value: 'b' });
+    expect(first.revertStep('d').decisions).toEqual({});
+    expect(first.start().decisions).toEqual({});
+  });
+
+  it('restart and terminate clear every decision', () => {
+    const restarted = createFlowMachine(branched(d, x));
+    restarted.start();
+    restarted.recordDecision('d', { value: 'b' });
+    expect(restarted.advance().status).toBe('done');
+    const v = restarted.restart();
+    expect(v.decisions).toEqual({});
+    expect(v.stepRuns).toEqual(['runs', 'unresolved']);
+
+    const terminated = createFlowMachine(branched(d, x, y, z));
+    terminated.start();
+    terminated.recordDecision('d', { value: 'b' });
+    terminated.advance();
+    expect(terminated.terminate().decisions).toEqual({});
+    terminated.start();
+    expect(terminated.advance().stepName).toBe('d');
+  });
+
+  it('moving back to a step after the deciding step keeps the decision', () => {
+    const pickup: FlowStepDef = { ...z, bootstrap: 'pickup' };
+    const flow = createFlowMachine(branched(d, x, y, pickup));
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    flow.advance();
+    flow.advance();
+    expect(flow.revertStep('z').decisions).toEqual({ d: { value: 'b' } });
+    flow.advance();
+    expect(flow.advance().status).toBe('done');
+    const v = flow.undo();
+    expect(v.stepName).toBe('z');
+    expect(v.decisions).toEqual({ d: { value: 'b' } });
+  });
+
+  it('hydrate drops a recorded decision the definition no longer declares', () => {
+    const plain: FlowStepDef = { id: 'plain', kind: 'manual' };
+    const persisted: PersistedFlowState = {
+      step: 'd',
+      status: 'in_progress',
+      decisions: { d: { value: 'c' }, plain: { value: 'a' }, gone: { value: 'a' } },
+    };
+    const flow = createFlowMachine(branched(d, x, plain), memStore(() => persisted, () => undefined));
+    expect(flow.state().decisions).toEqual({});
+    const v = flow.advance();
+    expect([v.stepName, v.status]).toEqual(['d', 'in_progress']);
+  });
+
+  it('a run whose persisted step is gone starts fresh without the old run decisions', () => {
+    let saved: PersistedFlowState | null = { step: 'gone', status: 'in_progress', decisions: { d: { value: 'b', note: 'old run' } } };
+    const store = memStore(() => saved, (s) => void (saved = s));
+    const flow = createFlowMachine(branched(d, x, y, z), store);
+    expect(flow.state().decisions).toEqual({});
+    expect(flow.start().decisions).toEqual({});
+    expect(createFlowMachine(branched(d, x, y, z), store).state().decisions).toEqual({});
+    const v = flow.advance();
+    expect([v.stepName, v.status]).toEqual(['d', 'in_progress']);
+  });
+
+  it('the loop view comes from the last loop step the run took, never from one the decision skipped', () => {
+    const skippedLoop: FlowStepDef = { id: 'xl', kind: 'loop', loop: 'skipped-loop', when: { step: 'd', value: 'a' } };
+    const viewOf = (name: string): FlowLoopView => ({ status: 'planning', iteration: 1, pr: null, branch: name, ready: false, actionable: false, humanNeeded: false });
+    const flow = createFlowMachine(branched(d, skippedLoop, y, z), undefined, undefined, viewOf);
+    flow.start();
+    flow.recordDecision('d', { value: 'b' });
+    const v = flow.advance();
+    expect(v.stepName).toBe('y');
+    expect(v.loop?.branch).toBe('l');
+  });
+
+  it('a ticket input surfaces only once the run enters its step, so a skipped step never shows it', () => {
+    const ticketStep: FlowStepDef = { id: 'tk', kind: 'loop', loop: 't', inputs: [{ name: 'ticket', type: 'github-ticket', required: true }], when: { step: 'd', value: 'a' } };
+    const persisted: PersistedFlowState = { step: 'd', status: 'in_progress', inputs: { ticket: '176' } };
+    const flow = createFlowMachine(branched(d, ticketStep, y, z), memStore(() => persisted, () => undefined));
+    flow.recordDecision('d', { value: 'b' });
+    const v = flow.advance();
+    expect(v.stepName).toBe('y');
+    expect(v.refs).toBeUndefined();
+  });
+
+  it('a recorded decision survives a relaunch', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-decision-'));
+    try {
+      const flow = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir));
+      flow.start();
+      flow.recordDecision('d', { value: 'b', note: 'feature request' });
+      const relaunched = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir));
+      expect(relaunched.state().decisions).toEqual({ d: { value: 'b', note: 'feature request' } });
+      expect(relaunched.advance().stepName).toBe('y');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a decision an approve records counts only once its gate accept has persisted', () => {
+  const branched = (...steps: FlowStepDef[]): FlowLoad => ({ ok: true, definition: { name: 'f', steps }, flowDir: '/tmp/f/.agent-terminal' });
+  const d: FlowStepDef = { id: 'd', kind: 'loop', loop: 'l', decides: ['a', 'b'] };
+  const x: FlowStepDef = { id: 'x', kind: 'manual', when: { step: 'd', value: 'a' } };
+  const y: FlowStepDef = { id: 'y', kind: 'manual', when: { step: 'd', value: 'b' } };
+  const z: FlowStepDef = { id: 'z', kind: 'manual' };
+  const gates = (): { accept(step: string, turn: string): void; forget(): void; accepted(step: string, turn: string): boolean } => {
+    const accepted = new Set<string>();
+    return {
+      accept: (step, turn) => void accepted.add(JSON.stringify([step, turn])),
+      forget: () => accepted.clear(),
+      accepted: (step, turn) => accepted.has(JSON.stringify([step, turn])),
+    };
+  };
+
+  it('before the accept, Advance stays on the step, the step is named as undecided, and neither the view nor the rail shows the value', () => {
+    const gate = gates();
+    const flow = createFlowMachine(branched(d, x, y, z), undefined, undefined, undefined, gate.accepted);
+    flow.start();
+    expect(flow.recordDecision('d', { value: 'b' }, 'turn-1')).not.toBeNull();
+    expect(flow.pendingDecision()).toBe('d');
+    const v = flow.advance();
+    expect([v.stepName, v.status]).toEqual(['d', 'in_progress']);
+    expect(v.decisions).toEqual({});
+    expect(v.stepRuns).toEqual(['runs', 'unresolved', 'unresolved', 'runs']);
+
+    gate.accept('d', 'turn-1');
+    expect(flow.pendingDecision()).toBeNull();
+    expect(flow.state().decisions).toEqual({ d: { value: 'b' } });
+    expect(flow.state().stepRuns).toEqual(['runs', 'skipped', 'runs', 'runs']);
+    expect(flow.advance().stepName).toBe('y');
+  });
+
+  it('an accept of another turn of the same step does not count it', () => {
+    const gate = gates();
+    const flow = createFlowMachine(branched(d, x, y, z), undefined, undefined, undefined, gate.accepted);
+    flow.start();
+    gate.accept('d', 'turn-1');
+    flow.recordDecision('d', { value: 'b' }, 'turn-2');
+    expect(flow.pendingDecision()).toBe('d');
+    expect(flow.advance().stepName).toBe('d');
+  });
+
+  it('a reload of a run saved after the decision but before the accept does not follow it, and does once the gate is accepted', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-gated-decision-'));
+    try {
+      const gate = gates();
+      const flow = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir), undefined, undefined, gate.accepted);
+      flow.start();
+      flow.recordDecision('d', { value: 'b', note: 'feature request' }, 'turn-1');
+      const relaunched = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir), undefined, undefined, gate.accepted);
+      expect(relaunched.pendingDecision()).toBe('d');
+      expect(relaunched.state().decisions).toEqual({});
+      expect(relaunched.advance().stepName).toBe('d');
+      gate.accept('d', 'turn-1');
+      const accepted = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir), undefined, undefined, gate.accepted);
+      expect(accepted.state().decisions).toEqual({ d: { value: 'b', note: 'feature request' } });
+      expect(accepted.advance().stepName).toBe('y');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('once Advance has taken the decision, a later move back onto the step keeps it, whatever the gate now reads', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-gated-decision-'));
+    try {
+      const gate = gates();
+      const pickup: FlowStepDef = { ...y, bootstrap: 'pickup' };
+      const flow = createFlowMachine(branched(d, x, pickup, z), createFlowStateStore(dir), undefined, undefined, gate.accepted);
+      flow.start();
+      flow.recordDecision('d', { value: 'b' }, 'turn-1');
+      gate.accept('d', 'turn-1');
+      expect(flow.advance().stepName).toBe('y');
+      gate.forget();
+      const relaunched = createFlowMachine(branched(d, x, pickup, z), createFlowStateStore(dir), undefined, undefined, gate.accepted);
+      const back = relaunched.revertStep('y');
+      expect(back.stepName).toBe('d');
+      expect(back.decisions).toEqual({ d: { value: 'b' } });
+      expect(relaunched.advance().stepName).toBe('y');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('withdrawing a recorded decision puts back what the step held, and succeeds when the decision is already gone', () => {
+    const gate = gates();
+    const flow = createFlowMachine(branched(d, x, y, z), undefined, undefined, undefined, gate.accepted);
+    flow.start();
+    flow.recordDecision('d', { value: 'a' });
+    const recorded = flow.recordDecision('d', { value: 'b' }, 'turn-1');
+    if (recorded === null) throw new Error('not recorded');
+    expect(flow.withdrawDecision('d', recorded)).toBe(true);
+    expect(flow.state().decisions).toEqual({ d: { value: 'a' } });
+
+    const again = flow.recordDecision('d', { value: 'b' }, 'turn-2');
+    if (again === null) throw new Error('not recorded');
+    flow.terminate();
+    expect(flow.withdrawDecision('d', again)).toBe(true);
+    expect(flow.state().decisions).toEqual({});
+  });
+
+  it('withdrawing fails while the recorded decision is still saved and the flow cannot remove it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-gated-decision-'));
+    try {
+      const flow = createFlowMachine(branched(d, x, y, z), createFlowStateStore(dir));
+      flow.start();
+      const recorded = flow.recordDecision('d', { value: 'b' }, 'turn-1');
+      if (recorded === null) throw new Error('not recorded');
+      const unloaded = createFlowMachine({ ok: false, error: 'flow.yaml: bad indentation' }, createFlowStateStore(dir));
+      expect(unloaded.withdrawDecision('d', recorded)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

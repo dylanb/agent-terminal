@@ -3,6 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  clearSliceBrief,
+  readSliceBrief,
+  writeSliceBrief,
   APP_LOOP_STATE_SCHEMA,
   armInterrupt,
   clearAppLoopBootstrap,
@@ -12,6 +15,8 @@ import {
   isPolishActiveForStep,
   consolidatorOutputFile,
   consolidatorOutputRel,
+  refactorResultFile,
+  refactorResultRel,
   parseAppLoopState,
   readAppLoopState,
   readArmedInterrupt,
@@ -22,12 +27,21 @@ import {
   writeAppLoopBootstrap,
   writeAppLoopBootstrapIntent,
   readAppLoopBootstrap,
+  readPickupRecord,
+  recordBaselineCommit,
+  readBaselineCommit,
+  clearBaselineCommit,
+  recordChangedTests,
+  readChangedTests,
+  MAX_CHANGED_TEST_PATHS,
+  MAX_CHANGED_TEST_PATH_LEN,
   type AppLoopBootstrap,
   type AppLoopRunState,
+  type ChangedTestsRecord,
 } from '../../src/main/appLoopState';
 
 // §27.10/§27.12 — the app-owned §27 loop-state file under <repo>/.agent-terminal/loop/, carrying a
-// version/schema discriminator (mirroring §26's versioned state.yaml) so a later slice can migrate or
+// version/schema discriminator (like a versioned state.yaml) so a later slice can migrate or
 // reject an older resume file deterministically. Real temp files, no fs mocks. The writer is NEW in this
 // slice, so its destination is confined and its FIRST-RUN test removes the target root before asserting the
 // tree is created (CLAUDE.md first-run-writer rule).
@@ -142,6 +156,7 @@ describe('§27 bootstrap-identity file — disjoint from the run-state document 
   // lifecycle is independent of the per-turn run-state doc, so it lives in its OWN file (the polish/armed-
   // interrupt own-file pattern) — a wholesale run-state write can neither clobber nor resurrect it.
   const IDENTITY: AppLoopBootstrap = {
+    kind: 'opened',
     pr: 87,
     branch: 'plan-loop/issue-78',
     issue: 78,
@@ -172,10 +187,18 @@ describe('§27 bootstrap-identity file — disjoint from the run-state document 
     );
 
     expect(readAppLoopBootstrap(repo)).toEqual({
+      kind: 'opened',
       pr: 87,
       branch: 'plan-loop/issue-78',
       issue: 78,
     });
+  });
+
+  it('reads a ticket pickup as the opened kind while its file stays without a kind (#304 AC 26)', () => {
+    writeAppLoopBootstrap(repo, IDENTITY, FIXED);
+
+    expect(readAppLoopBootstrap(repo)?.kind).toBe('opened');
+    expect(readFileSync(bootstrapFile(), 'utf8')).not.toMatch(/^kind:/m);
   });
 
   it('clears only the completed bootstrap journal after owned compensation', () => {
@@ -310,6 +333,27 @@ describe('§27 bootstrap-identity file — disjoint from the run-state document 
     } finally {
       rmSync(elsewhere, { recursive: true, force: true });
     }
+  });
+
+  it('tells an absent or pending pickup record apart from a completed one', () => {
+    expect(readPickupRecord(repo)).toEqual({ kind: 'none' });
+    writeAppLoopBootstrapIntent(repo, { branch: IDENTITY.branch, issue: IDENTITY.issue, initialStatus: IDENTITY.initialStatus }, FIXED);
+    expect(readPickupRecord(repo)).toEqual({ kind: 'pending' });
+    writeAppLoopBootstrap(repo, IDENTITY, FIXED);
+    expect(readPickupRecord(repo)).toEqual({ kind: 'complete', bootstrap: IDENTITY });
+  });
+
+  it('reports a malformed, field-invalid, or non-file pickup record as invalid, naming the file', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    for (const text of ['pr: [unclosed', '- just a list', 'schema_version: 99\nstatus: complete\npr: 1\nbranch: b\nissue: 1\n', 'schema_version: 1\nstatus: complete\npr: -1\nbranch: b\nissue: 1\n', 'schema_version: 1\nstatus: pending\nbranch: b\ninitial_status: planning\n', 'schema_version: 1\nstatus: pending\nbranch: ""\nissue: 1\ninitial_status: planning\n']) {
+      writeFileSync(bootstrapFile(), text);
+      const record = readPickupRecord(repo);
+      expect(record.kind, text).toBe('invalid');
+      expect(record.kind === 'invalid' && record.detail, text).toContain('bootstrap.yaml');
+    }
+    rmSync(bootstrapFile());
+    mkdirSync(bootstrapFile());
+    expect(readPickupRecord(repo).kind).toBe('invalid');
   });
 });
 
@@ -482,9 +526,9 @@ describe('§27 loop-state — the chained-input carry for a work run', () => {
 // tree (resolveJail). The pin runs first-run: the fixture mkdtemp'd only the repo, so the reports tree is
 // absent — a resolver that only works when the anchor already exists would fail here.
 describe('§27 round-report location resolver', () => {
-  it('resolves round N to <repo>/.agent-terminal/loop/reports/<N>.md, write-target === read-source', () => {
+  it('resolves round N to <repo>/.agent-terminal/loop/reports/<N>.json, write-target === read-source', () => {
     expect(existsSync(join(repo, '.agent-terminal'))).toBe(false); // first run: the tree is absent
-    expect(roundReportRel(1)).toBe('.agent-terminal/loop/reports/1.md');
+    expect(roundReportRel(1)).toBe('.agent-terminal/loop/reports/1.json');
     expect(roundReportFile(repo, 1)).toBe(join(realpathSync(repo), roundReportRel(1)));
     expect(roundReportFile(repo, 2)).toBe(join(realpathSync(repo), roundReportRel(2)));
   });
@@ -509,8 +553,8 @@ describe('§27 round-report location resolver', () => {
 // read-source (the completion gate, via consolidatorOutputFile) that derive from ONE resolver, round-keyed
 // and disjoint from the round reports (writer↔reader-location).
 describe('§27 consolidator-output location resolver', () => {
-  it('resolves round N to <repo>/.agent-terminal/loop/consolidate/<N>.md, write-target === read-source', () => {
-    expect(consolidatorOutputRel(2)).toBe('.agent-terminal/loop/consolidate/2.md');
+  it('resolves round N to <repo>/.agent-terminal/loop/consolidate/<N>.json, write-target === read-source', () => {
+    expect(consolidatorOutputRel(2)).toBe('.agent-terminal/loop/consolidate/2.json');
     expect(consolidatorOutputFile(repo, 2)).toBe(join(realpathSync(repo), consolidatorOutputRel(2)));
   });
 
@@ -523,6 +567,54 @@ describe('§27 consolidator-output location resolver', () => {
     try {
       symlinkSync(elsewhere, join(repo, '.agent-terminal'));
       expect(consolidatorOutputFile(repo, 1)).toBeNull();
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+// §28.5.3/S5 — a REFACTOR round's phase-result file has a write-target (the fixer, via refactorResultRel) and a
+// read-source (the round gate, via refactorResultFile) from ONE resolver, round-keyed and disjoint from the
+// round reports and the consolidator output (writer↔reader-location). Confined to the untrusted repo tree.
+describe('§28 refactor-result location resolver', () => {
+  it('resolves round N to <repo>/.agent-terminal/loop/refactor-results/<N>.json, write-target === read-source', () => {
+    expect(existsSync(join(repo, '.agent-terminal'))).toBe(false); // first run: the tree is absent
+    expect(refactorResultRel(1)).toBe('.agent-terminal/loop/refactor-results/1.json');
+    expect(refactorResultFile(repo, 1)).toBe(join(realpathSync(repo), refactorResultRel(1)));
+    expect(refactorResultFile(repo, 2)).toBe(join(realpathSync(repo), refactorResultRel(2)));
+  });
+
+  it('keeps the refactor result disjoint from the round report AND the consolidator output of the same round', () => {
+    expect(refactorResultFile(repo, 1)).not.toBe(roundReportFile(repo, 1));
+    expect(refactorResultFile(repo, 1)).not.toBe(consolidatorOutputFile(repo, 1));
+  });
+
+  it('refuses a refactor-result location behind a symlinked loop container (CWE-59)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'apploop-evil-refac-'));
+    try {
+      symlinkSync(elsewhere, join(repo, '.agent-terminal'));
+      expect(refactorResultFile(repo, 1)).toBeNull();
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a result\'s captured run beside it, named by the same rule the checker reads', async () => {
+    const { phaseOutputFile } = await import('../../src/main/appLoopState');
+    const { phaseOutputRel } = await import('../../src/shared/phaseResult');
+    mkdirSync(join(repo, refactorResultRel(1), '..'), { recursive: true });
+    expect(phaseOutputFile(refactorResultFile(repo, 1)!)).toBe(join(realpathSync(repo), phaseOutputRel(refactorResultRel(1))));
+  });
+
+  it('refuses a captured run that is a symlink out of the loop area (CWE-59)', async () => {
+    const { phaseOutputFile } = await import('../../src/main/appLoopState');
+    const { phaseOutputRel } = await import('../../src/shared/phaseResult');
+    const elsewhere = mkdtempSync(join(tmpdir(), 'apploop-evil-run-'));
+    try {
+      writeFileSync(join(elsewhere, 'run.txt'), 'not this run');
+      mkdirSync(join(repo, refactorResultRel(1), '..'), { recursive: true });
+      symlinkSync(join(elsewhere, 'run.txt'), join(repo, phaseOutputRel(refactorResultRel(1))));
+      expect(phaseOutputFile(refactorResultFile(repo, 1)!)).toBeNull();
     } finally {
       rmSync(elsewhere, { recursive: true, force: true });
     }
@@ -682,5 +774,330 @@ describe('§27 polish stand-down and armed interrupt — disjoint flags', () => 
 
     clearInterrupt(repo);
     expect(readArmedInterrupt(repo)).toBeNull();
+  });
+});
+
+describe('§28.4/§28.5.1 — the baseline-commit store, disjoint from the run-state document', () => {
+  // §28.4 phase-as-a-loop rewrites run-state.yaml wholesale between RED/GREEN/refactor, so the phase-commit
+  // baseline (set on RED approve, read by the next phase's frozen check) lives in its OWN file — a wholesale
+  // run-state write can neither clobber nor resurrect it (the polish/armed-interrupt own-file pattern).
+  const baselineFile = (): string => join(loopDir(), 'baseline-commit.yaml');
+  const OID = 'a'.repeat(40);
+
+  it('UT-STATE-1: round-trips { branch, sha }', () => {
+    recordBaselineCommit(repo, 'feature-slice1', OID);
+    expect(readBaselineCommit(repo)).toEqual({ branch: 'feature-slice1', sha: OID });
+  });
+
+  // The two CWE-20 guards (write-side + read-side re-validation) are pinned SEPARATELY so neither masks the
+  // other (CLAUDE.md two-non-redundant-places). 2a isolates the write-side by checking NO file is written; 2b
+  // isolates the read-side by PLANTING a bad file the write-side never saw.
+  it('UT-STATE-2a (write-side CWE-20): a non-object-id sha or blank branch writes NO file', () => {
+    for (const badSha of ['too-short', 'z'.repeat(40), '   ', `${OID}extra`, '../../etc/passwd']) {
+      rmSync(baselineFile(), { force: true });
+      recordBaselineCommit(repo, 'feature-slice1', badSha);
+      expect(existsSync(baselineFile())).toBe(false); // nothing persisted — the write-side guard fired
+    }
+    rmSync(baselineFile(), { force: true });
+    recordBaselineCommit(repo, '', OID); // a blank branch is inert
+    expect(existsSync(baselineFile())).toBe(false);
+  });
+
+  it('UT-STATE-2c (detached sentinel): the literal HEAD branch is inert — a detached-HEAD commit records no matchable baseline', () => {
+    // §28.5.1 single-sources the detached sentinel: currentGitBranch (the read) maps a detached HEAD to null, so
+    // the write must likewise refuse the raw 'HEAD' that rev-parse --abbrev-ref yields when detached — else a
+    // persisted { branch: 'HEAD' } would stay unmatchable only by the reader's grace (two copies of one rule).
+    rmSync(baselineFile(), { force: true });
+    recordBaselineCommit(repo, 'HEAD', OID);
+    expect(existsSync(baselineFile())).toBe(false);
+    expect(readBaselineCommit(repo)).toBeNull();
+  });
+
+  // §27.9.1 N9b.7(c) — #137 S4 "Baseline as persisted": the caller observes whether a baseline now exists.
+  it('UT-STATE-persisted: returns the baseline it persisted, and null when it persisted none', () => {
+    expect(recordBaselineCommit(repo, 'feature-slice1', OID)).toEqual({ branch: 'feature-slice1', sha: OID });
+    expect(recordBaselineCommit(repo, 'HEAD', OID)).toBeNull();
+    expect(recordBaselineCommit(repo, '', OID)).toBeNull();
+    expect(recordBaselineCommit(repo, 'feature-slice1', 'not-a-sha')).toBeNull();
+  });
+
+  it('UT-STATE-persisted (failed write): a write that cannot land persists no baseline, whether it throws or returns null', () => {
+    rmSync(baselineFile(), { force: true });
+    mkdirSync(baselineFile(), { recursive: true });
+    let returned: unknown = 'threw';
+    try {
+      returned = recordBaselineCommit(repo, 'feature-slice1', OID);
+    } catch {
+      // the fail-loud contract is one of the two allowed outcomes
+    }
+    expect([null, 'threw']).toContain(returned);
+    expect(readBaselineCommit(repo)).toBeNull();
+  });
+
+  it('UT-STATE-2b (read-side CWE-20): a PLANTED baseline with a bad sha or blank branch reads unset', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    for (const bad of [
+      `schema_version: 1\nbranch: main\nsha: not-a-sha\n`,
+      `schema_version: 1\nbranch: main\nsha: ${'z'.repeat(40)}\n`,
+      `schema_version: 1\nbranch: ''\nsha: ${OID}\n`,
+      `not-a-mapping\n`, // isRecord guard
+    ]) {
+      writeFileSync(baselineFile(), bad);
+      expect(readBaselineCommit(repo)).toBeNull(); // the read-side re-validation fired (no write-side masking)
+    }
+  });
+
+  it('UT-STATE-clear (#123): clearBaselineCommit removes the baseline so a stale prior-slice baseline reads unset', () => {
+    recordBaselineCommit(repo, 'feature-slice1', OID);
+    expect(readBaselineCommit(repo)).not.toBeNull();
+    clearBaselineCommit(repo);
+    expect(readBaselineCommit(repo)).toBeNull();
+    expect(existsSync(baselineFile())).toBe(false);
+  });
+
+  it('UT-STATE-clear-absent: clearBaselineCommit on a repo with no baseline is a silent no-op', () => {
+    rmSync(baselineFile(), { force: true });
+    expect(() => clearBaselineCommit(repo)).not.toThrow();
+    expect(readBaselineCommit(repo)).toBeNull();
+  });
+
+  it('UT-STATE-first-run: records into a repo with NO .agent-terminal yet, creating the tree', () => {
+    expect(existsSync(join(repo, '.agent-terminal'))).toBe(false); // fresh machine — nothing seeded
+    recordBaselineCommit(repo, 'feature-slice1', OID);
+    expect(existsSync(baselineFile())).toBe(true);
+    expect(readBaselineCommit(repo)).toEqual({ branch: 'feature-slice1', sha: OID });
+  });
+
+  it('UT-STATE-overwrite: a second record replaces the first (single current baseline, last-write-wins)', () => {
+    recordBaselineCommit(repo, 'feature-slice1', OID);
+    recordBaselineCommit(repo, 'feature-slice2', 'b'.repeat(40));
+    expect(readBaselineCommit(repo)).toEqual({ branch: 'feature-slice2', sha: 'b'.repeat(40) });
+  });
+
+  it('UT-STATE-3: an absent baseline file reads as unset (null), not an error', () => {
+    expect(readBaselineCommit(repo)).toBeNull();
+  });
+
+  it('UT-STATE-4: neither wholesale write clobbers the other (the disjoint-file rule, RED-first pins)', () => {
+    recordBaselineCommit(repo, 'feature-slice1', OID);
+    const baselineBytes = readFileSync(baselineFile(), 'utf8');
+    writeAppLoopState(repo, RUN, FIXED); // a wholesale run-state write...
+    expect(readFileSync(baselineFile(), 'utf8')).toBe(baselineBytes); // ...leaves the baseline byte-for-byte untouched
+    expect(readBaselineCommit(repo)).toEqual({ branch: 'feature-slice1', sha: OID });
+
+    const stateBytes = readFileSync(stateFile(), 'utf8');
+    recordBaselineCommit(repo, 'feature-slice2', 'b'.repeat(40)); // ...and recording a baseline
+    expect(readFileSync(stateFile(), 'utf8')).toBe(stateBytes); // ...leaves run-state byte-for-byte unchanged
+  });
+
+  it('UT-STATE-5: a wrong schema_version reads unset', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    writeFileSync(baselineFile(), `schema_version: 999\nbranch: feature-slice1\nsha: ${OID}\n`);
+    expect(readBaselineCommit(repo)).toBeNull();
+  });
+
+  it('UT-STATE-5b: refuses to write through a symlinked loop container (CWE-59)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'apploop-evil-'));
+    try {
+      symlinkSync(elsewhere, join(repo, '.agent-terminal'));
+      expect(() => recordBaselineCommit(repo, 'feature-slice1', OID)).toThrow();
+      expect(existsSync(join(elsewhere, 'loop', 'baseline-commit.yaml'))).toBe(false);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('§28.5.3 — the changed-tests flag store, disjoint from the run-state document', () => {
+  // §28.8.3 detect-and-escalate: at GREEN completion the engine records WHICH test-glob files changed since the
+  // RED baseline as a NON-blocking flag the regression-guard persona + human gate read. App-owned machine state
+  // whose lifecycle is independent of the run-state document lives in its OWN file (the polish/armed-interrupt/
+  // baseline pattern), so a wholesale run-state write cannot clobber or resurrect it.
+  const changedFile = (): string => join(loopDir(), 'changed-tests.yaml');
+
+  it('CT-1: round-trips { step, paths }', () => {
+    recordChangedTests(repo, 'green-slice1', ['tests/a.test.ts', 'tests/b.test.ts']);
+    const rec: ChangedTestsRecord | null = readChangedTests(repo);
+    expect(rec).toEqual({ step: 'green-slice1', paths: ['tests/a.test.ts', 'tests/b.test.ts'] });
+  });
+
+  it('CT-2: an empty paths list records an explicit empty record (checked-none, distinct from unset)', () => {
+    recordChangedTests(repo, 'green-slice1', []);
+    expect(readChangedTests(repo)).toEqual({ step: 'green-slice1', paths: [] });
+    // …distinct from "never recorded" (which reads null):
+  });
+
+  it('CT-3: an absent file reads as unset (null), not an error', () => {
+    expect(readChangedTests(repo)).toBeNull();
+  });
+
+  it('CT-4 (write-side): a blank step writes NO file (inert)', () => {
+    rmSync(changedFile(), { force: true });
+    recordChangedTests(repo, '', ['tests/a.test.ts']);
+    expect(existsSync(changedFile())).toBe(false);
+  });
+
+  it('CT-5 (write-side per-entry filtering): non-string/blank/over-length path entries are dropped, valid kept', () => {
+    // a blank and an over-length entry are dropped; the valid siblings are kept, sorted+deduped:
+    const tooLong = 'tests/' + 'x'.repeat(MAX_CHANGED_TEST_PATH_LEN) + '.test.ts';
+    recordChangedTests(repo, 'green-slice1', ['tests/b.test.ts', '', '   ', tooLong, 'tests/a.test.ts', 'tests/a.test.ts']);
+    expect(readChangedTests(repo)).toEqual({ step: 'green-slice1', paths: ['tests/a.test.ts', 'tests/b.test.ts'] });
+  });
+
+  it('CT-6 (write-side count cap): at most MAX_CHANGED_TEST_PATHS entries are kept', () => {
+    const many = Array.from({ length: MAX_CHANGED_TEST_PATHS + 50 }, (_, i) => `tests/f${String(i).padStart(6, '0')}.test.ts`);
+    recordChangedTests(repo, 'green-slice1', many);
+    const rec = readChangedTests(repo);
+    expect(rec?.paths.length).toBe(MAX_CHANGED_TEST_PATHS);
+  });
+
+  it('CT-7 (read-side CWE-20): a PLANTED file with a bad shape reads unset (null)', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    for (const bad of [
+      `not-a-mapping\n`, // isRecord guard
+      `schema_version: 999\nstep: green\npaths: []\n`, // wrong schema
+      `schema_version: 1\nstep: ''\npaths: []\n`, // blank step
+      `schema_version: 1\nstep: green\npaths: not-an-array\n`, // paths not an array
+    ]) {
+      writeFileSync(changedFile(), bad);
+      expect(readChangedTests(repo)).toBeNull();
+    }
+  });
+
+  it('CT-8 (read-side per-entry filtering): a planted file with garbage entries filters them out, keeps valid', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    // a planted array mixing a valid path, a number, an object, a blank — only the valid string survives:
+    writeFileSync(changedFile(), `schema_version: 1\nstep: green\npaths:\n  - tests/ok.test.ts\n  - 42\n  - ''\n  - {a: 1}\n`);
+    expect(readChangedTests(repo)).toEqual({ step: 'green', paths: ['tests/ok.test.ts'] });
+  });
+
+  // CT-8b (read-side CWE-400/CWE-20, pinned SEPARATELY from the write-side CT-5/CT-6 so neither masks the other,
+  // mirroring baseline-commit's UT-STATE-2a/2b): a PLANTED file (bypassing the writer) whose paths exceed the
+  // count cap and include an over-length entry is re-bounded on READ — the reader independently re-enforces the
+  // caps, since the hosted agent can write this file directly and its paths reach the DOM.
+  it('CT-8b (read-side cap re-enforcement): a planted oversized / over-length file is capped on read', () => {
+    mkdirSync(loopDir(), { recursive: true });
+    const many = Array.from({ length: MAX_CHANGED_TEST_PATHS + 50 }, (_, i) => `tests/f${String(i).padStart(6, '0')}.test.ts`);
+    const overLong = 'tests/' + 'x'.repeat(MAX_CHANGED_TEST_PATH_LEN) + '.test.ts';
+    const paths = [overLong, ...many]; // plain scalars — safe as an unquoted yaml list
+    writeFileSync(changedFile(), `schema_version: 1\nstep: green\npaths:\n${paths.map((p) => `  - ${p}`).join('\n')}\n`);
+    const rec = readChangedTests(repo);
+    expect(rec?.paths.length).toBe(MAX_CHANGED_TEST_PATHS); // count cap re-enforced on read
+    expect(rec?.paths).not.toContain(overLong); // over-length entry dropped on read
+  });
+
+  it('CT-9 first-run: records into a repo with NO .agent-terminal yet, creating the tree', () => {
+    expect(existsSync(join(repo, '.agent-terminal'))).toBe(false); // fresh machine — nothing seeded
+    recordChangedTests(repo, 'green-slice1', ['tests/a.test.ts']);
+    expect(existsSync(changedFile())).toBe(true);
+    expect(readChangedTests(repo)).toEqual({ step: 'green-slice1', paths: ['tests/a.test.ts'] });
+  });
+
+  it('CT-10 overwrite: a second record replaces the first (single current flag)', () => {
+    recordChangedTests(repo, 'green-slice1', ['tests/a.test.ts']);
+    recordChangedTests(repo, 'green-slice2', []);
+    expect(readChangedTests(repo)).toEqual({ step: 'green-slice2', paths: [] });
+  });
+
+  it('CT-11: neither wholesale write clobbers the other (disjoint-file rule, RED-first pins)', () => {
+    recordChangedTests(repo, 'green-slice1', ['tests/a.test.ts']);
+    const flagBytes = readFileSync(changedFile(), 'utf8');
+    writeAppLoopState(repo, RUN, FIXED); // a wholesale run-state write...
+    expect(readFileSync(changedFile(), 'utf8')).toBe(flagBytes); // ...leaves the flag byte-for-byte untouched
+    expect(readChangedTests(repo)).toEqual({ step: 'green-slice1', paths: ['tests/a.test.ts'] });
+
+    const stateBytes = readFileSync(stateFile(), 'utf8');
+    recordChangedTests(repo, 'green-slice2', ['tests/c.test.ts']); // ...and recording the flag
+    expect(readFileSync(stateFile(), 'utf8')).toBe(stateBytes); // ...leaves run-state byte-for-byte unchanged
+  });
+
+  it('CT-12: refuses to write through a symlinked loop container (CWE-59)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'apploop-ct-evil-'));
+    try {
+      symlinkSync(elsewhere, join(repo, '.agent-terminal'));
+      expect(() => recordChangedTests(repo, 'green-slice1', ['tests/a.test.ts'])).toThrow();
+      expect(existsSync(join(elsewhere, 'loop', 'changed-tests.yaml'))).toBe(false);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+// §28.4.2 — the back-to-RED slice brief is app-owned loop state in its OWN file, disjoint from the run-state
+// document: the RED/GREEN/refactor phases rewrite run-state wholesale while the brief must outlive all three.
+describe('§28.4.2 slice brief — persisted independently of the run-state document', () => {
+  const BRIEF = { slice: 2, fromStep: 'green', text: 'Cover the empty-input case the tests missed' };
+
+  it('reads back what was written, and nothing after it is cleared', () => {
+    expect(readSliceBrief(repo)).toBeNull();
+    writeSliceBrief(repo, BRIEF);
+    expect(readSliceBrief(repo)).toEqual(BRIEF);
+    clearSliceBrief(repo);
+    expect(readSliceBrief(repo)).toBeNull();
+  });
+
+  it('a wholesale run-state write neither clobbers an active brief nor resurrects a cleared one', () => {
+    writeSliceBrief(repo, BRIEF);
+    writeAppLoopState(repo, { ...RUN, turnKey: 'consolidate-plan', status: 'complete', round: 2 }, FIXED);
+    expect(readSliceBrief(repo)).toEqual(BRIEF);
+    clearSliceBrief(repo);
+    writeAppLoopState(repo, RUN, FIXED);
+    expect(readSliceBrief(repo)).toBeNull();
+  });
+
+  it('writing the brief leaves the run-state document byte-for-byte unchanged', () => {
+    writeAppLoopState(repo, RUN, FIXED);
+    const runState = readFileSync(join(repo, '.agent-terminal', 'loop', 'run-state.yaml'), 'utf8');
+    writeSliceBrief(repo, BRIEF);
+    clearSliceBrief(repo);
+    expect(readFileSync(join(repo, '.agent-terminal', 'loop', 'run-state.yaml'), 'utf8')).toBe(runState);
+  });
+
+  it('reads a malformed brief as none (CWE-20): a non-positive slice, a blank text, or a blank source step', () => {
+    for (const bad of [{ ...BRIEF, slice: 0 }, { ...BRIEF, slice: 1.5 }, { ...BRIEF, text: '  ' }, { ...BRIEF, fromStep: '' }]) {
+      writeSliceBrief(repo, bad);
+      expect(readSliceBrief(repo), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it('refuses to write behind a symlinked loop container rather than following it (CWE-59)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'apploop-evil-brief-'));
+    try {
+      symlinkSync(elsewhere, join(repo, '.agent-terminal'));
+      expect(() => writeSliceBrief(repo, BRIEF)).toThrow();
+      expect(existsSync(join(elsewhere, 'loop', 'slice-brief.yaml'))).toBe(false);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a goal session id (§27.3)', () => {
+  it('a new one is always one the run state keeps and reads back', async () => {
+    const { newGoalSession, isGoalSession, serializeAppLoopState, parseAppLoopState } = await import('../../src/main/appLoopState');
+    for (let i = 0; i < 20; i++) {
+      const goalSession = newGoalSession();
+      expect(isGoalSession(goalSession)).toBe(true);
+      const state = { loop: 'l', step: 's', turnKey: 'k', status: 'working' as const, goalSession };
+      expect(parseAppLoopState(serializeAppLoopState(state, () => new Date(0)))?.goalSession).toBe(goalSession);
+    }
+  });
+
+  it('clearing the goal session files removes the captured run the engine reads beside the refactor result', async () => {
+    const { clearGoalSessionFiles, goalRefactorResultFile, newGoalSession, phaseOutputFile } = await import('../../src/main/appLoopState');
+    const session = newGoalSession();
+    const result = goalRefactorResultFile(repo, session)!;
+    mkdirSync(join(result, '..'), { recursive: true });
+    writeFileSync(result, '{}');
+    const run = phaseOutputFile(result)!;
+    writeFileSync(run, 'ok\n');
+    clearGoalSessionFiles(repo);
+    expect(existsSync(run)).toBe(false);
+  });
+
+  it('a malformed one read back is dropped', async () => {
+    const { parseAppLoopState, serializeAppLoopState } = await import('../../src/main/appLoopState');
+    const text = serializeAppLoopState({ loop: "l", step: "s", turnKey: "k", status: "working" }, () => new Date(0)).replace('status: working', 'status: working\ngoal_session: ../../x');
+    expect(parseAppLoopState(text)?.goalSession).toBeUndefined();
   });
 });

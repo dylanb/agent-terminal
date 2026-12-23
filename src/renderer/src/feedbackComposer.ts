@@ -5,6 +5,7 @@
 // dispatches the request-changes decision (window.flow.appGateDecision). Composes createModalShell and
 // supplies the feedback-field body; the caller decides WHEN to open/close it.
 
+import { stepLabel } from '../../shared/stepLabel';
 import { createModalShell } from './modalShell';
 
 /** A review todo the operator may curate into the feedback (§19.4) — the id/text projection of the repo's
@@ -19,6 +20,43 @@ export interface ReviewTodo {
 export interface FeedbackComposerCtx {
   step: string;
   todos: ReviewTodo[];
+  /** What the composed text is for: request-changes feedback (required) or a §28.4.2 back-to-RED brief
+   *  (optional — an empty submit is a plain reopen). Absent is request-changes. */
+  purpose?: 'request-changes' | 'back-to-red';
+  /** The step a back-to-red reopen returns to, as its gate control names it. Absent names RED. */
+  target?: string;
+}
+
+/** The words each purpose shows; everything else about the composer is shared. */
+interface PurposeCopy {
+  title(step: string): string;
+  description: string;
+  fieldLabel: string;
+  submitLabel: string;
+  required: boolean;
+  dropped: string;
+}
+
+function purposeCopy(purpose: FeedbackComposerCtx['purpose'], target: string): PurposeCopy {
+  if (purpose === 'back-to-red') {
+    const targetName = stepLabel(target);
+    return {
+      title: (step) => `Send this back to ${targetName} from ${stepLabel(step)}`,
+      description: `Optional brief: what must be redone. It is handed to the ${targetName} step and every test-driven step that runs after it (§28.4.2).`,
+      fieldLabel: `Back to ${targetName} brief`,
+      submitLabel: `Back to ${targetName}`,
+      required: false,
+      dropped: `Could not send this back to ${targetName}. Your brief is kept — try again.`,
+    };
+  }
+  return {
+    title: (step) => `Request changes to ${stepLabel(step)}`,
+    description: 'Your feedback joins the next review-and-fix round alongside the reviewers’ findings (§27.9).',
+    fieldLabel: 'request-changes feedback',
+    submitLabel: 'Submit feedback',
+    required: true,
+    dropped: 'Could not start a new round — the loop was busy. Try again.',
+  };
 }
 
 /** The two §19.4 delivery modes: submit-as-is (the material verbatim) or compose-with-agent (the material
@@ -60,18 +98,19 @@ export function createFeedbackComposer(host: HTMLElement, opts?: { onFocusLost?:
   return {
     render(ctx, submit) {
       if (!ctx) return shell.render(null);
-      shell.render(({ doc, titleId, close, confirm }) => {
+      const copy = purposeCopy(ctx.purpose, ctx.target ?? 'RED');
+      shell.render(({ doc, titleId, close, confirm, presses: footGroup }) => {
         const describedById = `${titleId}-desc`;
         const card = doc.createElement('div');
         card.className = 'card';
         const h3 = doc.createElement('h3');
         h3.className = 'serif';
         h3.id = titleId;
-        h3.textContent = `Request changes to ${ctx.step}`;
+        h3.textContent = copy.title(ctx.step);
         const ph = doc.createElement('p');
         ph.className = 'ph';
         ph.id = describedById;
-        ph.textContent = 'Your feedback joins the next review-and-fix round alongside the reviewers’ findings (§27.9).';
+        ph.textContent = copy.description;
         card.append(h3, ph);
 
         // §19.4 — curate a subset of the repo's review todos. Each is a checkbox, unchecked by default; the
@@ -103,7 +142,7 @@ export function createFeedbackComposer(host: HTMLElement, opts?: { onFocusLost?:
         const field = doc.createElement('div');
         field.className = 'field';
         const area = doc.createElement('textarea');
-        area.setAttribute('aria-label', 'request-changes feedback');
+        area.setAttribute('aria-label', copy.fieldLabel);
         area.rows = 5;
         field.append(area);
         card.append(field);
@@ -153,40 +192,31 @@ export function createFeedbackComposer(host: HTMLElement, opts?: { onFocusLost?:
         const cancel = doc.createElement('button');
         cancel.className = 'pill cancel';
         cancel.textContent = 'Cancel';
-        cancel.addEventListener('click', close);
+        footGroup.bind(cancel, close);
         const submitBtn = doc.createElement('button');
         submitBtn.className = 'pill signal confirm';
-        submitBtn.textContent = 'Submit feedback';
+        submitBtn.textContent = copy.submitLabel;
         submitBtn.setAttribute('aria-describedby', err.id);
         const refreshSubmit = (): void => {
-          const empty = currentComposed().length === 0;
+          if (footGroup.busy) return;
+          const empty = copy.required && currentComposed().length === 0;
           submitBtn.setAttribute('aria-disabled', empty ? 'true' : 'false');
           if (!empty) err.textContent = '';
         };
-        let inFlight = false;
-        submitBtn.addEventListener('click', () => {
-          if (inFlight) return; // a second press before the first delivery settles must not double-dispatch
+        footGroup.bind(submitBtn, () => {
           const composed = currentComposed();
-          if (composed.length === 0) {
+          if (copy.required && composed.length === 0) {
             err.textContent = 'Add feedback or select a review todo before submitting.';
             submitBtn.setAttribute('aria-disabled', 'true');
             return;
           }
           // §27.9/AC4 — hold the dialog OPEN until the loop confirms it started the round: on a refusal the
-          // operator's typed feedback would otherwise be lost with no route back. Disable submit while the
-          // delivery is in flight; `confirm` (on success) closes WITHOUT the shell's dismissal, so the caller's
-          // dispatch is the one decision.
+          // operator's typed feedback would otherwise be lost with no route back. `confirm` (on success) closes
+          // WITHOUT the shell's dismissal, so the caller's dispatch is the one decision.
           err.textContent = '';
-          inFlight = true;
-          submitBtn.setAttribute('aria-disabled', 'true');
-          void Promise.resolve(submit(frameFeedback(selectedMode(), composed))).then((delivered) => {
-            inFlight = false;
-            if (delivered) {
-              confirm();
-              return;
-            }
-            err.textContent = 'Could not start a new round — the loop was busy. Try again.';
-            submitBtn.setAttribute('aria-disabled', 'false');
+          return Promise.resolve(submit(composed.length === 0 ? '' : frameFeedback(selectedMode(), composed))).then((delivered) => {
+            if (delivered) confirm();
+            else err.textContent = copy.dropped;
           });
         });
         area.addEventListener('input', refreshSubmit);
