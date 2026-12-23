@@ -217,6 +217,22 @@ export function decisionOutput(def: LoopDefV2): ArtifactBinding | undefined {
  *  label), or a human-readable reason surfaced in the UI (AC 6). */
 export type LoopDefV2Result = { ok: true; def: LoopDefV2; tierRoot: string; defDir: string; definitionFile: string } | { ok: false; reason: string; reviewerDiagnostics?: Pick<LoopDefV2, 'name' | 'reviewers'> & { definitionFile: string } };
 
+export interface LoopDefPromptFile {
+  role: string;
+  file: string;
+}
+
+/** The def's prompt resources: the tier-root references it loads as prompts, never its `inputs`/`outputs`
+ *  artifact bindings. */
+export function loopDefPromptFiles(def: LoopDefV2): LoopDefPromptFile[] {
+  return [
+    ...(def.brief !== undefined ? [{ role: 'brief', file: def.brief }] : []),
+    { role: 'work recipe', file: def.work.recipe },
+    ...(def.rounds.kind === 'engine' ? [{ role: 'consolidator recipe', file: def.rounds.consolidator }] : []),
+    ...def.reviewers.map((r) => ({ role: `charter ${r.persona}`, file: r.charter })),
+  ];
+}
+
 export interface LoopDefV2Context {
   tiers: LoopDefV2Tiers;
   repoDir: string;

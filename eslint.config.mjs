@@ -137,6 +137,15 @@ const localPlugin = {
   },
 };
 
+const AMBIENT = 'A bench module takes this as an argument; benchMainEntry.ts reads it from the process.';
+const SHELL = 'Spawn with argv only, never shell text (CWE-78).';
+const SHELL_IMPORTS = {
+  selector: "ImportDeclaration[source.value=/^(node:)?child_process$/] > :matches(ImportDefaultSpecifier, ImportSpecifier[imported.name=/^(default|exec|execSync)$/])",
+  message: SHELL,
+};
+const SHELL_KEY = "Property:matches([key.name='shell'], [key.value='shell']):not([value.value=false])";
+const SHELL_OPTION = { selector: `CallExpression[callee.name=/^(spawn|spawnSync|execFile|execFileSync)$/] > ObjectExpression > ${SHELL_KEY}`, message: SHELL };
+const SHELL_SYNTAX = { selector: SHELL_KEY, message: SHELL };
 const CARD_HELPER_MESSAGE = 'Find controller cards through tests/helpers/controllerCards.ts.';
 const CARD_DOM = [
   "CallExpression[callee.property.name=/^(querySelector|querySelectorAll|closest|matches|locator)$/][arguments.0.value=/(^|[\\s,>+~(])article\\b/]",
@@ -308,6 +317,13 @@ const RAW_CLICK = [
 const CONTROLLER_WAIT_TESTS = ['tests/e2e/controllerWindow*.ts', ...CARD_ORDER_TESTS];
 
 Object.assign(localPlugin.rules, {
+  'argv-only': selectorRule(SHELL, [SHELL_IMPORTS, SHELL_OPTION]),
+  'bench-argv-only': selectorRule(SHELL, [SHELL_IMPORTS, SHELL_SYNTAX]),
+  'bench-clock': selectorRule(AMBIENT, [
+    { selector: "NewExpression[callee.name='Date'][arguments.length=0]", message: AMBIENT },
+    { selector: "CallExpression[callee.name='Date']", message: AMBIENT },
+    { selector: 'CallExpression[callee.name=/^userConfig(Root|LoopsDir|LoopsV2Dir|CommandsDir|AgentsDir)$/][arguments.length=0]', message: AMBIENT },
+  ]),
   'card-helper': selectorRule('Find controller cards through the card helper.', CARD_DOM),
   'switch-helper': selectorRule('Find the controller header switch through the card helper.', SWITCH_DOM),
   'sort-control-helper': selectorRule('Find the controller sort control through the card helper.', SORT_CONTROL_DOM),
@@ -329,6 +345,36 @@ export default [
     languageOptions: { parser: tseslint.parser, ecmaVersion: 'latest', sourceType: 'module' },
     plugins: { local: localPlugin },
     rules: { 'local/no-todo-comments': 'error' },
+  },
+  {
+    files: ['src/main/**/*.ts'],
+    ignores: ['src/main/bench*.ts'],
+    rules: { 'local/argv-only': 'error' },
+  },
+  {
+    files: ['src/main/bench*.ts'],
+    rules: { 'local/bench-argv-only': 'error' },
+  },
+  {
+    files: ['src/main/bench*.ts'],
+    ignores: ['src/main/benchMainEntry.ts'],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        ...[['process', 'env'], ['process', 'cwd'], ['process', 'hrtime'], ['Date', 'now'], ['performance', 'now'], ['Math', 'random']].map(([object, property]) => ({
+          object,
+          property,
+          message: AMBIENT,
+        })),
+        { property: 'homedir', message: AMBIENT },
+      ],
+      'no-restricted-imports': [
+        'error',
+        ...['os', 'node:os'].map((name) => ({ name, importNames: ['homedir'], message: AMBIENT })),
+        ...['process', 'node:process'].map((name) => ({ name, importNames: ['env', 'cwd'], message: AMBIENT })),
+      ],
+      'local/bench-clock': 'error',
+    },
   },
   {
     files: ['tests/**/*.ts'],

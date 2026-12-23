@@ -9,6 +9,9 @@ import {
   type RemoteConfigReader,
 } from './originUrl';
 import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
+import { validGitHubRepositorySelector } from '../shared/githubSelector';
+
+export { validGitHubRepositorySelector };
 
 export interface GitHubRepositoryIdentity {
   selector: string;
@@ -96,14 +99,6 @@ function repositoryFromRemote(
 
 export function repositoryHost(repository: Pick<GitHubRepositoryIdentity, 'selector'>): string {
   return repository.selector.split('/')[0] ?? '';
-}
-
-export function validGitHubRepositorySelector(value: string): boolean {
-  const parts = value.split('/');
-  return (
-    parts.length === 3 &&
-    parts.every(isRepositoryPart)
-  );
 }
 
 export function inGitHubRepository(

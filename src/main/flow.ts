@@ -26,6 +26,8 @@ import { offersHeldRunRecovery, shownHeldStep, type HeldRunView } from '../share
 import { APP_LOOP_NAMESPACE, DEFAULT_LOOP_NAMESPACE, MARKED_BINDING_REASON, bindsNoSurvivingEngine, isRecognizedLoopBinding, type LoopBinding } from '../shared/loopNamespace';
 import { isSafePathSegment } from '../shared/pathSegment';
 import { GATE_AUTHORITIES, isGateAuthority, type GateAuthority } from '../shared/gateAuthority';
+import { resolveStepSpan, type StepSpan } from '../shared/flowStepSpan';
+import type { BenchAppEnding } from '../shared/benchLaunch';
 import { stepRuns, type FlowDecision, type StepRun } from '../shared/flowBranch';
 
 /**
@@ -174,17 +176,23 @@ export const MAX_FLOW_DEFINITION_BYTES = 256 * 1024;
 /** §18.7.6 (CWE-59/400) — a catalog entry's flow.yaml is repo-controlled ground: read it bounded and without
  *  following a symlink, so a planted FIFO, link or oversized file refuses rather than blocks or redirects. */
 export function loadUntrustedFlowDefinition(file: string, steps: StepLibrary | null): FlowLoad {
+  return readUntrustedFlowDefinition(file, steps).load;
+}
+
+/** `loadUntrustedFlowDefinition`, with the exact text it validated (null when it read none), so a caller that
+ *  copies the definition copies those bytes, never a second read of the file (CWE-367). */
+export function readUntrustedFlowDefinition(file: string, steps: StepLibrary | null): { load: FlowLoad; text: string | null } {
   const read = readBoundedNoFollow(file, MAX_FLOW_DEFINITION_BYTES);
-  if (read.ok) return parseFlowDefinition(read.text, file, steps);
+  if (read.ok) return { load: parseFlowDefinition(read.text, file, steps), text: read.text };
   switch (read.cause) {
     case 'absent':
-      return { ok: false, error: `no flow.yaml found at ${file}` };
+      return { load: { ok: false, error: `no flow.yaml found at ${file}` }, text: null };
     case 'over-cap':
-      return { ok: false, error: `flow.yaml is larger than ${MAX_FLOW_DEFINITION_BYTES} bytes` };
+      return { load: { ok: false, error: `flow.yaml is larger than ${MAX_FLOW_DEFINITION_BYTES} bytes` }, text: null };
     case 'unreadable':
       return {
-        ok: false,
-        error: `cannot read ${file}: ${read.error === undefined ? 'not a regular file' : errMsg(read.error)}`,
+        load: { ok: false, error: `cannot read ${file}: ${read.error === undefined ? 'not a regular file' : errMsg(read.error)}` },
+        text: null,
       };
     default:
       return read.cause satisfies never;
@@ -430,6 +438,16 @@ export function loadFlowDefinitionLocalFirst(localDir: string, globalDir: string
   return loadFlowDefinition(localDir, repoSteps); // neither exists: report the local (absent) error
 }
 
+/** §18.4 / §24.2.3 T7 — the step that declares a typed ref input, and that input's name: one source for both the
+ *  ref value (the input's name) and its visibility gate (the step), so they cannot desync. */
+export function flowTypedInput(definition: FlowDefinition, type: string): { step: FlowStepDef; name: string } | undefined {
+  for (const step of definition.steps) {
+    const input = (step.inputs ?? []).find((i) => i.type === type);
+    if (input) return { step, name: input.name };
+  }
+  return undefined;
+}
+
 /** A run's identity: its Start instant (epoch ms) and the `name:` of the flow it started from (§27.9.1, §25). */
 export interface RunIdentity {
   startedAt: number;
@@ -540,6 +558,15 @@ export type FlowGateAccepted = (step: string, gateTurn: string) => boolean;
  *  omitted in tests, where a loop step then renders no loop view. */
 export type FlowReadAppLoopView = (name: string) => FlowLoopView;
 
+/** §18.7.8 */
+export type FlowSpanEnding = Extract<BenchAppEnding, 'left span' | 'completed'>;
+
+/** §18.7.8 */
+export interface MachineSpan {
+  span: StepSpan;
+  ended(ending: FlowSpanEnding): void;
+}
+
 // Optional `store` (§19.1) persists every transition and restores on construction so a relaunch
 // resumes; without it the machine is in-memory only. Optional `onEnter` (§18.6) runs entry actions.
 function errorView(error: string, userTitle: string | null): MachineView {
@@ -571,6 +598,7 @@ export function createFlowMachine(
   onEnter?: FlowEnterStep,
   readAppLoopView?: FlowReadAppLoopView,
   gateAccepted: FlowGateAccepted = () => false,
+  span?: MachineSpan,
 ): FlowMachine {
   if (!load.ok) {
     const view = (): MachineView => errorView(load.error, store?.readTitle() ?? null);
@@ -605,17 +633,8 @@ export function createFlowMachine(
   const steps = def.steps;
   const names = steps.map((s) => s.id);
   const returnStep = steps.find((s) => s.repeat)?.repeat?.backTo ?? null;
-  // §18.4 / §24.2.3 T7 — the step that declares each typed ref input, and that input's name. One source
-  // for both the ref value (the input's name) and its visibility gate (the step), so they cannot desync.
-  const typedInput = (type: string): { step: FlowStepDef; name: string } | undefined => {
-    for (const step of steps) {
-      const input = (step.inputs ?? []).find((i) => i.type === type);
-      if (input) return { step, name: input.name };
-    }
-    return undefined;
-  };
-  const ticketInput = typedInput('github-ticket');
-  const prInput = typedInput('pr');
+  const ticketInput = flowTypedInput(def, 'github-ticket');
+  const prInput = flowTypedInput(def, 'pr');
   // `done` means the last step's Advance completed the whole flow, not just one step (§24.2.3 T1).
   let index = 0;
   let status: FlowStatus = 'not_started';
@@ -707,6 +726,15 @@ export function createFlowMachine(
   const returnTo = (target: number): void => {
     index = target;
     clearDecisionsFrom(target + 1);
+  };
+
+  // §18.7.8
+  const spanRange = span ? resolveStepSpan(names, span.span) : undefined;
+  const holds = (target: number): boolean =>
+    spanRange === undefined || (spanRange.ok && spanRange.firstIndex <= target && target <= spanRange.lastIndex);
+  const leaveSpan = (): MachineView => {
+    if (spanRange?.ok) span?.ended('left span');
+    return view();
   };
 
   // Own-property lookup only (§24.2.3 T7): an input named `__proto__` must not resolve a ref off the
@@ -875,11 +903,13 @@ export function createFlowMachine(
       requireStatus('in_progress', 'advance');
       const move = nextMove();
       if (move.kind === 'undecided') return view();
+      if (!holds(move.kind === 'done' ? index : move.to)) return leaveSpan();
       inputs = { ...inputs, ...values };
       settleDecisions();
       if (move.kind === 'done') {
         status = 'done';
         persist();
+        span?.ended('completed');
         return view();
       }
       if (move.kind === 'loop-back') repeatCounts[current().id] = (repeatCounts[current().id] ?? 1) + 1;
@@ -915,6 +945,7 @@ export function createFlowMachine(
     },
     restart: () => {
       requireStatus('done', 'restart');
+      if (!holds(0)) return leaveSpan();
       enterAt(0);
       status = 'in_progress';
       inputs = {}; // §18.4: a restart re-requests resolved inputs; undo() preserves them
@@ -935,6 +966,7 @@ export function createFlowMachine(
       if (status !== 'in_progress' || current().id !== fromStepId) return view();
       const runs = stepRuns(steps, counted());
       const previous = runs.slice(0, index).findLastIndex((run) => run !== 'skipped');
+      if (!holds(previous)) return view();
       if (previous >= 0) returnTo(previous);
       else {
         // §18.7.4
@@ -954,6 +986,7 @@ export function createFlowMachine(
       if (status !== 'in_progress') return view();
       const target = returnStep !== null ? names.indexOf(returnStep) : -1;
       if (target < 0 || target > index || stepRuns(steps, counted())[target] === 'skipped') return view();
+      if (!holds(target)) return leaveSpan();
       enterAt(target);
       persist();
       return enter(view()); // re-enter RED so its work turn re-runs
@@ -1048,6 +1081,12 @@ export type TerminateResult =
 /** What the definition seam returns (§18.1 load, §18.7.3 AC9 binding). */
 export type ResolvedDefinition = ResolvedRunDefinition;
 
+/** §18.7.8 */
+export interface FlowSpanPort {
+  spanFor(repoKey: string): StepSpan | null;
+  ended(repoKey: string, ending: FlowSpanEnding): void;
+}
+
 export interface FlowManagerDeps {
   /** Global fallback dir for the DEFINITION only (§18.1); STATE is never global. */
   globalDir: string;
@@ -1059,6 +1098,7 @@ export interface FlowManagerDeps {
    *  renders no loop view. A `legacy`-marked step never reaches this — its marked-binding error view (AC 4)
    *  is produced in the machine. */
   readAppLoopView?: (repoKey: string, name: string) => FlowLoopView;
+  span?: FlowSpanPort;
   /** Whether a repo's gate turn has its accept persisted; omitted, none has, so a decision recorded under a gate
    *  turn never counts. */
   gateAccepted?: (repoKey: string, step: string, gateTurn: string) => boolean;
@@ -1081,6 +1121,10 @@ export function createFlowManager(deps: FlowManagerDeps): FlowManager {
   // that definition changed, so a flow.yaml added/edited/removed while the app runs is picked up on
   // the next directory entry. A cached "no flow.yaml" error no longer sticks (the reported bug).
   const cache = new Map<string, { sig: string; machine: FlowMachine }>();
+  const spanOf = (repoKey: string): MachineSpan | undefined => {
+    const held = deps.span?.spanFor(repoKey) ?? null;
+    return held === null ? undefined : { span: held, ended: (ending) => deps.span?.ended(repoKey, ending) };
+  };
   const machineFor = (repoKey: string, run?: StartRunDefinition): { machine: FlowMachine; binding?: DispositionRead } => {
     const live = loadDef(repoKey, deps.globalDir);
     // §27.9.1 — a Start acts on the one resolution it was handed, never a second live read.
@@ -1100,6 +1144,7 @@ export function createFlowManager(deps: FlowManagerDeps): FlowManager {
       deps.onEnterStep,
       deps.readAppLoopView ? (name) => deps.readAppLoopView!(repoKey, name) : undefined,
       deps.gateAccepted ? (step, gateTurn) => deps.gateAccepted!(repoKey, step, gateTurn) : undefined,
+      spanOf(repoKey),
     );
     cache.set(repoKey, { sig, machine });
     return { machine, binding: resolved.binding };
@@ -1166,7 +1211,9 @@ export function createFlowManager(deps: FlowManagerDeps): FlowManager {
       // would reset a different machine.
       const { machine } = machineFor(k);
       const at = machine.state();
-      if (at.status !== 'in_progress' || at.position !== 1 || at.stepName !== fromStepId) {
+      // A first-step rollback's target lies before the flow, outside every span, so under one the machine refuses it
+      // and the record must stay.
+      if (at.status !== 'in_progress' || at.position !== 1 || at.stepName !== fromStepId || spanOf(k) !== undefined) {
         return viewOf(k, (m) => m.revertStep(fromStepId));
       }
       const record = readRunBinding(k);

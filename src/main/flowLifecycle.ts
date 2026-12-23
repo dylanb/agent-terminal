@@ -27,6 +27,8 @@ export interface FlowLifecycleDeps {
   endRun(repoKey: string): void;
   removeReviewers(repoKey: string): string[];
   recordTerminate(repoKey: string): void;
+  /** §18.7.8 */
+  spanTerminated?(repoKey: string): void;
   recordRollback(repoKey: string, before: FlowLike, after: FlowLike): void;
   clearTodos(repoKey: string): void;
   clearSliceBrief(repoKey: string): void;
@@ -85,6 +87,7 @@ export function createFlowLifecycle(deps: FlowLifecycleDeps): FlowLifecycle {
     apply('End run', () => deps.endRun(repoKey));
     apply('Release loop turn', () => deps.releaseLoopTurn(repoKey));
     apply('Record termination', () => deps.recordTerminate(repoKey));
+    apply('End bench span', () => deps.spanTerminated?.(repoKey));
     apply('Clear todos', () => deps.clearTodos(repoKey));
     apply('Clear slice brief', () => deps.clearSliceBrief(repoKey));
     apply('Clear captures', () => deps.clearMonitor());

@@ -170,6 +170,10 @@ side parses** (CWE-78). Instances: paste-breakout sanitization at the injection 
 §23.5 launch target crossing the OS boundary as a distinct env value rather than spliced into a command
 line. When the boundary is a POSIX shell, the enforcement is the shell-quoting rule below.
 
+Main-process code reaches the OS without a shell at all: `execFile`/`execFileSync`/`spawn`/`spawnSync` with an
+argv array, never `exec`/`execSync` and never a `shell` option. `eslint.config.mjs` enforces this for
+`src/main/**` (pinned by `tests/unit/shellFreeSpawnLint.test.ts`), and the bench modules additionally refuse any
+property named `shell`.
 A `gh` PR, issue or comment body is free text of any length, so it travels on stdin (`--body-file -`, or
 `--input -` for `gh api`), never as an `argv` element: Linux caps one argument at 131,072 bytes. The
 `local/no-gh-body-argv` ESLint rule enforces this over `src/` and `scripts/`.
@@ -552,7 +556,9 @@ refusals need once, in the check phase, and have the write phase use that answer
 A write can still fail on its own; that failure is reported, and a retry finds the earlier writes and continues
 from them. `publish-pr-review` (`src/main/publishPrReview.ts`) is the reference.
 
-## Every entry in the run log must be true
+## Every record people read as fact must be true
+
+The rule covers every record the app or its tooling writes for someone to read later as evidence of what happened — the run log (the §25 audit log), a bench run record, a report or fixture file. The run log is the main case and the examples below come from it; the bench run record is the case that showed the rule cannot stop at the run log (see the end of this section).
 
 The §25 audit log is read afterwards as a statement of fact — "we showed a confirmation", "we skipped this
 step", "this step failed" — so a wrong entry misleads its reader into believing something that never
@@ -580,6 +586,8 @@ times from disagreeing. Record the actual operation outcome separately from its 
 `mcpCallHandler.ts` passes one paired origin/prompt observation to authorization and audit. Tests change
 the surrounding state or overlap calls and verify each record retains the evidence used for its own
 decision, without borrowing a later prompt or another call's attribution.
+
+Beyond the run log (#180): the bench runner's launcher resolved on the child process's `exit` *or* its `error`, so an app that could not be started at all was recorded with the ending `app exited` — one ending for two outcomes, and a run reported as done that never ran. The launcher now returns `AppRun` (`{ started: true }` or `{ started: false; error }`), the record says `app did not start`, and the command stops with `app-did-not-start` and the cause.
 
 ## Comments state ONLY what the code cannot
 
@@ -660,6 +668,14 @@ Close only the exact resources owned by the run, never all Terminal/Electron win
 processes or the operator's sessions. Verify that no owned windows or processes remain before reporting
 completion. If a launch mechanism cannot provide ownership and cleanup, use one that can; do not rely
 on the operator to clean up or change their global Terminal preferences to hide the problem.
+
+## A pinning test counts only once it has been seen to fail
+
+TDD's RED is the evidence that a test can fail. A test written over code that already works — the pinning test a refactor starts from, or a test added at review for a branch that already behaves — never had a RED, so passing tells you nothing: it would pass just the same if it asserted nothing that the code decides. Manufacture the RED instead. Break the line the test guards (drop a check, return the other branch, skip the clean-up), run the test, and observe the assertion fail; then restore the file. Record each break and its result with the run's evidence.
+
+Make each break from a backup copy of the file and restore it by copying the backup back. `git checkout`/`git restore` on the file throws away every uncommitted edit in it, not only the break, which on a working branch is the real work.
+
+A test that survives a break has one of two meanings, and they need different responses: the test cannot fail (rewrite it), or the break could not misbehave because something else still guards the line (break that too, or pick a line that matters). In #180 the first break of the unknown-command check left the command guard in place, so the dispatch it changed was unreachable and the test rightly stayed green; with the guard removed as well, the test failed. A behaviour-preserving refactor whose guard is an existing test gets the same check before the change: break the behaviour, watch that test fail, restore, then refactor.
 
 ## One theme per PR
 

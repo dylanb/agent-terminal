@@ -52,6 +52,8 @@ tty=()
 # entrypoint as PID 1 would ignore SIGTERM and SIGHUP, which it sets no handler for.
 # --shm-size: Chromium crashes on the 64 MiB default /dev/shm.
 # --cap-add=SYS_ADMIN + label=disable: let Chromium's sandbox run under rootless Podman.
+# ELECTRON_DISABLE_SANDBOX: the container runs as root, which Electron refuses without --no-sandbox; Playwright's
+# launches pass that flag, but an app the bench runner spawns itself (tests/e2e/bench.spec.ts) does not.
 # node_modules volume keeps the Linux build out of the macOS tree and caches it between runs.
 # out/ is a container-local tmpfs, so the app reads its build (including the example trees the build copies into
 # out/main/example) from the VM: parallel installs listing them through the macOS file share intermittently failed
@@ -65,6 +67,7 @@ exec podman run --rm --init ${tty[@]+"${tty[@]}"} \
   --tmpfs /work/out:rw,exec \
   -v agent-terminal-e2e-pnpm-store:/pnpm-store \
   -e CI=1 \
+  -e ELECTRON_DISABLE_SANDBOX=1 \
   -e E2E_GREP="$FILTER" \
   -e "E2E_IO_DIR=${E2E_IO_DIR:-}" \
   ${report[@]+"${report[@]}"} \

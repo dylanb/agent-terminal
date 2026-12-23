@@ -41,6 +41,11 @@ export interface AppGateGitHubOperations {
   publishPullRequestReview(request: PublishPrReviewRequest): Promise<void>;
 }
 
+/** A PR write needs the pickup's identity, whether the run created the PR or adopted it. */
+export function actsOnPickupPullRequest(action: string): boolean {
+  return action === GH_ACTION.markReady || action === GH_ACTION.publishPrBody || action === GH_ACTION.publishPrReview;
+}
+
 export function createAppGateGitHub(
   github: AppGateGitHubOperations,
 ): RunAppGateSideEffect {
@@ -71,7 +76,7 @@ export function createAppGateGitHub(
     switch (action) {
       case GH_ACTION.markReady:
         if (ctx.pr === null) return { outcome: 'no-target', reason: 'no PR to mark ready' };
-        await verifyBootstrap(ctx, bootstrap);
+        if (actsOnPickupPullRequest(action)) await verifyBootstrap(ctx, bootstrap);
         await github.markPullRequestReady(ctx.pr);
         return { outcome: 'done' };
       case GH_ACTION.updateIssueBody:
@@ -90,7 +95,7 @@ export function createAppGateGitHub(
         if (ctx.bodyFile === null) {
           throw new Error('no body artifact to publish');
         }
-        await verifyBootstrap(ctx, bootstrap);
+        if (actsOnPickupPullRequest(action)) await verifyBootstrap(ctx, bootstrap);
         await github.publishPullRequestBody(
           ctx.pr,
           ctx.bodyFile,
