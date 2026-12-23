@@ -7,8 +7,10 @@ import { catalogEntryDefFile, loadUntrustedFlowDefinition, type FlowStepDef } fr
 import { resolveExampleFlowsDir } from '../../src/main/exampleAssets';
 import { STEP_DEF_EXT } from '../../src/main/flowHome';
 import { createStepLibrary } from '../../src/main/stepLibrary';
+import { useBuiltBundle } from '../helpers/builtBundle';
 
-const loc = { packaged: false as const, appPath: process.cwd() };
+const builtBundle = useBuiltBundle();
+
 const OPERATOR_STEP_NAMES = ['preparation', 'plan-approve', 'impl-approve', 'finalize'];
 
 describe('an operator’s own step definitions do not replace an installed bundled flow’s steps (§18.2)', () => {
@@ -20,7 +22,7 @@ describe('an operator’s own step definitions do not replace an installed bundl
 
   const install = (name: string, ownSteps: string[]): ((flow: string) => FlowStepDef[]) => {
     const flowGlobalDir = join(root, name, 'home');
-    const dirs = exampleInstallDirs(loc, { flowGlobalDir, configDir: join(root, name, 'config'), codexHome: join(root, name, '.codex') });
+    const dirs = exampleInstallDirs(builtBundle(), { flowGlobalDir, configDir: join(root, name, 'config'), codexHome: join(root, name, '.codex') });
     const stepsDir = dirs.find((d) => d.id === 'stepLibrary')?.targetDir;
     if (stepsDir === undefined || stepsDir === null) throw new Error('no step library destination');
     mkdirSync(stepsDir, { recursive: true });
@@ -36,7 +38,7 @@ describe('an operator’s own step definitions do not replace an installed bundl
   };
 
   it('every installed bundled flow loads the same steps when the operator keeps step files of their own', () => {
-    const flows = readdirSync(resolveExampleFlowsDir(loc), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    const flows = readdirSync(resolveExampleFlowsDir(builtBundle()), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
     expect(flows.length).toBeGreaterThan(0);
     const clean = install('clean', []);
     const operator = install('operator', OPERATOR_STEP_NAMES);
