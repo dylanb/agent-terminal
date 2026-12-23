@@ -258,7 +258,6 @@ const ENGINE_GUIDE_PURE_RULES = {
     { selector: ":matches(NewExpression, CallExpression)[callee.name='Date']", message: ENGINE_GUIDE_PURE_MESSAGE },
     { selector: "MemberExpression[property.name=/^(resolve|relative)$/]", message: ENGINE_GUIDE_PURE_MESSAGE },
     { selector: "MetaProperty[meta.name='import']", message: ENGINE_GUIDE_PURE_MESSAGE },
-    ...ONE_OF,
   ],
 };
 const ENGINE_GUIDE_LEAVES = {
@@ -351,6 +350,7 @@ Object.assign(localPlugin.rules, {
   'no-promise-sleep': selectorRule('Never sleep on a timer inside a promise.', [NO_PROMISE_SLEEP]),
   'no-test-new-date': selectorRule('Drive time through the fake clock, never the wall clock.', [TEST_NEW_DATE]),
   pressable: selectorRule('Run a control\'s action through pressable.ts.', RAW_CLICK),
+  'one-of': selectorRule('Check closed lists with isOneOf.', ONE_OF),
   'clock-seam': selectorRule('Read time through the clock dependency.', [CLOCK_SEAM_SYNTAX]),
   'no-live-region': selectorRule('A card, the card order and the sort control add no live region.', LIVE_REGION),
   'token-helper': selectorRule('Read token counts through the token-count helper.', TOKEN_DOM),
@@ -368,7 +368,7 @@ export default [
   {
     files: ['src/**/*.{ts,tsx,mts,cts}'],
     ignores: ['src/shared/oneOf.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...ONE_OF] },
+    rules: { 'local/one-of': 'error' },
   },
   {
     files: ['tests/**/*.ts'],
