@@ -32,7 +32,12 @@ function epicPreviewAtGate(def: LoopDefV2): FlowLoopView['epic'] {
   return subs ? { subTickets: subs.map((t) => ({ index: t.index, title: t.title })) } : undefined;
 }
 
-export function deriveAppLoopView(name: string, ctx: LoopDefV2Context, liveError?: AppLoopLiveError | null, resolved?: LoopDefV2Result): FlowLoopView {
+export function deriveAppLoopView(name: string, ctx: LoopDefV2Context, liveError?: AppLoopLiveError | null, resolved?: LoopDefV2Result, cost?: string | null): FlowLoopView {
+  const view = deriveTurnView(name, ctx, liveError, resolved);
+  return cost ? { ...view, cost } : view;
+}
+
+function deriveTurnView(name: string, ctx: LoopDefV2Context, liveError?: AppLoopLiveError | null, resolved?: LoopDefV2Result): FlowLoopView {
   // §27.4/§27.6/AC5/AC8 — the def is resolved once and reused on every surfacing branch: the reviewer catalog
   // AND the gate options both come from it, so the terminal consolidator gate (a run-state view) can show the
   // verdict and the def's options together. Both are absent when the def does not resolve.
@@ -146,9 +151,10 @@ export function provideAppLoopView(
   ctx: LoopDefV2Context,
   autoGateViewFor?: AutoGateViewFor,
   resolveDef?: (name: string) => LoopDefV2Result,
+  cost?: string | null,
 ): FlowLoopView {
   if (engine.activeRepoDir() !== ctx.repoDir) engine.resume(ctx.repoDir);
-  return observeAppLoopView(engine, name, ctx, autoGateViewFor, resolveDef);
+  return observeAppLoopView(engine, name, ctx, autoGateViewFor, resolveDef, cost);
 }
 
 export function observeAppLoopView(
@@ -157,8 +163,9 @@ export function observeAppLoopView(
   ctx: LoopDefV2Context,
   autoGateViewFor?: AutoGateViewFor,
   resolveDef?: (name: string) => LoopDefV2Result,
+  cost?: string | null,
 ): FlowLoopView {
-  const view = deriveAppLoopView(name, ctx, engine.liveErrorFor(ctx.repoDir), resolveDef?.(name));
+  const view = deriveAppLoopView(name, ctx, engine.liveErrorFor(ctx.repoDir), resolveDef?.(name), cost);
   const autoGate = view.appTurn ? autoGateViewFor?.(ctx.repoDir, view.appTurn.step, view.appTurn.turnKey) : haltAtForeignRunState(ctx.repoDir, autoGateViewFor);
   if (!autoGate) return view;
   return { ...view, autoGate, humanNeeded: autoGateHumanNeeded(view, autoGate) };

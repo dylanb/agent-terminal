@@ -206,6 +206,7 @@ function structuralSig(state: FlowStateView, effectiveNotices: string[]): string
     // The iteration read-out's PRESENCE is structural — absent for a §27 run-less view — so a
     // run-less↔run transition forces a full render rather than a value-only patch of a missing node.
     state.loop ? state.loop.iteration !== undefined : false,
+    state.loop?.cost !== undefined,
     // The refs read-out (§24.2.3 T7) renders the actual numbers with no patch handler, so any refs
     // change must force a full render rather than a value-only patch.
     state.refs ?? null,
@@ -219,10 +220,12 @@ function structuralSig(state: FlowStateView, effectiveNotices: string[]): string
   ]);
 }
 
+let costSeq = 0; // UI §2.2 rule 1
+
 /** The compact read-only loop read-out (§24.2.3 T2) shown in the rail: a 3-tone status pill (the
  *  one-word tone, not the unbounded status) + the iteration, framed as a `role=button` that opens
  *  the docked panel (the shell wires the click). The full loop read-out lives in that panel. */
-function loopReadout(doc: Document, loop: FlowLoopView, controlsId?: string): HTMLElement {
+function loopReadout(doc: Document, loop: FlowLoopView, costId: string, controlsId?: string): HTMLElement {
   const stat = doc.createElement('span');
   stat.className = 'stat loopstat';
   stat.setAttribute('role', 'button');
@@ -254,6 +257,20 @@ function loopReadout(doc: Document, loop: FlowLoopView, controlsId?: string): HT
     iter.className = 'mono loop-iter';
     iter.textContent = `iter ${loop.iteration}`;
     v.append(iter);
+  }
+  // §27.11
+  if (loop.cost !== undefined) {
+    const cost = doc.createElement('span');
+    cost.className = 'mono loop-cost';
+    cost.title = 'Estimated Claude Code cost for this run';
+    cost.id = costId;
+    cost.textContent = loop.cost;
+    // WCAG SC 1.3.1
+    cost.setAttribute('aria-label', `cost ${loop.cost}`);
+    // WCAG SC 4.1.3
+    cost.setAttribute('aria-hidden', 'true');
+    stat.setAttribute('aria-describedby', costId);
+    v.append(cost);
   }
   v.append(car);
 
@@ -296,6 +313,7 @@ function refsReadout(doc: Document, refs: FlowRefs, controlsId?: string): HTMLEl
 
 export function createFlowStrip(host: HTMLElement, deps: FlowStripDeps): FlowStrip {
   const doc = host.ownerDocument; // build from the host's document so the strip relocates (UI §2.2.1)
+  const costId = `flow-loop-cost-${costSeq++}`;
   // WCAG SC 4.1.3: `role=status` is an implicitly atomic live region; the strip patches individual nodes
   // in place, so it must announce only the changed node, not re-read the whole strip on every update.
   host.setAttribute('aria-atomic', 'false');
@@ -477,7 +495,7 @@ export function createFlowStrip(host: HTMLElement, deps: FlowStripDeps): FlowStr
 
     // §24.2.3 T2/T7: the loop read-out (loop steps) else the refs read-out (a ticket/PR on any step).
     if (state.loop) {
-      host.append(loopReadout(doc, state.loop, deps.loopPanelId));
+      host.append(loopReadout(doc, state.loop, costId, deps.loopPanelId));
     } else if (hasFlowRefs(state.refs)) {
       host.append(refsReadout(doc, state.refs, deps.loopPanelId));
     }
@@ -584,6 +602,11 @@ export function createFlowStrip(host: HTMLElement, deps: FlowStripDeps): FlowStr
       if (pill) {
         pill.className = `spill ${spillTone(state.loop)}`;
         if (pill.lastElementChild) pill.lastElementChild.textContent = toneLabel(state.loop);
+      }
+      const cost = host.querySelector('.loop-cost');
+      if (cost && state.loop.cost !== undefined) {
+        cost.textContent = state.loop.cost;
+        cost.setAttribute('aria-label', `cost ${state.loop.cost}`);
       }
       const iter = host.querySelector('.loop-iter');
       if (iter && state.loop.iteration !== undefined) iter.textContent = `iter ${state.loop.iteration}`;

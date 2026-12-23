@@ -1,3 +1,4 @@
+import type { CostResult } from '../shared/pricing';
 import type { SessionPrompt } from './sessionPrompt';
 // The main-process flow audit writer (§25): opens a run file on flow:start and appends lifecycle
 // events on later transitions, never throwing into the flow path (best-effort, §25.1/§25.7). The
@@ -13,6 +14,7 @@ import { isWindowAnswerFailure } from '../shared/mcpBridge';
 import { gateDecisionKind, type McpAuditCall } from '../shared/audit';
 import yaml from 'js-yaml';
 import {
+  appCostEvent,
   auditEventTimestamp,
   auditTimestamp,
   inputEvents,
@@ -114,6 +116,10 @@ export interface AuditRecorder {
   recordTicket(repoKey: string, ticket: number | TicketRef): void;
   /** Record a flow-injected command and its exit (§25.5), only while a run is open. */
   recordCommand(repoKey: string, source: string, cmd: string, exit: number | null): void;
+  /** Record the §27.11 whole-run cost (priced dollars + unpriced model ids), only while a run is open.
+   *  Returns whether the append landed, so the §27 meter can re-attempt the same figure on its next
+   *  sample; a repo with no open run has nothing to append and reports true. */
+  recordAppCost(repoKey: string, cost: CostResult): boolean;
   /** Record the OS refusing to deliver a §24.2.3 T4 attention notification, only while a run is open.
    *  `reason` is the OS's untrusted message; the record bounds and strips it. */
   recordNotifyFailed(repoKey: string, reason: string): void;
@@ -486,6 +492,16 @@ export function createAuditRecorder(deps: AuditRecorderDeps): AuditRecorder {
         appendIfOpen(repoKey, [{ ts: auditEventTimestamp(now()), type: 'command', source, cmd, exit }]);
       } catch (e) {
         log('audit recordCommand failed', e);
+      }
+    },
+
+    recordAppCost(repoKey, cost) {
+      try {
+        appendIfOpen(repoKey, [appCostEvent(cost, auditEventTimestamp(now()))]);
+        return true;
+      } catch (e) {
+        log('audit recordAppCost failed', e);
+        return false;
       }
     },
 

@@ -1,3 +1,6 @@
+import { encodeProjectDir } from '../../src/main/agentUsage/logRoots';
+import { sessionLogDir } from '../../src/main/sessionLogSweep';
+import { formatCost } from '../../src/shared/pricing';
 import { installedReviewerPath } from '../../src/main/runReviewers';
 import { resolveLoopDefV2 } from '../../src/main/loopDefV2';
 import { reviewRoster } from '../../src/main/reviewTurn';
@@ -2931,6 +2934,219 @@ const APP_ARTIFACT_REL = '.agent-terminal/loop/artifacts/plan.md';
 const appReport1 = (repo: string): string => join(repo, '.agent-terminal', 'loop', 'reports', '1.json');
 const appRunState = (repo: string): string => join(repo, '.agent-terminal', 'loop', 'run-state.yaml');
 const readIf = (p: string): string => (existsSync(p) ? readFileSync(p, 'utf8') : '');
+
+const jsonlTurn = (ts: string, id: string, model: string, usage: string): string =>
+  `{"type":"assistant","timestamp":"${ts}","requestId":"req-${id}","message":{"id":"msg-${id}","model":"${model}","usage":{${usage}}}}`;
+const emitJsonl = (obj: string, file: string, redirect = '>'): string =>
+  `printf '%s\\n' '${obj.replace(/NOW/g, "'\"$NOW\"'").replace(/RND/g, "'\"$r\"'")}' ${redirect} "${file}"; `;
+/** The current second at .999 — at or after the instant the flow started, whatever the sub-second offset. */
+const FIXTURE_NOW = 'NOW=$(date -u +%Y-%m-%dT%H:%M:%S.999Z); ';
+
+// §27.11 tracer bullet — the whole-run cost meter. A multi-round `app`-bound run is driven on a real PTY
+// with the scriptable fake-agent writing session-JSONL token fixtures per turn, at that turn's own instant,
+// into the repo's own project dir under a test-controlled CLAUDE_CONFIG_DIR. The strip's loop readout
+// carries the run's running total and the run's §25 audit record carries the same figure.
+//
+// The fixture's arithmetic against the checked-in pricing table:
+//   work        1M sonnet-5 input, logged TWICE under one billing identity (a resumed session replays it)  $3.00
+//   review ×2   100k sonnet-5 output in a NESTED subagent log per round                                    $1.50 each
+//   consolidate ×2  200k sonnet-5 output per round                                                         $3.00 each
+//   stale       1M opus input timestamped in 2020 — before the run's floor                                 excluded
+//   <synthetic> Claude Code's zero-token API-error turn — bills nothing, so never a pricing gap            $0.00
+//   claude-made-up-9  1M input on a model absent from the table                                            unpriced
+// → $12.00 with the unknown marker.
+const V2_COST_TOTAL = '$12.00 +unknown';
+/** The same run after one further billed turn is logged while it awaits the human at its gate: +$3.00. */
+const V2_COST_AFTER_GATE = '$15.00 +unknown';
+
+/** The loop read-out's accessible name and description, as CHROMIUM computes them. */
+async function readoutAx(): Promise<{ name: string; description: string }> {
+  const cdp = await app.context().newCDPSession(page);
+  try {
+    await cdp.send('Accessibility.enable');
+    const doc = (await cdp.send('DOM.getDocument', { depth: 0 })) as { root: { nodeId: number } };
+    const hit = (await cdp.send('DOM.querySelector', {
+      nodeId: doc.root.nodeId,
+      selector: '#flow-strip .loopstat',
+    })) as { nodeId: number };
+    expect(hit.nodeId).toBeGreaterThan(0);
+    const tree = (await cdp.send('Accessibility.getPartialAXTree', {
+      nodeId: hit.nodeId,
+      fetchRelatives: false,
+    })) as { nodes: { name?: { value?: string }; description?: { value?: string } }[] };
+    const node = tree.nodes[0];
+    return { name: node?.name?.value ?? '', description: node?.description?.value ?? '' };
+  } finally {
+    await cdp.detach();
+  }
+}
+
+test('a §27 run meters its WHOLE cost onto the strip and into the §25 audit, leaving §26 unpriced (§27.11 / AC1,2,3,4,5,7,8a,10)', { tag: '@ownapp' }, async () => {
+  const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-cost-');
+  const home = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-home-'));
+  const { binDir, logFile } = seedFakeGhGit('agent-term-e2e-v2-cost-bin-');
+  // The log root is the per-repo project dir under the config root, not the exact-directory seam: this boot
+  // drives TWO repos in one instance, and the exact-directory seam is shared by every repo, so under it the
+  // second repo would read the first's logs.
+  const cfgDir = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-cfg-'));
+  cpSync(exampleConfigDir, cfgDir, { recursive: true });
+  installBundledRunReviewers(repo, cfgDir);
+  // The seeder writes where the production reader will look, derived through the reader's own resolver
+  // rather than re-spelling its layout (CLAUDE.md § Architecture, writer↔reader).
+  const projectDir = (dir: string): string =>
+    sessionLogDir(dir, { CLAUDE_CONFIG_DIR: cfgDir } as NodeJS.ProcessEnv, home)!;
+  expect(projectDir(repo)).toBe(join(cfgDir, 'projects', encodeProjectDir(repo)));
+
+  const logDir = projectDir(repo);
+  const costPrelude = `mkdir -p "${logDir}/session-uuid/subagents"; ${FIXTURE_NOW}`;
+  const workCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('2020-01-01T00:00:00.000Z', 'stale', 'claude-opus-4-8', '"input_tokens":1000000'), `${logDir}/stale.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/session.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'work', 'claude-sonnet-5', '"input_tokens":1000000'), `${logDir}/resumed.jsonl`) +
+      emitJsonl(jsonlTurn('NOW', 'err', '<synthetic>', '"input_tokens":0,"output_tokens":0'), `${logDir}/session.jsonl`, '>>');
+  const reviewCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('NOW', 'revRND', 'claude-sonnet-5', '"output_tokens":100000'), `${logDir}/session-uuid/subagents/agent-$r.jsonl`);
+  const consolidateCost =
+    `${costPrelude}` +
+      emitJsonl(jsonlTurn('NOW', 'conRND', 'claude-sonnet-5', '"output_tokens":200000'), `${logDir}/session.jsonl`, '>>') +
+      `case "$r" in 1) ` +
+      emitJsonl(jsonlTurn('NOW', 'gap', 'claude-made-up-9', '"input_tokens":1000000'), `${logDir}/session.jsonl`, '>>') +
+      `;; esac; `;
+  seedFakeAgentV2(binDir, {
+    stepId: 'plan',
+    artifactRel: APP_ARTIFACT_REL,
+    work: 'complete',
+    verdicts: [verdictOutput('another round', { roster: [PLAN_V2_ROSTER[0]] }), verdictOutput('clean')],
+    extraShell: {
+      work: [workCost + ':'],
+      review: [reviewCost + ':', reviewCost + ':'],
+      consolidate: [consolidateCost + ':', consolidateCost + ':'],
+    },
+  });
+
+  // (b), second half — AC2's no-recorded-start branch needs a SECOND repo: a run driven from Start has a
+  // recorded start by construction, and every in-app route to no-recorded-start clears the window and
+  // retires the very figure this boot asserts against. `done` with NO started_at is the observable shape —
+  // the step is entered so the loop view is built, and the document stays valid.
+  const bare = mkdtempSync(join(tmpdir(), 'agent-term-e2e-v2-cost-bare-'));
+  mkdirSync(join(bare, '.git'), { recursive: true });
+  mkdirSync(join(bare, '.agent-terminal'), { recursive: true });
+  writeFileSync(
+    join(bare, '.agent-terminal', 'flow.yaml'),
+    'name: v2-work\nsteps:\n  - id: plan\n    kind: loop\n    loop: plan-loop\n    loop_namespace: app\n',
+  );
+  writeFileSync(join(bare, '.agent-terminal', 'flow-state.yaml'), 'step: plan\nstatus: done\n');
+  recordDisposition(bare, { source: 'non-catalog' });
+  mkdirSync(projectDir(bare), { recursive: true });
+  writeFileSync(
+    join(projectDir(bare), 'ancient.jsonl'),
+    `${JSON.stringify({
+      type: 'assistant',
+      timestamp: '2020-01-01T00:00:00.000Z',
+      requestId: 'req-old',
+      message: { id: 'msg-old', model: 'claude-sonnet-5', usage: { input_tokens: 1000000 } },
+    })}\n`,
+  );
+
+  // AC10 — a prior §26 run sits on disk. The §27 meter must not touch it, and must record no §26 cost event.
+  const legacyState = join(repo, '.agent-loop', 'state.yaml');
+  const priorState = 'schema_version: 4\nstatus: planning\niteration: 3\npr: 42\nbranch: feat/prior\nbound_loop: plan-loop\nlinked_issues:\n  - 7\n';
+  mkdirSync(join(repo, '.agent-loop'), { recursive: true });
+  writeFileSync(legacyState, priorState);
+
+  app = await electron.launch({
+    args: ['out/main/index.js'],
+    env: {
+      ...process.env,
+      APP_SHELL: 'bash',
+      HOME: home,
+      APP_SUBMIT_DELAY_MS: '100',
+      CLAUDE_CONFIG_DIR: cfgDir,
+      APP_COST_SAMPLE_MS: '200',
+      PATH: `${binDir}:${process.env.PATH}`,
+      FAKE_GHGIT_LOG: logFile,
+    },
+  });
+  page = await app.firstWindow({ timeout: WINDOW_TIMEOUT_MS });
+  await expect(termRows()).not.toHaveText('', { timeout: 15_000 });
+
+  // Take the second repo's leg FIRST: the fake-agent below owns the shell's stdin for the rest of the boot,
+  // so a later `cd` would be typed into the agent rather than into bash. Never `$0.00` — with no recorded
+  // start the sweep is unbounded, so that repo's whole history prices.
+  await typeCommand(`cd "${bare}"`);
+  await expect(loopReadout().locator('.loop-cost')).toHaveText('$3.00', { timeout: 30_000 });
+
+  await typeCommand(`cd "${repo}"`);
+  await expect(flowControl()).toHaveText('Start', { timeout: 10_000 });
+  await typeCommand('fake-agent');
+  await flowControl().click(); // work → review round 1 → `another round` → review round 2 → clean → the gate
+
+  // The run reaches its gate: an unpriced model never blocks (AC4/AC7).
+  await expect.poll(() => readIf(appRunState(repo)), { timeout: 60_000 }).toContain('verdict: clean');
+
+  // (a)/(b)/(c)/(d) — the strip total covers the work turn, the NESTED reviewer-subagent logs and the
+  // consolidator; the pre-floor opus session is excluded; the replayed billing identity does not raise it;
+  // the unpriced model reads the marker and never `$NaN`.
+  const cost = loopReadout().locator('.loop-cost');
+  await expect(cost).toHaveText(V2_COST_TOTAL, { timeout: 30_000 });
+  expect(await cost.getAttribute('aria-label')).toBe(`cost ${V2_COST_TOTAL}`);
+
+  // WCAG SC 4.1.3 / SC 1.3.1 — the name is what a live change is announced from and the description is
+  // what a focused read-out still reports, both read from the browser's own accessibility tree rather than
+  // from a re-implementation of the accname algorithm (CLAUDE.md: ask the engine what it painted).
+  let ax = await readoutAx();
+  // The negative needs a positive on the SAME value: with no anchor it reads identically whether the figure
+  // is out of the name or the read-out has no accessible name at all, which is an SC 4.1.2 regression on a
+  // `role=button`. Name-from-content reads the RENDERED text, which `text-transform` upper-cases.
+  expect(ax.name.trim()).not.toBe('');
+  expect(ax.name.toLowerCase()).toContain('loop');
+  expect(ax.name).not.toContain(V2_COST_TOTAL);
+  expect(ax.description).toBe(`cost ${V2_COST_TOTAL}`);
+
+  // AC7 — the gate is reached with its full declared option set even though a model priced to nothing.
+  await loopReadout().click();
+  await expect(loopPanel().locator('[data-gate-option="approve"]')).toBeVisible({ timeout: 15_000 });
+
+  // AC1 — every token the run spends is the run's, including spend while it awaits the human at the gate
+  // (the operator's polish conversation, an inspection, a retry). Adding a turn raises the displayed total.
+  appendFileSync(
+    join(projectDir(repo), 'session.jsonl'),
+    `${JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date().toISOString(),
+      requestId: 'req-polish',
+      message: { id: 'msg-polish', model: 'claude-sonnet-5', usage: { output_tokens: 200000 } },
+    })}\n`,
+  );
+  await expect(cost).toHaveText(V2_COST_AFTER_GATE, { timeout: 30_000 });
+  ax = await readoutAx();
+  expect(ax.name.toLowerCase()).toContain('loop');
+  expect(ax.name).not.toContain(V2_COST_AFTER_GATE);
+  expect(ax.description).toBe(`cost ${V2_COST_AFTER_GATE}`);
+
+  // (f) — the run's §25 audit carries the §27 cost record, asserted BY VALUE. The two sides are different
+  // types and one is composite (the strip shows `$X.XX +unknown`), so the comparison runs the record's
+  // dollars and unpriced ids through the same shared formatter the strip uses.
+  const events = readAuditRun(home, repo, auditRunFiles(home, repo)[0]).events;
+  const appCosts = events.filter((e): e is Extract<AuditEvent, { type: 'app.cost' }> => e.type === 'app.cost');
+  expect(appCosts.length).toBeGreaterThan(0);
+  const last = appCosts[appCosts.length - 1];
+  expect(formatCost({ usd: last.usd, unpricedModels: last.unpriced })).toBe(await cost.textContent());
+  // The formatter reads the unpriced list only through whether it is empty, so WHICH ids were unpriced gets
+  // its own assertion — which is also where the record's use of the shared strip-and-bound becomes visible.
+  expect(last.unpriced).toEqual(['claude-made-up-9']);
+
+  // AC10 — the §26 engine is untouched: its state.yaml is byte-for-byte unchanged and no §26 per-iteration
+  // cost event was recorded for this §27 action.
+  expect(readFileSync(legacyState, 'utf8')).toBe(priorState);
+  expect(events.filter((e) => e.type === 'loop.cost')).toEqual([]);
+
+  await app.close();
+  for (const d of [repo, home, binDir, cfgDir, bare]) rmSync(d, { recursive: true, force: true });
+});
+
 
 test('a §27 app step runs work → review-and-fix → CONSOLIDATE → the clean gate, leaving a pre-existing .agent-loop/state.yaml untouched (§27.3/§27.6 / AC1,2,3,5,6,10)', { tag: '@ownapp' }, async () => {
   const repo = seedPrebootstrappedAppLoopFlowRepo('agent-term-e2e-v2-work-');

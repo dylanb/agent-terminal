@@ -123,6 +123,8 @@ import { createLoopNotifier } from './loopNotifier';
 import { classifyHostedAgent, hostedAgentPresent } from './loopOrchestrator';
 import { createAgentQuestion } from './agentQuestion';
 import { deriveLoopActivity, type LoopActivity } from '../shared/loopActivity';
+import { openSessionSweep, sessionLogDir } from './sessionLogSweep';
+import { formatCost } from '../shared/pricing';
 import { sliceCountToSource } from '../shared/slicePlan';
 import { undecidedAdvanceNotice } from '../shared/flowBranch';
 import { readTurnDone, watchTurnDone } from './turnDoneFile';
@@ -169,6 +171,7 @@ import { errMsg } from './errno';
 import { provideAppLoopView, observeAppLoopView } from './loopViewV2';
 import { artifactCheckCommand, resolveArtifactCheckScript } from './artifactCheck';
 import { createAppLoopEngine, type AppLoopEntry } from './appLoopEngine';
+import { createAppCostMeter } from './appCostMeter';
 import { unrunnableReviewers, reconcileRunReviewers, removeRunReviewers, flowReviewers, reviewerInstallNotice } from './runReviewers';
 import { createReviewerInstallationRecovery } from './reviewerInstallationRecovery';
 import { hostedAgentKind, identifiedAgent, sessionAgent } from './agentKind';
@@ -881,6 +884,37 @@ async function createWindow(): Promise<void> {
       });
     },
   });
+  // §27.11
+  const costSampleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const appCostMeter = createAppCostMeter({
+    openSweep: (repoDir, since) =>
+      openSessionSweep(sessionLogDir(repoDir, process.env, os.homedir()), {
+        ...(since === null ? {} : { since }),
+        chunkBytes: config.sessionLogChunkBytes,
+      }),
+    now: () => Date.now(),
+    sampleDelayMs: config.costSampleMs,
+    armSample: (repoDir, delayMs, run) => {
+      const armed = costSampleTimers.get(repoDir);
+      if (armed) clearTimeout(armed);
+      costSampleTimers.set(repoDir, setTimeout(() => void run(), delayMs));
+    },
+    cancelSample: (repoDir) => {
+      const armed = costSampleTimers.get(repoDir);
+      if (armed) clearTimeout(armed);
+      costSampleTimers.delete(repoDir);
+    },
+    onFigureChanged: () => pushFlowChanged(),
+    recordCost: (repoDir, cost) => audit.recordAppCost(repoDir, cost),
+  });
+  const disposeCostSampleTimers = (): void => {
+    // Retire in-flight drains too, so they cannot record or re-arm after the window closes.
+    for (const repoKey of costSampleTimers.keys()) appCostMeter.pushWindow(repoKey, null, null);
+  };
+  const appLoopCostReadout = (repoKey: string): string | null => {
+    const cost = appCostMeter.current(repoKey);
+    return cost === null ? null : formatCost(cost);
+  };
   // §18.7.3 — the one authoritative flow-definition resolver every in-process consumer shares (via
   // resolveActiveDefinition), so none can resolve a different flow from another (the shared-semantics /
   // "parallel copies that agree today" rule). Its seams and the AC9 begun-run binding live in runResolver.ts,
@@ -906,8 +940,9 @@ async function createWindow(): Promise<void> {
     // parsed namespace, never derived from repo content; the loop name is held to a safe segment inside
     // the resolver before any tier root is joined.
     readAppLoopView: (repoKey, name) =>
-      provideAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor, (n) => observedResolveDef(repoKey, n)),
+      provideAppLoopView(appEngine, name, appDefContext(repoKey), autoGate.autoGateViewFor, (n) => observedResolveDef(repoKey, n), appLoopCostReadout(repoKey)),
     gateAccepted: isGateAccepted,
+    pushCostWindow: (repoKey, loop, startedAt) => appCostMeter.pushWindow(repoKey, loop, startedAt),
   });
 
   const tokenMeter = createTokenMeter({
@@ -2062,6 +2097,7 @@ async function createWindow(): Promise<void> {
         if (appTurnTimer) clearTimeout(appTurnTimer);
         if (agentWaitTimer) clearTimeout(agentWaitTimer);
       },
+      () => disposeCostSampleTimers(),
       () => unwatchAppTurnDone?.(),
     ]);
   });

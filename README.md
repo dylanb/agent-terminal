@@ -75,6 +75,7 @@ For what each bundled flow does, which one fits your ticket, and what you decide
 
 ### Human in the loop
 
+- **Run cost.** The loop strip estimates Claude Code spend since the flow started, including reviewer subagents and retries. `unknown` means a model has no listed price. `+unknown` means only part of the total could be priced. The latest `app.cost` audit event holds the total. This estimate uses local Claude Code logs for the worktree and excludes Codex usage.
 - **Gates.** A gate is `auto` (the engine decides and falls back to you if it can't or takes longer than `APP_AUTO_GATE_DECISION_MS`) or `human`. In `feature-dev-v3`, `groom-approve`, `plan-approve`, `impl-approve` and `finalize` are human gates; `preparation` is a manual step and the rest are auto-gated. Merging is always left to a person.
 - **Gate options.** approve, request-changes, impasse, redo, polish, and **Back to RED** (with an optional slice brief).
 - **Hand back to me.** Returns an iterating loop to you at the next consolidation.
@@ -436,6 +437,9 @@ keeping secrets out of prompts is the operator's responsibility.
 | `APP_QUIET_MS` | `1000` | How long the screen must stay unchanged before the agent reads as quiet. |
 | `APP_STARTUP_EXIT_GRACE_MS` | `1000` | A shell that exits sooner than this is treated as a startup failure, and the window stays open to show the diagnostic. |
 | `APP_SHELL_INTEGRATION` | on | `0` disables the bash OSC 133 hooks used for command capture. |
+| `APP_COST_SAMPLE_MS` | `2000` | Initial interval between cost samples. The meter slows down when spend stays unchanged. |
+| `APP_SESSION_LOG_CHUNK_BYTES` | `65536` | Bytes read per chunk of a Claude Code session log, capped at 16 MiB. |
+| `APP_SESSION_LOG_ROOT` | unset | Absolute directory of session logs for testing. Overrides the per-worktree directory for every repo. |
 | `APP_BRANCH_REFRESH_MS` | `300000` | How often a terminal re-reads its git branch for its controller card. A branch switch can take up to this long to show; a change of repository shows at once. Lower it (e.g. `1000`) to follow switches sooner, at the cost of one `git` process per terminal per interval. |
 | `APP_WAITING_LOOKUP_TIMEOUT_MS` | `1000` | How long one process-table lookup for **Waiting** may take before it is abandoned and read as no commands running. Raise it on a heavily loaded machine if a running command flickers between Waiting and Idle. |
 | `APP_AGENT_WAIT_MS` | `60000` | How long a loop turn waits for an agent (`claude`, `codex`, …) to reach the prompt before it stops with an error. Start the agent within this time after starting a flow. A non-finite or non-positive value falls back to the default. |

@@ -167,6 +167,8 @@ export interface FlowAutoGateView {
  *  has a PR. `ready` is the §19.2 advance gate — gate-driven when the bound LoopDef resolves (true
  *  only at a TERMINAL gate, the loop's exit), else the documented awaiting-human-* family. */
 export interface FlowLoopView {
+  /** Display-only whole-run total (§27.11), absent until the first sample. */
+  cost?: string;
   status: string;
   /** The run's iteration counter (§27.5). Absent means NO ROUND HAS RUN — the honest value for a
    *  §27 def that resolved before any round (a run-less view) and for a def that failed to resolve;

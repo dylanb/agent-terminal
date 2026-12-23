@@ -7,6 +7,7 @@ import type { TurnOrigin } from './turnOrigin';
 import { GATE_DECISION_OPTIONS, type FlowStatus, type GateDecisionOption, type TodoStatus } from './ipc';
 import { AUTO_HALT_REASONS, autoHaltLetter, autoHaltReasonLabel, type AutoHaltReason } from './gateAuthority';
 import { stripStatusControlChars } from './loopStatus';
+import type { CostResult } from './pricing';
 import { isRepositoryName } from './appBootstrap';
 import { isStepTokens, runTokens, type RunTokens, type StepTokens } from './tokenCounts';
 import { isAgentKind, type AgentKind } from './agentKind';
@@ -59,6 +60,10 @@ type AuditEventBody =
   | { ts: string; type: 'outputs.snapshot'; pr: number | null; files: AuditOutputFile[] }
   // The per-iteration cost meter: the priced dollars + any unpriced model ids, tagged by iteration.
   | { ts: string; type: 'loop.cost'; iteration: number; usd: number; unpriced: string[] }
+  // §27.11 — the §27 whole-run cost meter: the run's priced dollars + any unpriced model ids. Carries no
+  // iteration, because the figure is the RUN's rather than any one round's — a fabricated round identity is
+  // exactly what §27.15 forbids a §27 action from writing into the §26 series.
+  | { ts: string; type: 'app.cost'; usd: number; unpriced: string[] }
   // The per-iteration CI snapshot (run-don't-block): the check counts read at review time, tagged
   // by iteration. Display-only — recorded best-effort, never gates the loop.
   | { ts: string; type: 'loop.ci'; iteration: number; total: number; passed: number; failed: number; pending: number }
@@ -152,6 +157,7 @@ const eventFields: {
   'outputs.snapshot': { pr: nullableNumber, files: (value) => Array.isArray(value) && value.every((file: unknown) =>
     file !== null && typeof file === 'object' && 'path' in file && textField(file.path) && 'bytes' in file && numberField(file.bytes)) },
   'loop.cost': { iteration: numberField, usd: numberField, unpriced: (value) => Array.isArray(value) && value.every(textField) },
+  'app.cost': { usd: numberField, unpriced: (value) => Array.isArray(value) && value.every(textField) },
   'loop.ci': { iteration: numberField, total: numberField, passed: numberField, failed: numberField, pending: numberField },
   'notify.failed': { reason: textField },
   'decision': { step: textField, value: textField },
@@ -302,12 +308,34 @@ export function loopEvents(before: LoopLike | null, after: LoopLike | null, ts: 
   return events;
 }
 
-/** The OS's rejection reason is an untrusted string from outside the process (§24.2.3 T4); bound and
- *  strip it exactly as `loopEvents` does the status, so the record cannot be forged (CWE-117). */
-const NOTIFY_REASON_MAX = 200;
-export function notifyFailedEvent(reason: string, ts: string): AuditEvent {
-  return { ts, type: 'notify.failed', reason: stripStatusControlChars(reason).slice(0, NOTIFY_REASON_MAX) };
+const AUDIT_TEXT_MAX = 200;
+/** CWE-117 / CWE-770 */
+export function boundExternalText(text: string): string {
+  return stripStatusControlChars(text).slice(0, AUDIT_TEXT_MAX);
 }
+
+export function notifyFailedEvent(reason: string, ts: string): AuditEvent {
+  return { ts, type: 'notify.failed', reason: boundExternalText(reason) };
+}
+
+const AUDIT_UNPRICED_MAX = 32;
+
+/** What a §25 record carries for a §27 run's cost (§27.11). Both the length of each model id and how many
+ *  of them one record carries are bounded: the ids come from Claude Code's private log format (CWE-117 /
+ *  CWE-770). Whoever decides whether restating the cost would say anything new compares against THIS, not
+ *  against the live figure, so a run discovering ids past the bound cannot append records identical to
+ *  their predecessor. */
+export function auditCost(cost: CostResult): CostResult {
+  return { usd: cost.usd, unpricedModels: cost.unpricedModels.slice(0, AUDIT_UNPRICED_MAX).map(boundExternalText) };
+}
+
+/** The §27 run's cost as one append-only §25 event. The stream holds a series whose LAST entry is the run's
+ *  figure. */
+export function appCostEvent(cost: CostResult, ts: string): AuditEvent {
+  const bounded = auditCost(cost);
+  return { ts, type: 'app.cost', usd: bounded.usd, unpriced: bounded.unpricedModels };
+}
+
 
 /** A run replayed from its append-only stream (§25.6): the ordered events plus the folded final
  *  state they reconstruct — proof that a complete timeline is recoverable from the record alone. */
@@ -335,6 +363,9 @@ export interface RunTimeline {
   snapshots: { pr: number | null; files: AuditOutputFile[] }[];
   /** The per-iteration cost events, in order — priced dollars + any unpriced model ids per iteration. */
   costs: { iteration: number; usd: number; unpriced: string[] }[];
+  /** The §27.11 whole-run cost: the LAST `app.cost` entry, never a sum of the series — each entry restates
+   *  the run's total, so summing them reports several times what the run spent. Null when none was recorded. */
+  appCost: { usd: number; unpriced: string[] } | null;
   /** The per-iteration CI snapshot events, in order — the check counts read at review time. */
   ci: { iteration: number; total: number; passed: number; failed: number; pending: number }[];
   /** The agents that ran in the run, each once, in the order first recorded. */
@@ -380,6 +411,7 @@ export function reconstructTimeline(text: string, run?: Pick<AuditHeader, 'repoP
     commands: [],
     snapshots: [],
     costs: [],
+    appCost: null,
     ci: [],
     agents: [],
     tokens: null,
@@ -464,6 +496,9 @@ export function reconstructTimeline(text: string, run?: Pick<AuditHeader, 'repoP
         break;
       case 'loop.cost':
         tl.costs.push({ iteration: e.iteration, usd: e.usd, unpriced: e.unpriced });
+        break;
+      case 'app.cost':
+        tl.appCost = { usd: e.usd, unpriced: e.unpriced };
         break;
       case 'loop.ci':
         tl.ci.push({ iteration: e.iteration, total: e.total, passed: e.passed, failed: e.failed, pending: e.pending });

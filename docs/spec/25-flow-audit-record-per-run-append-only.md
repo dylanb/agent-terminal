@@ -31,6 +31,8 @@ Event `ts` is ISO 8601 UTC with milliseconds; the header's `started` is ISO 8601
 
 The vocabulary is the `AuditEvent` union in `src/shared/audit.ts`. Ticket/PR numbers come only from resolved inputs and the loop engine's run state (§25.7). A §27.9 gate-decision `command` entry the engine decided carries an engine-decided mark; one without it was decided by a human. An `auto` halt records every reason that holds (§27.9.1 N9b.9). `ticket.assoc` carries an optional `repo` (`<owner>/<name>`): a run that adopts a pull request (§27.10) records its primary ticket with that ticket's repository, since a head-repository ticket's number can equal one in the base repository; a ticket run's entry has no `repo`, and an entry without it still parses. A `decision` event records the value a deciding step's approve took (§18.2), written only when the flow recorded it.
 
+**Whole-run cost (§27.11).** Each `app.cost` event carries `usd` and `unpriced`. Read the last event for the total. Adding events would count earlier spend again. The meter writes when the displayed figure or the recorded model list changes. The list holds up to 32 model IDs of at most 200 characters each. Older `loop.cost` events remain readable as a separate per-iteration series.
+
 ### 25.6 Shared semantics & timeline reconstruction (D-audit-6)
 
 The writer, the tests, the installed agent runtime and any viewer must agree on the event vocabulary, the file-path derivation, the serialize ↔ parse pair and the timeline reconstructor, so each has **one** shared definition (CLAUDE.md shared-semantics rule). The reconstructor tolerates a trailing partial document and yields the ordered timeline plus the folded final state — the "a complete timeline can be reconstructed" criterion.

@@ -245,6 +245,49 @@ describe('audit recorder — run file lifecycle (§25.4)', () => {
 
   // §24.2.3 T4 — the OS can refuse to deliver a raise (macOS denies an unsigned bundle outright). A
   // rejected raise must never look like a raise that was never attempted.
+  it('records the §27 whole-run cost event to the open run file', () => {
+    const rec = recorder();
+    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
+    rec.recordAppCost(repo, { usd: 4.5, unpricedModels: ['claude-made-up-9'] });
+    const events = parseAuditStream(readFileSync(join(auditRepoDir(root, repo), runFiles()[0]), 'utf8')).events;
+    expect(events.map((e) => e.type)).toEqual(['flow.started', 'app.cost']);
+    expect(events[1]).toMatchObject({ type: 'app.cost', usd: 4.5, unpriced: ['claude-made-up-9'] });
+  });
+
+  it('records nothing for a §27 cost event when no run is open', () => {
+    recorder().recordAppCost(repo, { usd: 1, unpricedModels: [] });
+    expect(existsSync(auditRepoDir(root, repo))).toBe(false);
+  });
+
+  // The meter re-attempts a record the audit refused, and it can only do that if the refusal reaches it —
+  // but this recorder's blanket policy is that no member throws into the flow path, so the refusal is the
+  // return value rather than an exception. Nothing in the type distinguishes a throwing member from the
+  // nine swallowing ones, so a member that answered by throwing would hand the next caller a surprise.
+  it('reports an append failure to its caller as false, without throwing into the flow path', () => {
+    const rec = recorder();
+    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
+    rmSync(auditRepoDir(root, repo), { recursive: true, force: true });
+    writeFileSync(auditRepoDir(root, repo), 'not a directory');
+    let landed: boolean | undefined;
+    expect(() => {
+      landed = rec.recordAppCost(repo, { usd: 1, unpricedModels: [] });
+    }).not.toThrow();
+    expect(landed).toBe(false);
+  });
+
+  it('reports an append that landed as true', () => {
+    const rec = recorder();
+    rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);
+    expect(rec.recordAppCost(repo, { usd: 1, unpricedModels: [] })).toBe(true);
+  });
+
+  // No run file is open, so there is nothing to append to and nothing failed: the caller must not be told
+  // to re-attempt a record that has no destination.
+  it('reports true when there is no open run to record into', () => {
+    expect(recorder().recordAppCost(repo, { usd: 1, unpricedModels: [] })).toBe(true);
+  });
+
+
   it('records a rejected OS notification to the open run file', () => {
     const rec = recorder();
     rec.recordTransition(repo, 'start', NOT_STARTED, IN_PROGRESS);

@@ -540,6 +540,13 @@ export type FlowGateAccepted = (step: string, gateTurn: string) => boolean;
  *  omitted in tests, where a loop step then renders no loop view. */
 export type FlowReadAppLoopView = (name: string) => FlowLoopView;
 
+/** Hand the §27 cost meter the run window and the engine binding (§27.11): the selected `app` loop's name,
+ *  or null when §27 is not the engine for the most-recent entered loop step, plus the run's recorded start.
+ *  One nullable name answers both questions the meter has — IS this §27, and WHICH loop is it — so the
+ *  meter never re-derives either from flow state. Called on every view computation; the meter is what
+ *  ignores an unchanged triple. */
+export type FlowPushCostWindow = (loop: string | null, startedAt: number | null) => void;
+
 // Optional `store` (§19.1) persists every transition and restores on construction so a relaunch
 // resumes; without it the machine is in-memory only. Optional `onEnter` (§18.6) runs entry actions.
 function errorView(error: string, userTitle: string | null): MachineView {
@@ -571,6 +578,7 @@ export function createFlowMachine(
   onEnter?: FlowEnterStep,
   readAppLoopView?: FlowReadAppLoopView,
   gateAccepted: FlowGateAccepted = () => false,
+  pushCostWindow?: FlowPushCostWindow,
 ): FlowMachine {
   if (!load.ok) {
     const view = (): MachineView => errorView(load.error, store?.readTitle() ?? null);
@@ -629,6 +637,8 @@ export function createFlowMachine(
   // §22.3.1.
   let userTitle: string | null = null;
   let identity: RunIdentity | null = null;
+  // Older documents can carry a pricing floor without a flow name. Never invent a gate identity.
+  let legacyStart: number | null = null;
   let stranded: string | null = null;
 
   const current = (): FlowStepDef => steps[index];
@@ -672,6 +682,7 @@ export function createFlowMachine(
     repeatCounts = Object.create(null);
     decisions = Object.create(null);
     identity = null;
+    legacyStart = null;
     stranded = null;
     const persisted = store.read();
     if (persisted) {
@@ -690,6 +701,7 @@ export function createFlowMachine(
         }
       }
       if (persisted.startedAt !== undefined && persisted.flow !== undefined) identity = { startedAt: persisted.startedAt, flow: persisted.flow };
+      if (!identity) legacyStart = persisted.startedAt ?? null;
       if (persisted.inputs) inputs = { ...persisted.inputs };
       if (persisted.repeatCounts) for (const [k, v] of Object.entries(persisted.repeatCounts)) repeatCounts[k] = v;
       userTitle = persisted.title ?? null;
@@ -762,8 +774,14 @@ export function createFlowMachine(
     // binding names the surviving (§27) engine except an explicitly-`legacy` one, which names no surviving
     // engine (AC 4): that marked binding yields an error loop view here rather than reaching any provider.
     const mostRecentLoopStep = entered.reduce<FlowStepDef | undefined>((last, s) => (s.kind === 'loop' ? s : last), undefined);
+    const binding = mostRecentLoopStep?.loopNamespace ?? DEFAULT_LOOP_NAMESPACE;
+    const meteredLoop = binding === APP_LOOP_NAMESPACE ? mostRecentLoopStep?.loop ?? null : null;
+    try {
+      pushCostWindow?.(meteredLoop, status === 'not_started' ? null : identity?.startedAt ?? legacyStart);
+    } catch (e) {
+      console.error('flow cost window push failed', errMsg(e));
+    }
     if (!mostRecentLoopStep) return withRefs;
-    const binding = mostRecentLoopStep.loopNamespace ?? DEFAULT_LOOP_NAMESPACE;
     if (bindsNoSurvivingEngine(binding)) {
       // AC 4 marked-binding arm: a `legacy`-bound step names no surviving engine. Surface an error loop view
       // on the existing loop-error surface (human-needed so the cue/notifier fire, no round) with a reason
@@ -795,11 +813,14 @@ export function createFlowMachine(
 
   const persist = (): void => {
     // §27.9.1 — a run reset to not_started carries no run identity.
-    if (status === 'not_started') identity = null;
+    if (status === 'not_started') {
+      identity = null;
+      legacyStart = null;
+    }
     store?.write({
       step: current().id,
       status,
-      ...(identity !== null ? { startedAt: identity.startedAt, flow: identity.flow } : {}),
+      ...(identity !== null ? { startedAt: identity.startedAt, flow: identity.flow } : legacyStart !== null ? { startedAt: legacyStart } : {}),
       ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
       ...(Object.keys(repeatCounts).length > 0 ? { repeatCounts: { ...repeatCounts } } : {}),
       ...(Object.keys(decisions).length > 0 ? { decisions: { ...decisions } } : {}),
@@ -1059,6 +1080,9 @@ export interface FlowManagerDeps {
    *  renders no loop view. A `legacy`-marked step never reaches this — its marked-binding error view (AC 4)
    *  is produced in the machine. */
   readAppLoopView?: (repoKey: string, name: string) => FlowLoopView;
+  /** Hand a repo's §27 cost meter the run window and the engine binding (§27.11). Every render forwards
+   *  the triple unchanged; narrowing it is the meter's job. Omitted → nothing is metered. */
+  pushCostWindow?: (repoKey: string, loop: string | null, startedAt: number | null) => void;
   /** Whether a repo's gate turn has its accept persisted; omitted, none has, so a decision recorded under a gate
    *  turn never counts. */
   gateAccepted?: (repoKey: string, step: string, gateTurn: string) => boolean;
@@ -1100,6 +1124,7 @@ export function createFlowManager(deps: FlowManagerDeps): FlowManager {
       deps.onEnterStep,
       deps.readAppLoopView ? (name) => deps.readAppLoopView!(repoKey, name) : undefined,
       deps.gateAccepted ? (step, gateTurn) => deps.gateAccepted!(repoKey, step, gateTurn) : undefined,
+      deps.pushCostWindow ? (loop, startedAt) => deps.pushCostWindow!(repoKey, loop, startedAt) : undefined,
     );
     cache.set(repoKey, { sig, machine });
     return { machine, binding: resolved.binding };

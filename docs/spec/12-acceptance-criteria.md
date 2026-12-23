@@ -4,6 +4,8 @@ The automated suite (vitest unit/integration/browser and the Playwright `_electr
 
 **Recorded gaps.** Behaviour that no layer of the stack can assert — macOS-only window/dock/menu wiring with no Linux e2e, rendering only a human can judge, network calls that are unprovokable without a live PR — is tracked in a GitHub issue (#153) and referenced at the code site by a plain comment. Never a code `TODO`/`FIXME` (CLAUDE.md).
 
+**Whole-run cost (§27.11).** The automated checks cover the run start, nested reviewer logs, replayed calls, unknown models, changes at a human gate and agreement between the strip and the latest §25 cost event.
+
 **Verified manually, with a real agent CLI** (`pnpm run dev`):
 - The user's own prompt, aliases and functions work, which proves their startup files loaded (§5).
 - Full-screen programs (`vim`, `htop`, `less`) render and respond to keys; 256-colour and truecolour output look right.

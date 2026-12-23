@@ -1,3 +1,7 @@
+## Whole-run cost on the loop strip
+
+§27.11 and §25.5 ([#92](https://github.com/dylanb/agent-terminal/issues/92), part 1) add an estimate of Claude Code spend since flow start and an `app.cost` audit series. The meter runs independently of the optional per-step token counts in §27.16.
+
 ## Reviewer cleanup and non-elevated permission repairs
 
 §18.1 and §27.4 (#279, operator decision 2026-11-20): stop generating privileged ownership-transfer repairs for mutable paths; same-owner commands explicitly run without elevation, while cross-owner access is referred for owner/administrator assessment. Whole-flow updates retire obsolete generated reviewers, retain other steps’ reviewers and require session restart after removals. Terminate and failed-install Cancel remove generated reviewers, preserving unrelated files and surfacing cleanup failures. Already-running agent sessions must restart to unload deleted reviewers.

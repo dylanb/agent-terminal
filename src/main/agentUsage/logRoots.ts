@@ -14,10 +14,14 @@ export function agentWorkingDir(worktree: string): AgentWorkingDir {
 
 /** Claude Code shortens the folder name of a very long path, which this does not reproduce. */
 export function claudeCodeProjectLogDir(configRoot: string, workingDir: AgentWorkingDir): string {
-  return path.join(configRoot, 'projects', workingDir.replace(/[^A-Za-z0-9]/g, '-'));
+  return path.join(configRoot, 'projects', encodeProjectDir(workingDir));
 }
 
 /** Codex's one log folder, shared by every worktree; each rollout file records its own working directory. */
 export function codexSessionsDir(codexHome: string): string {
   return path.join(codexHome, 'sessions');
+}
+
+export function encodeProjectDir(repoPath: string): string {
+  return repoPath.replace(/[^A-Za-z0-9]/g, '-');
 }
