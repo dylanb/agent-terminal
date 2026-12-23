@@ -30,17 +30,18 @@ extraResources:
   # The Codex skills (§18.1 v2.199), read back by resolveExampleCodexSkillsDir.
   - from: example/codex-skills
     to: example/codex-skills
+  # The step library (§18.2), read back by resolveExampleStepsDir.
+  - from: example/steps
+    to: example/steps
 mac:
-  # No `identity:` override and no `hardenedRuntime: false`. macOS grants notification authorization only to
-  # a bundle whose signature binds its Info.plist (§24.2.3 T4), but pinning an ad-hoc identity here would
-  # also pin it for a release build — an ad-hoc signature cannot be notarized, and the hardened runtime it
-  # forces off is what Gatekeeper and notarization require. A release signs with a real Developer ID (which
-  # binds the Info.plist too); dev-mode notifications come from `scripts/sign-bundle.sh` on the vendored
-  # Electron, never from the distributed artifact's configuration.
+  # Release signing is chosen on the command line by .github/workflows/release.yml (ad-hoc today; see
+  # docs/releasing.md § macOS signing). Do not pin an identity here; development bundle signing belongs
+  # to scripts/sign-bundle.sh.
   target:
     - dmg
     - zip
 linux:
+  executableName: agent-terminal-app
   target:
     - AppImage
     - deb

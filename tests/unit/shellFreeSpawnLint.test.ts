@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 // text (CWE-78).
 const eslint = new ESLint({ cwd: resolve(__dirname, '../..') });
 
-const RESTRICTED = /^no-restricted-(imports|syntax): \d+$/;
+const RESTRICTED = /^local\/argv-only: \d+$/;
 
 async function errors(code: string, filePath: string): Promise<string[]> {
   const [result] = await eslint.lintText(code, { filePath });
@@ -19,10 +19,10 @@ const SHELL: [string, string][] = [
   ['an exec import', "import { exec } from 'node:child_process';\nexec('git status');\n"],
   ['an execSync import', "import { execSync } from 'child_process';\nexecSync('git status');\n"],
   ['a default child_process import', "import cp from 'node:child_process';\ncp.execSync('git status');\n"],
-  ['a shell: true spawn', "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { shell: true });\n"],
-  ['a string shell execFile', "import { execFile } from 'node:child_process';\nexecFile('git', ['status'], { shell: '/bin/sh' });\n"],
-  ['a quoted shell key on execFileSync', "import { execFileSync } from 'node:child_process';\nexecFileSync('git', ['status'], { 'shell': true });\n"],
-  ['a shell spawnSync', "import { spawnSync } from 'node:child_process';\nspawnSync('git', ['status'], { cwd: '/', shell: true });\n"],
+  ['a shell: true spawn', "import { spawn } from 'node:child_process';\nspawn('tool', ['status'], { shell: true });\n"],
+  ['a string shell execFile', "import { execFile } from 'node:child_process';\nexecFile('tool', ['status'], { shell: '/bin/sh' });\n"],
+  ['a quoted shell key on execFileSync', "import { execFileSync } from 'node:child_process';\nexecFileSync('tool', ['status'], { 'shell': true });\n"],
+  ['a shell spawnSync', "import { spawnSync } from 'node:child_process';\nspawnSync('tool', ['status'], { cwd: '/', shell: true });\n"],
 ];
 
 describe('main-process modules spawn with argv only (CWE-78)', () => {
@@ -38,7 +38,7 @@ describe('main-process modules spawn with argv only (CWE-78)', () => {
     const code =
       "import { execFile, execFileSync, spawn } from 'node:child_process';\n" +
       'export function f(c: string, env: NodeJS.ProcessEnv, configure: (o: { shell: string }) => void) {\n' +
-      "  execFile('git', ['cat-file', '-e', c]); execFileSync('git', ['status'], { shell: false }); spawn('app', [c], { env });\n" +
+      "  execFile('tool', ['cat-file', '-e', c]); execFileSync('tool', ['status'], { shell: false }); spawn('app', [c], { env });\n" +
       "  configure({ shell: '/bin/zsh' });\n}\n";
     for (const file of FILES) expect(await errors(code, file)).toEqual([]);
   });

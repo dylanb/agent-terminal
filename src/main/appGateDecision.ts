@@ -4,12 +4,9 @@
 import type { GateDecisionOption } from '../shared/ipc';
 import { gateDecisionAuditCmd, type GateDecider, type GateDecisionAuditKind } from '../shared/audit';
 import type { AutoHaltReason } from '../shared/gateAuthority';
-import {
-  validFeedback,
-  validInstruction,
-  type AppLoopBootstrap,
-  type AppLoopRunState,
-} from './appLoopState';
+import { validFeedback, validInstruction, type AppLoopRunState } from './appLoopState';
+import type { RunPickup } from './trustedPickups';
+import { isAdoptedPickup } from '../shared/appBootstrap';
 import type {
   GateSideEffect,
   LoopDefV2,
@@ -18,32 +15,49 @@ import type {
 import type { EpicGateOutcome } from './epicPromotion';
 import type { AppGateSideEffectCtx, RunAppGateSideEffect } from './appGateGithub';
 import type { RunAppGateCommitSideEffect } from './appGateCommit';
+import type { RunAppGatePush } from './appGatePush';
 import { stripStatusControlChars } from '../shared/loopStatus';
 import { errMsg } from './errno';
+import { approveEndsSliceBrief } from './sliceBriefReader';
 import type { SectionedReport } from './reportSections';
+import { decisionProblemText, type DecisionProblem, type FlowDecision } from '../shared/flowBranch';
+import type { FlowInputValidation } from './flow';
+import type { StepDecisionRead } from './stepDecision';
 
 /** The refs (§24.2.3 T7) an approve side-effect acts on, resolved from the flow view — a §27 step sources
  *  these only from the flow's typed inputs (§27.15). */
 export interface AppGateRefs {
   pr: number | null;
   ticket: number | null;
-  bootstrap: AppLoopBootstrap | null;
+  /** The run's trusted pickup: a ticket run's, or an adopting run's. */
+  pickup: RunPickup | null;
 }
 
 /** The executor's injection seam — each member a domain concept, not a mechanism (CODE-STANDARDS seam rule),
  *  so the decision logic runs under fakes with no PTY while the composition root wires the real ports. */
 export interface AppGateDecisionDeps {
+  validateEntryInputs?(repoDir: string, decision?: FlowDecision): FlowInputValidation;
   readRunState(repoDir: string): AppLoopRunState | null;
   resolveDef(repoDir: string, loopName: string): LoopDefV2Result;
   refs(repoDir: string): AppGateRefs;
   runSideEffect: RunAppGateSideEffect;
-  /** §28.3 — the `commit` side-effect port: a local `git commit` carrying the descriptor's phase label,
-   *  best-effort like `runSideEffect`. Injected here so the executor stays kind-agnostic. */
+  /** §28.3 — the `commit` side-effect port: a local `git commit` carrying the descriptor's phase label. */
   runCommitSideEffect: RunAppGateCommitSideEffect;
+  /** §28.3 */
+  runPushSideEffect: RunAppGatePush;
+  /** §27.13 */
+  failureHoldsGate(repoDir: string, step: string): boolean;
   persistAccept(repoDir: string, state: AppLoopRunState): void;
   /** §27.10 — rebuild a report from the section files its steps wrote; throws when it cannot. */
   assembleReport(repoDir: string, report: SectionedReport): void;
   advanceFlow(repoDir: string, step: string): void;
+  /** The decision `step` wrote through `def`'s decision output, read when its gate is approved (§18.2). */
+  readStepDecision(repoDir: string, step: string, def: LoopDefV2): StepDecisionRead;
+  /** Record `step`'s decision on the flow, counted once the accept of gate turn `turnKey` persists; null when the
+   *  flow does not now hold it. */
+  recordDecision(repoDir: string, step: string, turnKey: string, decision: FlowDecision): RecordedDecision | null;
+  /** §25.5 */
+  auditDecision(repoDir: string, step: string, value: string): void;
   /** §28.4.1 — on an approve whose `def` declares the `plan` output, re-source the `slices` flow input from that
    *  plan WITHOUT re-entering the step; a later planning approve overwrites an earlier one (§28.8.1). Best-effort
    *  — the caller wraps it, never aborting the advance. */
@@ -51,14 +65,16 @@ export interface AppGateDecisionDeps {
   /** §28.4.2 — the human back-to-red control: re-enter the current slice's RED step, preserving the slice
    *  count (a domain port the composition root wires to flow.reopenSlice inside a §25 transition). Like the
    *  redo/polish family it is NOT approve — no accept, no advance — the flow jumps back and RED re-runs.
-   *  Returns whether the flow is now back at RED. `reopened` runs once the flow is back at RED and before the
+   *  Returns whether the flow is now back at its return step. `reopened` runs once it is and before the
    *  re-entry is recorded (§25), so the decision entry lands in the gate's step window, not RED's. */
   reopenSlice(repoDir: string, reopened: () => void): boolean;
   /** §28.4.2 — persist the operator's brief for the slice about to be reopened (the composition root keys it to
    *  the current slice). Throws when it cannot be written; the executor then does not reopen. */
   recordSliceBrief(repoDir: string, fromStep: string, text: string): void;
-  /** §28.4.2 — drop the slice brief: on a failed reopen (rollback) and when the slice ends (refactor approve). */
+  /** §28.4.2 — drop the slice brief: on a failed reopen (rollback) and when its last reader is approved. */
   clearSliceBrief(repoDir: string): void;
+  /** §28.4.2 — the step a back-to-red decision returns the repo's flow to, or null when its flow names none. */
+  reopenStep(repoDir: string): string | null;
   /** §28.7 — classify an approve at the epic gate. The caller fires the §25 preview audit IFF the outcome is
    *  `preview-raised`; a `blocked` or `preview-raised` outcome holds the gate (neither accepted nor advanced). */
   maybeBeginEpicPromotion(repoDir: string, def: LoopDefV2, step: string, turnKey: string, decider?: GateDecider): EpicGateOutcome;
@@ -96,6 +112,24 @@ export interface AppGateDecisionDeps {
   onViewChanged(): void;
 }
 
+/** A decision the flow now holds; `undo` takes it back, false while the flow still holds it. */
+export interface RecordedDecision {
+  undo(): boolean;
+}
+
+interface DecisionFlow<Recorded> {
+  recordDecision(repoDir: string, step: string, gateTurn: string, decision: FlowDecision): Recorded | null;
+  withdrawDecision(repoDir: string, step: string, recorded: Recorded): boolean;
+}
+
+export function recordOnFlow<Recorded>(flow: DecisionFlow<Recorded>): AppGateDecisionDeps['recordDecision'] {
+  return (repoDir, step, turnKey, decision) => {
+    const recorded = flow.recordDecision(repoDir, step, turnKey, decision);
+    if (recorded === null) return null;
+    return { undo: () => flow.withdrawDecision(repoDir, step, recorded) };
+  };
+}
+
 export function resolveGateSideEffectBodyFile(
   def: LoopDefV2,
   sideEffect: GateSideEffect,
@@ -113,7 +147,9 @@ export function resolveGateSideEffectBodyFile(
 }
 
 export type GateApproveOutcome =
+  | { kind: 'input-invalid'; reason: string }
   | { kind: 'advanced'; effectFailures: string[] }
+  | { kind: 'held'; effectFailures: string[] }
   | { kind: 'preview-raised' }
   | { kind: 'blocked' }
   | { kind: 'refused'; reason: string }
@@ -121,6 +157,8 @@ export type GateApproveOutcome =
   | { kind: 'abandoned' }
   | { kind: 'run-ended' }
   | { kind: 'refused-late'; reasons: AutoHaltReason[] }
+  | { kind: 'decision-held'; value: string }
+  | { kind: 'decision-invalid'; problem: DecisionProblem }
   | { kind: 'stood-down' };
 
 export type ApproveClaim = { ok: true } | { ok: false; abandoned: true } | { ok: false; runEnded: true } | { ok: false; reasons: AutoHaltReason[] };
@@ -134,6 +172,8 @@ export const HUMAN_DECIDER: ApproveDecider = { kind: 'human' };
 /** Execute a §27 human-gate decision for the step+turn identity it names. Inert (no state change, no advance)
  *  unless the persisted gate matches that identity, is AT the gate (a verdict reached), and the option is one
  *  the bound def declares. */
+export type GateDecisionOutcome = { taken: true } | { taken: false; reason: string };
+
 export async function runAppGateDecision(
   repoDir: string,
   step: string,
@@ -142,70 +182,82 @@ export async function runAppGateDecision(
   deps: AppGateDecisionDeps,
   note?: string,
 ): Promise<boolean> {
+  return (await runAppGateDecisionOutcome(repoDir, step, turnKey, option, deps, note)).taken;
+}
+
+export async function runAppGateDecisionOutcome(
+  repoDir: string,
+  step: string,
+  turnKey: string,
+  option: GateDecisionOption,
+  deps: AppGateDecisionDeps,
+  note?: string,
+): Promise<GateDecisionOutcome> {
   if (option === 'approve') {
     const outcome = await runAppApprove(repoDir, step, turnKey, deps, HUMAN_DECIDER);
-    return outcome.kind === 'advanced';
+    return outcome.kind === 'advanced' ? { taken: true } : { taken: false, reason: `Approve was not taken: ${outcome.kind}` };
   }
   const humanAudit = (kind: GateDecisionAuditKind, exit: number, detail?: string): void =>
     deps.audit(repoDir, gateDecisionAuditCmd(kind, option, detail, 'human'), exit);
   const run = deps.readRunState(repoDir);
   // §6/AC7
-  if (!run || run.step !== step || run.turnKey !== turnKey) return false;
-  if (run.status !== 'complete' || run.verdict === undefined) return false;
+  if (!run || run.step !== step || run.turnKey !== turnKey) return { taken: false, reason: 'The gate is no longer available for this decision.' };
+  if (run.status !== 'complete' || run.verdict === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
 
   const r = deps.resolveDef(repoDir, run.loop);
-  if (!r.ok) return false;
+  if (!r.ok) return { taken: false, reason: 'The gate is no longer available for this decision.' };
   // AC9
   const gateOpt = r.def.gate.find((g) => g.option === option);
-  if (!gateOpt) return false;
+  if (!gateOpt) return { taken: false, reason: 'The gate is no longer available for this decision.' };
 
   // §27.9/§19.4 (AC4) — request-changes is not approve: a blank note fires no round, and the delivered/dropped
   // result is RETURNED so the two-way caller (the feedback composer) holds open and keeps the human's feedback
   // on a drop rather than losing it. A drop is audited (never a false-success exit 0); the caller surfaces it.
   if (option === 'request-changes') {
     const feedback = validFeedback(note);
-    if (feedback === undefined) return false;
+    if (feedback === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
     if (deps.deliverFeedback(repoDir, step, turnKey, feedback)) {
       humanAudit('decision', 0);
-      return true;
+      return { taken: true };
     }
     humanAudit('decision-dropped', 1, 'the loop was busy');
-    return false;
+    return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
   }
   // §27.9/AC5 — redo is request-changes' clean-slate twin: the note carries the human's instruction, the
   // delivered/dropped result is RETURNED so the two-way caller (the redo composer) holds open and keeps the
   // instruction on a drop, and a blank note fires nothing.
   if (option === 'redo') {
     const instruction = validInstruction(note);
-    if (instruction === undefined) return false;
+    if (instruction === undefined) return { taken: false, reason: 'The gate is no longer available for this decision.' };
     if (deps.deliverRedo(repoDir, step, turnKey, instruction)) {
       humanAudit('decision', 0);
-      return true;
+      return { taken: true };
     }
     humanAudit('decision-dropped', 1, 'the loop was busy');
-    return false;
+    return { taken: false, reason: 'The loop was busy; resend the feedback or instruction.' };
   }
   // §27.9/AC6 — polish stands the orchestrator down: write app-owned loop state only.
   // Best-effort — an unresolvable loop area (a planted symlink) must not crash the decision path; it is surfaced
   // and the operator can retry (§27.9.1 N9b.5(d)).
   if (option === 'polish') {
-    let entered = false;
+    let result: GateDecisionOutcome = { taken: true };
     try {
       deps.enterPolish(repoDir, step);
       humanAudit('decision', 0);
-      entered = true;
+
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       deps.emitError(`could not enter polish: ${reason}`);
+      result = { taken: false, reason: `Could not enter polish: ${reason}` };
     }
     deps.onViewChanged();
-    return entered;
+    return result;
   }
   // §28.4.2 — back-to-red is the human counterpart to §28.4.1's automatic loop-back: it re-enters the current
-  // slice's RED step (reopenSlice) so the operator can redo missed work. One-way like polish (no note to lose):
+  // slice's RED step (reopenSlice) so the operator can redo missed work. Like polish it carries no note to lose:
   // it neither accepts nor advances — the flow jumps back and the loop re-runs from RED. Best-effort like polish
   // (CWE-703/755): a throwing reopen (the flow-state write cannot land) is surfaced and the operator can retry,
-  // never crashing the decision path into the one-way void caller as an unhandled rejection.
+  // never rejecting the decision path.
   if (option === 'back-to-red') {
     const brief = validInstruction(note?.trim());
     if (brief !== undefined) {
@@ -214,7 +266,7 @@ export async function runAppGateDecision(
       } catch (e) {
         deps.emitError(`could not save the back-to-RED brief: ${e instanceof Error ? e.message : String(e)}`);
         deps.onViewChanged();
-        return false;
+        return { taken: false, reason: 'The gate is no longer available for this decision.' };
       }
     }
     let reopened = false;
@@ -229,10 +281,10 @@ export async function runAppGateDecision(
       deps.emitError(`could not reopen the slice: ${failure}`);
     }
     deps.onViewChanged();
-    return reopened;
+    return reopened ? { taken: true } : { taken: false, reason: failure };
   }
   // impasse is never executed here.
-  return false;
+  return { taken: false, reason: 'The gate is no longer available for this decision.' };
 }
 
 /** The approve operation both deciders invoke (§27.9.1 N9b.5(c)): the same identity check, accept, effects,
@@ -240,11 +292,10 @@ export async function runAppGateDecision(
 export async function runAppApprove(repoDir: string, step: string, turnKey: string, deps: AppGateDecisionDeps, decider: ApproveDecider): Promise<GateApproveOutcome> {
   const option: GateDecisionOption = 'approve';
   const by: GateDecider = decider.kind;
-  let accepted = false;
   const effectFailures: string[] = [];
   const gateAudit = (kind: GateDecisionAuditKind, exit: number, detail?: string): void => {
     deps.audit(repoDir, gateDecisionAuditCmd(kind, option, detail, by), exit);
-    if (accepted && exit !== 0) effectFailures.push(`${kind}: ${detail ?? ''}`);
+    if (exit !== 0) effectFailures.push(`${kind}: ${detail ?? ''}`);
   };
 
   if (decider.kind === 'engine' && decider.humanAttempted()) return { kind: 'stood-down' };
@@ -260,6 +311,17 @@ export async function runAppApprove(repoDir: string, step: string, turnKey: stri
   // AC9
   const gateOpt = r.def.gate.find((g) => g.option === option);
   if (!gateOpt) return { kind: 'refused', reason: 'the def declares no approve option' };
+  const decisionRead = deps.readStepDecision(repoDir, run.step, r.def);
+  if (decisionRead.kind === 'invalid') {
+    if (decider.kind === 'engine') return { kind: 'decision-invalid', problem: decisionRead.problem };
+    const reason = decisionProblemText(decisionRead.problem);
+    deps.emitError(reason);
+    return { kind: 'refused', reason };
+  }
+  const inputs = deps.validateEntryInputs?.(repoDir, decisionRead.kind === 'ok' ? decisionRead.decision : undefined);
+  if (inputs && !inputs.valid) return { kind: 'input-invalid', reason: inputs.reason };
+  // §27.9.1 N9b.6(m)
+  if (decider.kind === 'engine' && decisionRead.kind === 'ok' && decisionRead.haltsAuto) return { kind: 'decision-held', value: decisionRead.decision.value };
 
   // §28.7 — an epic plan intercepts here: intercepted-and-held, not a reject. The `blocked` branch surfaces no
   // error of its own — the coordinator already surfaced it before returning.
@@ -290,64 +352,63 @@ export async function runAppApprove(repoDir: string, step: string, turnKey: stri
     }
   }
 
-  // D48 — a failed accept persist aborts the decision (a relaunch would otherwise reconstruct the gate and
-  // re-run the outward side-effect); a failed side-effect does not (§27.13 / AC3).
-  try {
-    deps.persistAccept(repoDir, { loop: run.loop, step: run.step, turnKey: run.turnKey, status: 'accepted' });
-  } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    gateAudit('accept-failed', 1, reason);
-    deps.emitError(`could not persist gate accept: ${reason}`);
-    deps.onViewChanged();
-    return { kind: 'accept-failed', reason };
-  }
-  accepted = true;
-  // §27.9/AC6 — approve ends any polish stand-down. Cleared ONLY after the accept persisted (above), so a failed
-  // accept leaves the operator still in polish and able to retry rather than stranded out of it. Best-effort: the
-  // accept has already persisted, so a throw here (e.g. the polish file swapped for a directory → EISDIR, which
-  // rmSync's `force` does not swallow) must NOT abort the approve — the residual file is harmless once the gate is
-  // accepted (post-accept the gate view never renders). Recorded, never swallowed; never surfaced as a blocking
-  // dialog (the accept succeeded, so alarming the operator over cosmetic cleanup would be the wrong signal).
-  try {
-    deps.clearPolish(repoDir);
-  } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    gateAudit('clear-polish-failed', 1, reason);
-  }
-  deps.onViewChanged();
-
-  // §27.10
-  for (const o of r.def.outputs) {
-    if (o.sectionsDir === undefined) continue;
+  let recorded: RecordedDecision | null = null;
+  if (decisionRead.kind === 'ok') {
+    const value = decisionRead.decision.value;
+    let reason: string | null = null;
     try {
-      deps.assembleReport(repoDir, { path: o.path, sectionsDir: o.sectionsDir });
+      recorded = deps.recordDecision(repoDir, run.step, run.turnKey, decisionRead.decision);
+      if (recorded === null) reason = `the flow did not record the decision "${value}"`;
     } catch (e) {
-      const reason = errMsg(e);
-      deps.audit(repoDir, `§27 report ${o.id} could not be assembled: ${reason}`, 1);
-      deps.emitError(`${o.id} could not be assembled from its step sections: ${reason}`);
+      reason = `could not record the decision "${value}": ${errMsg(e)}`;
+    }
+    if (reason !== null) {
+      if (decider.kind === 'human') {
+        deps.emitError(reason);
+        deps.onViewChanged();
+      }
+      return { kind: 'refused', reason };
     }
   }
+  const withdrawDecision = (): void => {
+    if (recorded === null) return;
+    try {
+      if (!recorded.undo()) deps.emitError(`could not withdraw the decision this approve recorded at step ${run.step}; it does not count, since its gate was not accepted`);
+    } catch (e) {
+      deps.emitError(`could not withdraw the decision this approve recorded: ${errMsg(e)}`);
+    }
+  };
 
-  // §27.13/§28.3 / AC3 — dispatch each declared side-effect by kind; an unknown kind is silently skipped.
-  const refs = deps.refs(repoDir);
-  for (const se of gateOpt.sideEffects) {
-    if (se.kind === 'gh') {
-      const action = typeof se.args.action === 'string' ? se.args.action : '';
-      const ctx: AppGateSideEffectCtx = {
-        pr: refs.pr,
-        ticket: refs.ticket,
-        bodyFile: resolveGateSideEffectBodyFile(r.def, se),
-        bootstrap: refs.bootstrap,
-      };
-      try {
-        await deps.runSideEffect(action, ctx);
-        gateAudit('side-effect', 0, action);
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        gateAudit('side-effect-failed', 1, `${action}: ${reason}`);
-        deps.emitError(`approve side-effect failed: ${reason}`);
+  let accepted = false;
+  try {
+    const refs = deps.refs(repoDir);
+    /** False when the side-effect failed; an unknown kind is skipped. */
+    const runEffect = async (se: GateSideEffect, notify: (notice: string) => void): Promise<boolean> => {
+      if (se.kind === 'gh') {
+        const action = typeof se.args.action === 'string' ? se.args.action : '';
+        const ctx: AppGateSideEffectCtx = {
+          pr: refs.pr,
+          ticket: refs.ticket,
+          bodyFile: resolveGateSideEffectBodyFile(r.def, se),
+          pickup: refs.pickup,
+        };
+        try {
+          const result = await deps.runSideEffect(action, ctx);
+          if (result.outcome === 'no-target') {
+            gateAudit('side-effect-skipped', 0, `${action}: ${result.reason}`);
+            notify(`${action} skipped: ${result.reason}`);
+          } else {
+            gateAudit('side-effect', 0, action);
+          }
+          return true;
+        } catch (e) {
+          const reason = e instanceof Error ? e.message : String(e);
+          gateAudit('side-effect-failed', 1, `${action}: ${reason}`);
+          deps.emitError(`approve side-effect failed: ${reason}`);
+          return false;
+        }
       }
-    } else if (se.kind === 'commit') {
+      if (se.kind !== 'commit') return true;
       // §28.3 — the label is the descriptor's identity; the executor sources it from se.args and never
       // re-derives it from run-state/branch. An empty label is rejected by the port (surfaced as a failure).
       const label = typeof se.args.label === 'string' ? se.args.label : '';
@@ -363,7 +424,7 @@ export async function runAppApprove(repoDir: string, step: string, turnKey: stri
           // failure is recorded distinctly + surfaced as a non-blocking notice (the accept succeeded). If NO
           // same-branch baseline is present the next phase's frozen check blocks (fail toward firing); a stale
           // same-branch baseline from a prior phase is NOT yet refused (tracked in #123), so recovery there is a phase re-run, not
-          // an automatic block. Same in-executor best-effort shape as the `gh`/clear-polish side-effects above.
+          // an automatic block.
           try {
             deps.recordBaseline(repoDir, result.branch, result.sha);
           } catch (e) {
@@ -373,39 +434,120 @@ export async function runAppApprove(repoDir: string, step: string, turnKey: stri
           }
         } else {
           // §28.3 / AC3 — surface the benign no-op: a distinct audit outcome + a live notice. The notice
-          // wording must never read as a failure, and this path must not throw (the accept/advance run below).
+          // wording must never read as a failure.
           gateAudit('side-effect-skipped', 0, 'commit: nothing to commit');
-          deps.emitNotice(`nothing to commit for the "${stripStatusControlChars(label).slice(0, 120)}" phase — no changes were staged; the step completed`);
+          notify(`nothing to commit for the "${stripStatusControlChars(label).slice(0, 120)}" phase — no changes were staged; the step completed`);
         }
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
         gateAudit('side-effect-failed', 1, `commit: ${reason}`);
         deps.emitError(`approve side-effect failed: ${reason}`);
+        return false;
+      }
+      // §28.3
+      if (refs.pickup === null || isAdoptedPickup(refs.pickup)) return true;
+      const branch = refs.pickup.branch;
+      try {
+        await deps.runPushSideEffect(branch);
+        gateAudit('side-effect', 0, `push: ${branch}`);
+        return true;
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        gateAudit('side-effect-failed', 1, `push: ${branch}: ${reason}`);
+        deps.emitError(`could not push ${branch} to the pull request: ${reason}`);
+        return false;
+      }
+    };
+    /** §27.10 — false when a report could not be rebuilt. */
+    const assembleReports = (): boolean => {
+      let ok = true;
+      for (const o of r.def.outputs) {
+        if (o.sectionsDir === undefined) continue;
+        try {
+          deps.assembleReport(repoDir, { path: o.path, sectionsDir: o.sectionsDir });
+        } catch (e) {
+          const reason = errMsg(e);
+          deps.audit(repoDir, `§27 report ${o.id} could not be assembled: ${reason}`, 1);
+          if (by === 'human') effectFailures.push(`report ${o.id}: ${reason}`);
+          deps.emitError(`${o.id} could not be assembled from its step sections: ${reason}`);
+          ok = false;
+        }
+      }
+      return ok;
+    };
+
+    // §27.13
+    const holds = decider.kind === 'human' && deps.failureHoldsGate(repoDir, step);
+    const heldNotices: string[] = [];
+    if (holds) {
+      let ok = assembleReports();
+      for (const se of gateOpt.sideEffects) {
+        if (!ok) break;
+        ok = await runEffect(se, (notice) => heldNotices.push(notice));
+      }
+      if (!ok) return { kind: 'held', effectFailures };
+    }
+
+    // D48 — a failed accept persist aborts the decision (a relaunch would otherwise reconstruct the gate and
+    // re-run the outward side-effect); past a gate that does not hold, a failed side-effect does not (§27.13 / AC3).
+    try {
+      deps.persistAccept(repoDir, { loop: run.loop, step: run.step, turnKey: run.turnKey, status: 'accepted' });
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      gateAudit('accept-failed', 1, reason);
+      deps.emitError(`could not persist gate accept: ${reason}`);
+      return { kind: 'accept-failed', reason };
+    }
+    accepted = true;
+    if (recorded !== null && decisionRead.kind === 'ok') deps.auditDecision(repoDir, run.step, decisionRead.decision.value);
+    // §27.9/AC6 — approve ends any polish stand-down. Cleared ONLY after the accept persisted (above), so a failed
+    // accept leaves the operator still in polish and able to retry rather than stranded out of it. Best-effort: the
+    // accept has already persisted, so a throw here (e.g. the polish file swapped for a directory → EISDIR, which
+    // rmSync's `force` does not swallow) must NOT abort the approve — the residual file is harmless once the gate is
+    // accepted (post-accept the gate view never renders). Recorded, never swallowed; never surfaced as a blocking
+    // dialog (the accept succeeded, so alarming the operator over cosmetic cleanup would be the wrong signal).
+    try {
+      deps.clearPolish(repoDir);
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      gateAudit('clear-polish-failed', 1, reason);
+    }
+    deps.onViewChanged();
+
+    if (holds) {
+      for (const notice of heldNotices) deps.emitNotice(notice);
+    } else {
+      assembleReports();
+      // §27.13/§28.3 / AC3
+      for (const se of gateOpt.sideEffects) await runEffect(se, deps.emitNotice);
+    }
+
+    // §28.4.1 — source the impl-slice count into the `slices` input BEFORE advancing, so the downstream refactor
+    // loop-back reads the plan-decided count. Best-effort: on a failure the previously sourced count (or the
+    // count-1 default) stands, and the advance is never aborted.
+    try {
+      deps.sourceSliceCount(repoDir, r.def);
+    } catch (e) {
+      gateAudit('source-slices-failed', 1, e instanceof Error ? e.message : String(e));
+    }
+    // §28.4.2 — the brief goes when its last reader is approved. Best-effort after the accept persisted.
+    if (approveEndsSliceBrief(r.def.work.completion, step, deps.reopenStep(repoDir))) {
+      try {
+        deps.clearSliceBrief(repoDir);
+      } catch (e) {
+        gateAudit('clear-brief-failed', 1, e instanceof Error ? e.message : String(e));
       }
     }
-  }
-
-  // §28.4.1 — source the impl-slice count into the `slices` input BEFORE advancing, so the downstream refactor
-  // loop-back reads the plan-decided count. Best-effort: on a failure the previously sourced count (or the
-  // count-1 default) stands, and the advance is never aborted.
-  try {
-    deps.sourceSliceCount(repoDir, r.def);
-  } catch (e) {
-    gateAudit('source-slices-failed', 1, e instanceof Error ? e.message : String(e));
-  }
-  // §28.4.2 — refactor is the slice's last phase: approving it ends the slice, so its back-to-RED brief goes.
-  // Best-effort after the accept persisted; a residual brief is keyed to this slice and never reaches another.
-  if (r.def.work.completion === 'refactor') {
-    try {
-      deps.clearSliceBrief(repoDir);
-    } catch (e) {
-      gateAudit('clear-brief-failed', 1, e instanceof Error ? e.message : String(e));
+    gateAudit('decision', 0);
+    deps.advanceFlow(repoDir, step);
+    deps.onViewChanged();
+    return { kind: 'advanced', effectFailures };
+  } finally {
+    if (!accepted) {
+      withdrawDecision();
+      deps.onViewChanged();
     }
   }
-  gateAudit('decision', 0);
-  deps.advanceFlow(repoDir, step);
-  deps.onViewChanged();
-  return { kind: 'advanced', effectFailures };
 }
 
 /** §27.9.1 — the approve's advance, scoped to the step it decided: a no-op once the flow has left `step`. */

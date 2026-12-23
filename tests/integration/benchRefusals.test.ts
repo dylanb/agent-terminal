@@ -1,3 +1,4 @@
+import { resolveExampleLoopsV2Dir } from '../../src/main/exampleAssets';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -180,6 +181,13 @@ describe('bench run refusals', () => {
 });
 
 describe('the PR-acting gate refusal', () => {
+  it('refuses publishing a PR review after pickup before creating an issue copy', async () => {
+    const inv = invoking();
+    const file = join(resolveExampleLoopsV2Dir(roots.bundle), 'feature-dev-v3', 'impl-approve-loop', 'impl-approve-loop.yaml');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('publish-pr-body', 'publish-pr-review'));
+    expect(await refusalOf(inv, { span: span('impl-approve') })).toEqual(refusedWith('pr-acting-gate'));
+  });
+
   const afterPickup: Record<string, Record<string, boolean>> = {
     'feature-dev-v3': { 'plan-approve': true, infra: false, red: false, green: false, refactor: false, 'integration-slice': false, 'impl-approve': true, finalize: false },
   };
@@ -209,4 +217,3 @@ describe('the PR-acting gate refusal', () => {
     expect({ ok: result.ok, spans: launcher.launches.map((l) => l.span) }).toEqual({ ok: true, spans: [s] });
   });
 });
-

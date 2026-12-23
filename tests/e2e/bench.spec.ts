@@ -1,4 +1,7 @@
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test';
+import { installBundledRunReviewers } from '../helpers/e2eExampleConfig';
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
+import { electron } from './registeredElectron';
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -308,7 +311,7 @@ async function preparedRun(span: StepSpan, artifacts: Record<string, string>, fa
   createFlowStateStore(repo).write({ step: span.first, status: 'not_started', inputs: { ticket: '180' } });
   b.writeArtifacts(repo, artifacts);
   const fixture = join(temp('bench-e2e-span-fx'), 'fx');
-  const captured = await captureFixture({ workingFolder: repo, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
+  const captured = await captureFixture({ tiers: resolveAppLoopDefTiers(roots.bundle, roots.configDir), workingFolder: repo, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
   if (!captured.ok) throw new Error(`setup: capture refused (${captured.code})`);
   let launch: BenchLaunch | undefined;
   const result = await runBench(runRequest({ repo, fixture }, roots, { span }, { launcher: createFakeLauncher({ inspect: (l) => (launch = l) }) }));
@@ -321,6 +324,7 @@ async function preparedRun(span: StepSpan, artifacts: Record<string, string>, fa
 /** Opens this checkout's app the way the runner's launcher does, with `run`'s launch value; `closed()` reports
  *  whether the app has since exited. */
 async function openLaunched(run: PreparedRun, extra: Record<string, string> = {}): Promise<{ closed: () => boolean }> {
+  installBundledRunReviewers(run.launch.workingFolder, exampleConfigDir, roots!.appHome);
   const base = { ...process.env, APP_SHELL: 'bash', HOME: roots!.home, [APP_HOME_DIR_ENV]: roots!.appHome, CLAUDE_CONFIG_DIR: exampleConfigDir, APP_SUBMIT_DELAY_MS: '100', PATH: `${run.binDir}:${process.env.PATH}`, FAKE_GHGIT_LOG: run.logFile, ...extra };
   app = await electron.launch({ args: [BUILT_APP_MAIN, `--user-data-dir=${temp('bench-e2e-span-ud')}`], env: definedEnv(benchLaunchEnv(base, run.launch)) });
   let closed = false;
@@ -458,7 +462,7 @@ test('two runs of span groom..groom-approve from one fixture each work their own
   try {
     process.env.PATH = `${ghOnlyBinDir}:${savedPath}`;
     process.env.FAKE_GHGIT_LOG = logFile;
-    const captured = await captureFixture({ workingFolder: repo, fixtureDir: fixture, appHome: roots.appHome, github: createBenchGithub() });
+    const captured = await captureFixture({ tiers: resolveAppLoopDefTiers(roots.bundle, roots.configDir), workingFolder: repo, fixtureDir: fixture, appHome: roots.appHome, github: createBenchGithub() });
     if (!captured.ok) throw new Error(`setup: capture refused (${captured.code})`);
     result = await runBench(runRequest({ repo, fixture }, roots, { span: { first: 'groom', last: 'groom-approve' }, runs: '2' }, { github: createBenchGithub(), launcher }));
   } finally {
@@ -526,7 +530,9 @@ test('a launched app the operator quits writes no span-end file, so the runner r
   const run = await preparedRun({ first: 'plan', last: 'plan' }, GROOMED, { realCommitOps: false });
   const { closed } = await openLaunched(run);
 
-  await app!.evaluate(({ app: a }) => a.quit());
+  await app!.evaluate(({ app: a }) => {
+    setImmediate(() => a.quit());
+  });
   await until(closed, 30_000);
 
   expect({ closed: closed(), ending: spanEnding(run.launch) }).toEqual({ closed: true, ending: null });

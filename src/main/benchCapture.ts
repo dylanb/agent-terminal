@@ -1,3 +1,5 @@
+import type { LoopDefV2Tiers } from './loopDefV2';
+import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
 // docs/bench.md
 
 import { lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,11 +19,10 @@ import {
   BENCH_FIXTURE_ARTIFACTS,
   BENCH_FIXTURE_MANIFEST,
   BENCH_FIXTURE_SCHEMA,
-  isFixtureIssueNumber,
   serializeBenchFixture,
   type BenchFixture,
 } from '../shared/benchFixture';
-import { readWholeNumber } from '../shared/flowStateValues';
+import { isIssueNumber } from '../shared/issueNumber';
 
 export type BenchCaptureRefusal = 'uncommitted-changes' | 'fixture-exists' | 'ticket-unresolved' | 'artifact-escapes';
 
@@ -29,6 +30,7 @@ export interface BenchCaptureRequest {
   workingFolder: string;
   fixtureDir: string;
   appHome: string;
+  tiers: LoopDefV2Tiers;
   github: BenchGithub;
 }
 
@@ -49,7 +51,7 @@ function exists(p: string): boolean {
 const LOOP_STATE_PREFIX = `${APP_LOOP_DIR_SEGMENTS[0]}/`;
 
 async function hasUncommittedChanges(dir: string): Promise<boolean> {
-  const status = await runAppCommand('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], dir);
+  const status = await runAppCommand('git', [...coreExecHardeningArgs(freshDisabledHooksDir()), 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], dir);
   return status
     .split('\0')
     .filter((entry) => entry.length > 0)
@@ -57,13 +59,13 @@ async function hasUncommittedChanges(dir: string): Promise<boolean> {
 }
 
 /** The folder's ticket number, read the way the flow machine reads its `github-ticket` input. */
-function ticketOf(dir: string, appHome: string, inputs: Record<string, string>): { name: string; number: number } | null {
-  const load = createRunResolver(appHome)(dir).load;
+function ticketOf(dir: string, { appHome, tiers }: BenchCaptureRequest, inputs: Record<string, string>): { name: string; number: number } | null {
+  const load = createRunResolver(appHome, tiers)(dir).load;
   if (!load.ok) return null;
   const ticket = flowTypedInput(load.definition, 'github-ticket');
   if (ticket === undefined || !Object.prototype.hasOwnProperty.call(inputs, ticket.name)) return null;
-  const number = readWholeNumber(inputs[ticket.name]);
-  return isFixtureIssueNumber(number) ? { name: ticket.name, number } : null;
+  const value = inputs[ticket.name].trim();
+  return isIssueNumber(value) ? { name: ticket.name, number: Number(value) } : null;
 }
 
 function writeFixture(fixtureDir: string, fixture: BenchFixture, artifacts: Map<string, Buffer>): BenchCaptureResult {
@@ -89,17 +91,17 @@ function writeFixture(fixtureDir: string, fixture: BenchFixture, artifacts: Map<
 }
 
 export async function captureFixture(request: BenchCaptureRequest): Promise<BenchCaptureResult> {
-  const { workingFolder: dir, fixtureDir, appHome, github } = request;
+  const { workingFolder: dir, fixtureDir, github } = request;
   if (exists(fixtureDir)) return refused('fixture-exists');
   if (await hasUncommittedChanges(dir)) return refused('uncommitted-changes');
   const state = createFlowStateStore(dir).read();
   const stateInputs = state?.inputs ?? {};
-  const ticket = ticketOf(dir, appHome, stateInputs);
+  const ticket = ticketOf(dir, request, stateInputs);
   if (ticket === null) return refused('ticket-unresolved');
   const artifacts = readConfinedTree(resolveJail(dir, ...APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR));
   if (!artifacts.ok) return refused('artifact-escapes');
 
-  const commit = parseAppGitObjectId(await runAppCommand('git', ['rev-parse', '--verify', 'HEAD^{commit}'], dir), 'HEAD');
+  const commit = parseAppGitObjectId(await runAppCommand('git', [...coreExecHardeningArgs(freshDisabledHooksDir()), 'rev-parse', '--verify', 'HEAD^{commit}'], dir), 'HEAD');
   const branch = currentGitBranch(dir);
   const baseline = baselineForBranch(readBaselineCommit(dir), branch.ok ? branch.branch : null);
   return writeFixture(

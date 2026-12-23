@@ -79,6 +79,26 @@ const ROLLBACKS: Case[] = [
 ];
 
 describe('the span guard (#180)', () => {
+  it('checks the actual advance and rollback targets across a skipped step', () => {
+    writeFileSync(join(repo, '.agent-terminal', 'flow.yaml'), [
+      'name: branched',
+      'steps:',
+      '  - { id: decide, kind: loop, loop: l, decides: [take, skip] }',
+      '  - { id: optional, kind: manual, when: { decide: take } }',
+      '  - { id: next, kind: manual }',
+    ].join('\n'));
+    const decisions = { decide: { value: 'skip' } };
+    seed({ step: 'decide', status: 'in_progress', decisions });
+    const forward = rig({ first: 'decide', last: 'optional' });
+    expect(forward.flow.advance(repo).stepName).toBe('decide');
+    expect(forward.ended).toEqual([[repo, 'left span']]);
+
+    seed({ step: 'next', status: 'in_progress', decisions });
+    const back = rig({ first: 'optional', last: 'next' });
+    expect(back.flow.revertStep(repo, 'next').stepName).toBe('next');
+    expect(back.ended).toEqual([]);
+  });
+
   it.each(OUT_OF_SPAN)('does not take $name out of the span, and reports left span once', (c) => {
     seed(c.seed);
     const before = stateFile();

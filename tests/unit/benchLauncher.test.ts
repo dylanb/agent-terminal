@@ -115,4 +115,3 @@ describe('the real launcher', () => {
     }).toEqual({ plainNode: false, carried: 'kept', launchDir: launch.workingFolder, launch: { ok: true, launch }, composedMissing: [], composedPlainNode: false });
   }, 2 * WAIT_MS + 5_000);
 });
-

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { LifecycleTerminateResult } from '../../src/main/flowLifecycle';
 import type { FlowStateView } from '../../src/shared/ipc';
-import { createAppLoopEngine, type AppLoopEngineDeps, type AppLoopEntry } from '../../src/main/appLoopEngine';
+import { createAppLoopEngine, type AppLoopEngineDeps, type AppLoopEntry, type WorkRefs } from '../../src/main/appLoopEngine';
 import type { LoopCompletionPredicates } from '../../src/main/loopCompletionPredicates';
 import {
   clearBaselineCommit,
@@ -23,6 +23,7 @@ import {
 } from '../../src/main/appLoopState';
 import { completionMarker } from '../../src/main/appWorkTurn';
 import { probeChainedInput } from '../../src/main/chainedInputProbe';
+import { clearDecisionFile } from '../../src/main/stepDecision';
 import { assembleReportOnDisk } from '../../src/main/reportSections';
 import type { ArtifactBinding, LoopDefV2, LoopDefV2Result } from '../../src/main/loopDefV2';
 import { APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR } from '../../src/main/appLoopPaths';
@@ -32,6 +33,8 @@ import { roundReportWithStatuses } from './roundReports';
 import { verdictOutput } from './consolidatorOutputs';
 
 export const STEP = 'plan';
+/** The command the harness hands a work turn for the capabilities self-check. */
+export const CAPABILITIES_CHECK_COMMAND = 'check-artifact capabilities';
 // §28.5.1 — the frozen baseline is keyed by the git BRANCH (the slice all phase loops share), not the flow
 // step, so a baseline the RED step recorded is found by the GREEN step (different step, same branch). This
 // fake branch differs from STEP so a lingering step-match would fail these branch-keyed tests.
@@ -93,9 +96,12 @@ export class AppLoopEngineHarness {
   clearBaselineError!: string | null;
   /** §28.5.3/S5 — when true, the engine's `resolveRefactorResultLocation` dep returns null. */
   refactorResultLocationNull!: boolean;
-  workRefsResult!: { ticket: number | null; pr: number | null };
+  workRefsResult!: WorkRefs;
+  stepDecidesResult!: readonly string[] | null;
   /** §28.4.2 — the back-to-RED brief the engine's `sliceBrief` dep returns for the current slice. */
   sliceBriefResult!: { slice: number; fromStep: string; text: string } | null;
+  /** The step the engine's `reopenStep` dep names as the back-to-red return step. */
+  reopenStepResult!: string | null;
   /** §28.4 D1 */
   currentSliceResult!: number;
   defResult!: LoopDefV2Result;
@@ -115,7 +121,7 @@ export class AppLoopEngineHarness {
   };
 
   /** A resolved §27 def result rooted at the test repo's own temp dir. */
-  resolved = (def: LoopDefV2): LoopDefV2Result => ({ ok: true, def, tierRoot: this.repo, defDir: join(this.repo, def.name) });
+  resolved = (def: LoopDefV2): LoopDefV2Result => ({ ok: true, def, tierRoot: this.repo, defDir: join(this.repo, def.name), definitionFile: join(this.repo, def.name, `${def.name}.yaml`) });
 
   /** A file-producing plan-loop def whose completion artifact resolves under the repo's §27 area, declaring a
    *  two-persona reviewer catalog and a compact pre-review boundary so the review-and-fix chain (N3) is real. */
@@ -185,7 +191,9 @@ export class AppLoopEngineHarness {
     this.cancelTimer = vi.fn();
     this.injected = [];
     this.workRefsResult = { ticket: null, pr: null };
+    this.stepDecidesResult = null;
     this.sliceBriefResult = null;
+    this.reopenStepResult = null;
     this.currentSliceResult = 1;
     this.polishStep = null;
     this.clearPolishError = null;
@@ -209,6 +217,8 @@ export class AppLoopEngineHarness {
       hostedAgent: () => this.hosted,
       armTimer: this.armTimer,
       cancelTimer: this.cancelTimer,
+      armAgentWait: () => {},
+      cancelAgentWait: () => {},
       noteSettle: () => {},
       resolveDef: () => this.defResult,
       readRecipe: () => '# work turn\nProduce the plan.',
@@ -245,10 +255,14 @@ export class AppLoopEngineHarness {
       },
       currentBranch: () => ({ ok: true, branch: currentBranchOverride }),
       pickupBranch: () => ({ kind: 'none' }),
-      reviewerAgentProblem: () => null,
+      ensureReviewerInstallation: () => [],
+      unrunnableReviewers: () => [],
       hostedAgentKind: () => 'claude-code',
       workRefs: () => this.workRefsResult,
+      stepDecides: () => this.stepDecidesResult,
+      clearDecision: clearDecisionFile,
       sliceBrief: () => this.sliceBriefResult,
+      reopenStep: () => this.reopenStepResult,
       currentSlice: () => this.currentSliceResult,
       artifactCheckCommand: (check) =>
         check.kind === 'report'
@@ -257,7 +271,11 @@ export class AppLoopEngineHarness {
             ? `check-artifact verdict ${check.rel} --catalog ${check.catalog.join(',')}`
             : check.kind === 'progress'
               ? `check-artifact progress ${check.rel} ${check.leg} ${check.legs ? 'legs' : 'one-leg'}`
-              : `check-artifact result ${check.rel} ${check.outcome} ${check.build ?? 'no-build'}`,
+              : check.kind === 'capabilities'
+                ? CAPABILITIES_CHECK_COMMAND
+                : check.kind === 'decision'
+                  ? `check-artifact decision ${check.rel} ${check.values.join(',')}`
+                  : `check-artifact result ${check.rel} ${check.outcome} ${check.build ?? 'no-build'}${check.acceptsVerificationOnly ? ' verification-only' : ''}`,
       ...depsOverride,
     };
     return createAppLoopEngine(this.deps);

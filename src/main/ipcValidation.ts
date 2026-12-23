@@ -3,7 +3,7 @@
 
 import path from 'node:path';
 import { githubHttpsHref } from '../shared/githubUrl';
-import { isAppBootstrapConflictTarget } from '../shared/appBootstrap';
+import { isAppBootstrapConflictTarget, isTicketRef } from '../shared/appBootstrap';
 import { TITLE_MAX } from '../shared/statusBar';
 import { isSafeCatalogId, MAX_CATALOG_ID_LENGTH } from '../shared/pathSegment';
 import { MAX_ECHOED_REASON_LENGTH } from '../shared/controlChars';
@@ -12,6 +12,7 @@ import {
   APP_ROUTE_OUT_ACTIONS,
   GATE_DECISION_OPTIONS,
   INSTALL_DESTINATION_IDS,
+  isTheme,
   SESSION_ID,
   type FlowAppRouteOutMsg,
   type FlowAppGateDecisionMsg,
@@ -23,6 +24,7 @@ import {
   type ClipboardWriteMsg,
   type CaptureLastMsg,
   type CliInstallMsg,
+  type ClaudeCodeIntegrationMsg,
   type InstallExamplesPreviewMsg,
   type InstallExamplesApplyMsg,
   type DismissAllMsg,
@@ -40,6 +42,7 @@ import {
   type StepMissingConsent,
   CATALOG_ORIGINS,
   type FlowResolveAppBootstrapConflictMsg,
+  type FlowResolveAdoptTicketMsg,
   type FlowResolveEpicPromotionMsg,
   type FlowGithubRefMsg,
   type AppOpenExternalMsg,
@@ -59,6 +62,9 @@ import {
   type UiSetSettingsMsg,
   type ViewerReadMsg,
   type ViewerTreeMsg,
+  type SetupAgentStateMsg,
+  type SetupDismissMsg,
+  type SetupStatusMsg,
 } from '../shared/ipc';
 
 const TODO_SOURCE_TYPES: readonly TodoSourceType[] = [
@@ -110,6 +116,10 @@ export function isValidCliInstall(m: unknown): m is CliInstallMsg {
   return isRecord(m) && isLiveSession(m);
 }
 
+export function isValidClaudeCodeIntegration(m: unknown): m is ClaudeCodeIntegrationMsg {
+  return isRecord(m) && isLiveSession(m);
+}
+
 /** examples:preview (§6) — a live-session request; no other payload (the bundle + target are
  *  computed by main from the running build). */
 export function isValidInstallExamplesPreview(m: unknown): m is InstallExamplesPreviewMsg {
@@ -153,7 +163,7 @@ export function isValidSetSettings(m: unknown): m is UiSetSettingsMsg {
   const s = m.settings;
   if ('splitRatio' in s && (typeof s.splitRatio !== 'number' || !Number.isFinite(s.splitRatio))) return false;
   if ('lastTab' in s && s.lastTab !== 'capture' && s.lastTab !== 'todo') return false;
-  if ('theme' in s && s.theme !== 'light' && s.theme !== 'dark') return false;
+  if ('theme' in s && !isTheme(s.theme)) return false;
   // Artifact viewer widths (§20.2).
   for (const k of ['artifactTreeWidth', 'artifactFullscreenTreeWidth'] as const) {
     if (k in s && (typeof s[k] !== 'number' || !Number.isFinite(s[k]))) return false;
@@ -212,6 +222,21 @@ export function isValidFlowSetActiveFlow(m: unknown): m is FlowSetActiveFlowMsg 
   );
 }
 
+export function isValidSetupStatus(m: unknown): m is SetupStatusMsg {
+  return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
+}
+
+export function isValidSetupAgentState(m: unknown): m is SetupAgentStateMsg {
+  return isRecord(m) && isLiveSession(m);
+}
+
+export function isValidSetupDismiss(m: unknown): m is SetupDismissMsg {
+  if (!isRecord(m) || !isLiveSession(m) || !isRecord(m.dismissal)) return false;
+  const { dismissal } = m;
+  if (dismissal.kind === 'repo') return isSafeRepoKey(dismissal.repoKey);
+  return dismissal.kind === 'examples' && typeof dismissal.appVersion === 'string';
+}
+
 /** flow:clearActiveFlow (§18.7.2/§18.7.4) — shape only; the started-ness gate lives behind the write. */
 export function isValidFlowClearActiveFlow(m: unknown): m is FlowClearActiveFlowMsg {
   return isRecord(m) && isLiveSession(m) && isSafeRepoKey(m.repoKey);
@@ -250,7 +275,7 @@ export function isValidFlowRebindHeldRun(m: unknown): m is FlowRebindHeldRunMsg 
   );
 }
 
-/** flow:confirmRunPickup (§27.13 v2.211, §6) */
+/** flow:confirmRunPickup (§27.13, §6) */
 export function isValidFlowConfirmRunPickup(m: unknown): m is FlowConfirmRunPickupMsg {
   return (
     isRecord(m) &&
@@ -376,6 +401,15 @@ export function isValidFlowResolveAppBootstrapConflict(
     typeof m.wipe === 'boolean' &&
     isAppBootstrapConflictTarget(m)
   );
+}
+
+/** flow:resolveAdoptTicket — the operator's answer to one ticket-choice offer. */
+export function isValidFlowResolveAdoptTicket(m: unknown): m is FlowResolveAdoptTicketMsg {
+  if (!isRecord(m) || !isLiveSession(m) || !isSafeRepoKey(m.repoKey)) return false;
+  if (typeof m.step !== 'string' || m.step.length === 0 || typeof m.choiceId !== 'string' || m.choiceId.length === 0) return false;
+  const answer = m.answer;
+  if (!isRecord(answer)) return false;
+  return answer.kind === 'cancel' || (answer.kind === 'ticket' && isTicketRef(answer.ticket));
 }
 
 /** flow:resolveEpicPromotion — the operator's confirm/decline of the §28.7 confirm-first preview. `repoKey`

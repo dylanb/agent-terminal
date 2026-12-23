@@ -1,0 +1,42 @@
+# A lighter feature-dev for a ticket that fits one feature-dev-v3 impl-slice: plan, one TDD goal loop, then
+# feature-dev-v3's integration gate and finalize.
+name: simple-dev-v1
+steps:
+  - step: dev-preparation
+    id: preparation
+  - id: plan
+    kind: loop
+    gate_authority: auto
+    loop: simple-plan-loop-v1
+    loop_namespace: app
+    todo_template: plan-loop-review
+    inputs:
+      - name: ticket
+        type: github-ticket
+        required: true
+  - step: dev-plan-approve
+    id: plan-approve
+    gate_authority: human
+  - id: dev
+    kind: loop
+    gate_authority: auto
+    loop: simple-dev-loop-v1
+    loop_namespace: app
+    todo_template: impl-loop-review
+  - id: integration-slice
+    kind: loop
+    gate_authority: auto
+    loop: simple-integration-slice-loop-v1
+    loop_namespace: app
+    todo_template: impl-loop-review
+  # This repeat exists only to name `dev` as the step every back-to-red gate control returns to. Its count input is
+  # one nothing writes, so it stays 1 and the flow never loops back, whatever an approved plan's text holds.
+  - step: dev-impl-approve
+    id: impl-approve
+    gate_authority: human
+    repeat:
+      back_to: dev
+      count_input: never-repeats
+  - step: dev-finalize
+    id: finalize
+    gate_authority: human

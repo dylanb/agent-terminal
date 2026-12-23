@@ -4,16 +4,24 @@ import {
   INSTALL_DESTINATION_IDS,
   type InstallDestinationFiles,
   type InstallDestinationId,
-  type InstallDestinationPreview,
   type InstallExamplesPreview,
   type InstallExamplesResult,
   type InstallExamplesReport,
   type InstallPreviewId,
-  type RetiredExample,
 } from '../../shared/ipc';
 import { createModalShell } from './modalShell';
 import { captureFocusReturn } from './dom';
-import { RETIRED_FLOW_IDS } from '../../shared/retiredFlows';
+import { createPressGroup } from './pressable';
+import { DESTINATION_LABEL, asksBeforeInstall, createInstallConsent, type InstallPreview } from './installConsent';
+
+export {
+  MOVED_LOOPS_REMOVAL_TEXT,
+  MOVED_LOOPS_TEXT,
+  MOVED_REVIEWERS_TEXT,
+  OLD_ITEM_WORD,
+  RETIRED_FLOW_STOPS_TEXT,
+  RETIRED_ITEM_WORD,
+} from './installConsent';
 
 export interface InstallExamplesDeps {
   preview(): Promise<InstallExamplesPreview>;
@@ -25,22 +33,10 @@ export interface InstallExamplesDeps {
 }
 
 export interface InstallExamples {
+  /** Runs what a press of the Install examples button runs. */
+  open(): void;
   dispose(): void;
 }
-
-const inWords = (names: readonly string[]): string =>
-  names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-
-const DESTINATION_LABEL: Record<InstallDestinationId, string> = {
-  flow: 'Flow home',
-  flowCatalog: 'Flow catalog',
-  appLoops: 'App loop definitions',
-  commands: 'Claude Code commands',
-  agents: 'Claude Code reviewer agents',
-  codexLoops: 'Codex loop definitions',
-  codexAgents: 'Codex reviewer agents',
-  codexSkills: 'Codex skills',
-};
 
 type Report = InstallExamplesReport;
 
@@ -51,13 +47,6 @@ function total(groups: InstallDestinationFiles[]): number {
 function counts(report: Report): string {
   const removed = report.removed.length > 0 ? `, removed ${report.removed.length}` : '';
   return `created ${total(report.created)}, overwrote ${total(report.overwritten)}, skipped ${total(report.skipped)}${removed}.`;
-}
-
-function retiredList(retired: RetiredExample[]): string {
-  return INSTALL_DESTINATION_IDS.flatMap((id) => {
-    const rels = retired.filter((r) => r.destination === id).map((r) => r.rel);
-    return rels.length > 0 ? [`${DESTINATION_LABEL[id]}: ${rels.join(', ')}`] : [];
-  }).join('; ');
 }
 
 function summarize(report: Report): string {
@@ -92,7 +81,7 @@ export function createInstallExamples(host: HTMLElement, deps: InstallExamplesDe
     el(
       'div',
       'kp-help',
-      'Copies the flow to ~/.agent-terminal, the app loop definitions and commands to your Claude config directory, and the loop definitions, reviewer agents and a skill for running them to your Codex home if Codex is installed. Files you already have are left untouched unless you choose to replace them.',
+      'Copies the flow to ~/.agent-terminal, the app loop definitions and commands to your Claude config directory, and the loop definitions, reviewer agents and a skill for running them to your Codex home if Codex is installed. Each run installs its own Claude Code reviewer agents in its run folder. Files you already have are left untouched unless you choose to replace them.',
     ),
   );
   const btn = el('button', 'pill signal', 'Install examples');
@@ -160,15 +149,8 @@ export function createInstallExamples(host: HTMLElement, deps: InstallExamplesDe
     reportList.hidden = reportList.childElementCount === 0;
   }
 
-  let busy = false;
-  // Kept focusable while busy: `disabled` blurs the pressed button to <body> for the whole round-trip,
-  // so the progress announcement would arrive with focus nowhere (WCAG 2.4.3, 4.1.2).
-  function setBusy(v: boolean): void {
-    busy = v;
-    btn.setAttribute('aria-disabled', String(v));
-    btn.setAttribute('aria-busy', String(v));
-  }
-  setBusy(false);
+  const installGroup = createPressGroup();
+  installGroup.bind(btn, () => run());
 
   async function install(
     previewId: InstallPreviewId,
@@ -176,7 +158,6 @@ export function createInstallExamples(host: HTMLElement, deps: InstallExamplesDe
     removeRetired: boolean,
     returnFocus: () => void,
   ): Promise<void> {
-    setBusy(true);
     showStatus('cli-status', 'Installing…');
     try {
       const res = await deps.apply(previewId, replace, removeRetired);
@@ -189,179 +170,65 @@ export function createInstallExamples(host: HTMLElement, deps: InstallExamplesDe
     } catch (e) {
       showError(e instanceof Error ? e.message : 'Install failed.');
     } finally {
-      setBusy(false);
       returnFocus();
     }
   }
 
-  type Conflict = Extract<InstallDestinationPreview, { conflict: true }>;
-
-  function promptReplace(
-    previewId: InstallPreviewId,
-    conflicts: Conflict[],
-    retired: RetiredExample[],
-    retiredFallback: string | null,
-    returnFocus: () => void,
-  ): void {
+  function promptReplace(preview: InstallPreview, returnFocus: () => void): void {
     modal.render(({ doc: d, titleId, close, confirm: accept }) => {
-      const describedById = `${titleId}-msg`;
-      const cardEl = d.createElement('div');
-      cardEl.className = 'card';
-      const h3 = d.createElement('h3');
-      h3.className = 'serif';
-      h3.id = titleId;
-      h3.textContent = conflicts.length > 0 ? 'Replace existing files?' : 'Install examples?';
-      const p = d.createElement('p');
-      p.className = 'ph';
-      p.id = describedById;
-      p.textContent = [
-        ...(conflicts.length > 0
-          ? ['Some places already hold files that differ from the bundled versions. Choose where to replace them — anything you leave unchecked keeps your files. Missing files are installed either way.']
-          : []),
-        ...(retired.length > 0
-          ? [`The retired ${inWords(RETIRED_FLOW_IDS)} flows left files behind. They are kept unless you choose to remove them.`]
-          : []),
-        ...(conflicts.length === 0 ? ['The bundled examples are installed either way; only the ticked option removes anything.'] : []),
-      ].join(' ');
-      cardEl.append(h3, p);
-
-      // Not a <fieldset>: Chromium renders its children in an anonymous content box, so it can be neither a
-      // scroll box nor a shrinkable flex column. WAI-ARIA `group` + aria-labelledby, on a box that can be.
-      const body = d.createElement('div');
-      body.className = 'install-consent-body';
-      const consentGroup = (key: string, labelText: string): HTMLDivElement => {
-        const group = d.createElement('div');
-        group.className = 'install-consent';
-        group.setAttribute('role', 'group');
-        const groupLabelId = `${titleId}-${key}-group-label`;
-        group.setAttribute('aria-labelledby', groupLabelId);
-        const groupLabel = d.createElement('span');
-        groupLabel.className = 'ic-group-label';
-        groupLabel.id = groupLabelId;
-        groupLabel.textContent = labelText;
-        const rows = d.createElement('div');
-        rows.className = 'install-consent-rows';
-        group.append(groupLabel, rows);
-        body.append(group);
-        return rows;
-      };
-      // accname 1.2 step 2D folds the WHOLE label subtree into the control's name, so the file manifest
-      // has to sit OUTSIDE the label and attach as a description — otherwise the checkbox announces
-      // dozens of paths before the user hears which choice it is (WCAG 4.1.2).
-      const option = (rows: HTMLElement, key: string, nameText: string, filesText: string): HTMLInputElement => {
-        const row = d.createElement('div');
-        row.className = 'install-consent-opt';
-        const label = d.createElement('label');
-        label.className = 'ic-label';
-        const box = d.createElement('input');
-        box.type = 'checkbox';
-        const filesId = `${titleId}-${key}-files`;
-        box.setAttribute('aria-describedby', filesId);
-        const name = d.createElement('span');
-        name.className = 'ic-name';
-        name.textContent = nameText;
-        label.append(box, name);
-        const files = d.createElement('span');
-        files.className = 'ic-files';
-        files.id = filesId;
-        files.textContent = filesText;
-        row.append(label, files);
-        rows.append(row);
-        return box;
-      };
-
-      const boxes = new Map<InstallDestinationId, HTMLInputElement>();
-      if (conflicts.length > 0) {
-        const rows = consentGroup('consent', 'Replace files in');
-        for (const conflict of conflicts) {
-          const box = option(
-            rows,
-            conflict.destination,
-            `${DESTINATION_LABEL[conflict.destination]} — ${conflict.files.length} file${conflict.files.length === 1 ? '' : 's'}`,
-            conflict.files.join(', '),
-          );
-          box.setAttribute('data-destination', conflict.destination);
-          boxes.set(conflict.destination, box);
-        }
-      }
-      let retiredBox: HTMLInputElement | null = null;
-      if (retired.length > 0) {
-        retiredBox = option(
-          consentGroup('retired', 'Retired examples'),
-          'retired',
-          `Remove ${retired.length} retired item${retired.length === 1 ? '' : 's'}, whatever they hold`,
-          [
-            `${retiredList(retired)}. A run using one of these flows stops until you choose another flow.`,
-            ...(retiredFallback !== null
-              ? [`Your fallback flow is still the retired ${retiredFallback}, which may use what these remove: replace ${DESTINATION_LABEL.flow} too.`]
-              : []),
-          ].join(' '),
-        );
-        retiredBox.setAttribute('data-retired', '');
-      }
-      cardEl.append(body);
-
+      const consent = createInstallConsent(d, titleId, preview);
       const foot = d.createElement('div');
       foot.className = 'mfoot';
       const cancel = d.createElement('button');
       cancel.type = 'button';
       cancel.className = 'pill cancel';
       cancel.textContent = 'Cancel';
-      cancel.addEventListener('click', () => close());
+      installGroup.bind(cancel, () => close());
       const confirm = d.createElement('button');
       confirm.type = 'button';
       confirm.className = 'pill signal confirm';
       confirm.textContent = 'Install';
-      confirm.addEventListener('click', () => {
-        const replace = [...boxes].filter(([, box]) => box.checked).map(([id]) => id);
+      installGroup.bind(confirm, () => {
+        const { replace, removeRetired } = consent.choice();
         accept(); // NOT close(): installing is the affirmative answer, so nothing is retracted
-        void install(previewId, replace, retiredBox?.checked ?? false, returnFocus);
+        installGroup.run(btn, () => install(preview.previewId, replace, removeRetired, returnFocus));
       });
       foot.append(cancel, confirm);
-      cardEl.append(foot);
-
-      // The body slots are declared on the contract (UI §5.7); the shell applies them.
-      return { card: cardEl, initialFocus: boxes.values().next().value ?? retiredBox ?? confirm, describedById, grow: body, scroll: body };
+      return consent.card(foot, confirm);
     });
   }
 
   async function run(): Promise<void> {
-    if (busy) return;
     const returnFocus = captureFocusReturn(btn);
-    setBusy(true);
     reportList.replaceChildren();
     reportList.hidden = true;
     showStatus('cli-status', 'Checking…');
-    let preview: Extract<InstallExamplesPreview, { ok: true }>;
+    let preview: InstallPreview;
     try {
       const response = await deps.preview();
       if (!response.ok) {
         showError(response.error);
-        setBusy(false);
         returnFocus();
         return;
       }
       preview = response;
     } catch (e) {
       showError(e instanceof Error ? e.message : 'Install failed.');
-      setBusy(false);
       returnFocus();
       return;
     }
-    const conflicts = preview.destinations.flatMap((d) =>
-      d.conflict ? [d] : [],
-    );
-    if (conflicts.length === 0 && preview.retired.length === 0) {
+    if (!asksBeforeInstall(preview)) {
       await install(preview.previewId, [], false, returnFocus);
       return;
     }
-    setBusy(false);
-    promptReplace(preview.previewId, conflicts, preview.retired, preview.retiredFallback, returnFocus);
+    promptReplace(preview, returnFocus);
   }
 
-  btn.addEventListener('click', () => void run());
-
   return {
+    open: () => {
+      btn.focus();
+      installGroup.run(btn, () => run());
+    },
     dispose: () => {
       modal.dispose();
       host.replaceChildren();

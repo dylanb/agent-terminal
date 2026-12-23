@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 // as arguments, so a test can fix them; only the side-effecting entry reads them from the process.
 const eslint = new ESLint({ cwd: resolve(__dirname, '../..') });
 
-const RESTRICTED = /^no-restricted-(properties|imports|syntax): \d+$/;
+const RESTRICTED = /^(no-restricted-(properties|imports)|local\/bench-(argv-only|clock)): \d+$/;
 
 async function ambientErrors(code: string, filePath: string): Promise<string[]> {
   const [result] = await eslint.lintText(code, { filePath });
@@ -56,9 +56,9 @@ describe('bench modules read no ambient state (#180)', () => {
   const SHELL: [string, string][] = [
     ['an exec import', "import { exec } from 'node:child_process';\nexec('git status');\n"],
     ['an execSync import', "import { execSync } from 'child_process';\nexecSync('git status');\n"],
-    ['a shell: true spawn', "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { shell: true });\n"],
-    ['a string shell spawn', "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { shell: '/bin/sh' });\n"],
-    ['a quoted shell key', "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { 'shell': true });\n"],
+    ['a shell: true spawn', "import { spawn } from 'node:child_process';\nspawn('tool', ['status'], { shell: true });\n"],
+    ['a string shell spawn', "import { spawn } from 'node:child_process';\nspawn('tool', ['status'], { shell: '/bin/sh' });\n"],
+    ['a quoted shell key', "import { spawn } from 'node:child_process';\nspawn('tool', ['status'], { 'shell': true });\n"],
     ['a default child_process import', "import cp from 'node:child_process';\ncp.execSync('git status');\n"],
   ];
   for (const [what, code] of SHELL) {
@@ -72,7 +72,7 @@ describe('bench modules read no ambient state (#180)', () => {
   it('accepts an argv-only spawn', async () => {
     const code =
       "import { execFile, spawn } from 'node:child_process';\n" +
-      "export function f(c: string, env: NodeJS.ProcessEnv) { execFile('git', ['cat-file', '-e', '--end-of-options', c]); spawn('app', [c], { env, shell: false }); }\n";
+      "export function f(c: string, env: NodeJS.ProcessEnv) { execFile('tool', ['cat-file', '-e', '--end-of-options', c]); spawn('app', [c], { env, shell: false }); }\n";
     expect(await ambientErrors(code, 'src/main/benchPrepare.ts')).toEqual([]);
   });
 });

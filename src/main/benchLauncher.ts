@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import type { BundleLocation } from './bundleLocation';
-import { resolveLaunchInvocation, type LaunchInvocation } from './cliShim';
 import { errMsg } from './errno';
 import { APP_LAUNCH_DIR_ENV } from './launchRoot';
 import { BENCH_LAUNCH_ENV, encodeBenchLaunch, type BenchLaunch } from '../shared/benchLaunch';
+
+interface BenchInvocation {
+  execPath: string;
+  appArgs: string[];
+}
 
 export type AppRun = { started: true } | { started: false; error: string };
 
@@ -14,7 +18,7 @@ export interface AppLauncher {
 }
 
 export interface BenchAppTarget {
-  invocation: LaunchInvocation;
+  invocation: BenchInvocation;
   bundle: BundleLocation;
 }
 
@@ -22,7 +26,7 @@ export interface BenchAppTarget {
  *  unpackaged app whose `app.getAppPath()` is that main dir (§23.5). */
 export function benchAppTarget(execPath: string, mainDir: string): BenchAppTarget {
   return {
-    invocation: resolveLaunchInvocation(execPath, true, path.join(mainDir, 'index.js'), mainDir),
+    invocation: { execPath, appArgs: [path.join(mainDir, 'index.js')] },
     bundle: { packaged: false, appPath: mainDir },
   };
 }
@@ -33,7 +37,7 @@ export function benchLaunchEnv(env: NodeJS.ProcessEnv, launch: BenchLaunch): Nod
   return { ...rest, [APP_LAUNCH_DIR_ENV]: launch.workingFolder, [BENCH_LAUNCH_ENV]: encodeBenchLaunch(launch) };
 }
 
-export function createBenchLauncher(invocation: LaunchInvocation, env: NodeJS.ProcessEnv): AppLauncher {
+export function createBenchLauncher(invocation: BenchInvocation, env: NodeJS.ProcessEnv): AppLauncher {
   return {
     open: (launch) =>
       new Promise<AppRun>((resolve) => {

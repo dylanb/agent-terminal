@@ -1,3 +1,5 @@
+import { STEPS_SUBDIR, STEP_DEF_EXT } from './stepLibrary';
+import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { BenchGithub } from './benchGithub';
@@ -11,7 +13,7 @@ import { confinedRealPathResult, resolveJail } from './confinedPath';
 import { errMsg } from './errno';
 import { FLOW_DEF_FILE, catalogEntryDefFile } from './flow';
 import { catalogTierJail } from './flowCatalog';
-import { flowHomeDir } from './flowHome';
+import { FLOW_HOME_SUBDIR, flowHomeDir } from './flowHome';
 import { createFlowStateStore } from './flowState';
 import { flowHomeRels } from './installExamples';
 import { createWorktreeLock, worktreeLockRoot } from './worktreeLock';
@@ -91,6 +93,11 @@ function installFlow(accepted: BenchAccepted, workingFolder: string, appHome: st
   } catch (e) {
     throw new PrepareError('restore-escapes', errMsg(e));
   }
+  // Freeze the referenced library entries as well as flow.yaml so the fixture commit cannot change a gate.
+  if (accepted.stepFiles.size) {
+    const steps = ownJail(resolveJail(workingFolder, FLOW_HOME_SUBDIR, STEPS_SUBDIR), 'the step library');
+    for (const [name, raw] of accepted.stepFiles) writeConfined(steps, name + STEP_DEF_EXT, raw);
+  }
   const jail = ownJail(catalogTierJail({ worktreeDir: workingFolder, globalRoot: appHome }, 'repo'), 'the flow catalog');
   const entry = path.relative(jail, path.dirname(catalogEntryDefFile(workingFolder, BENCH_FLOW_ID)));
   writeConfined(jail, path.join(entry, FLOW_DEF_FILE), accepted.flowText);
@@ -123,7 +130,7 @@ export async function prepareBenchRun(request: BenchPrepareRequest): Promise<Ben
   try {
     const worktree = path.join(runFolder, `bench-${stamp}-run-${run}`);
     const branch = `bench/${stamp}/run-${run}`;
-    await runAppCommand('git', ['worktree', 'add', '-q', '-b', branch, worktree, request.accepted.fixture.commit], request.invokingRepo);
+    await runAppCommand('git', [...coreExecHardeningArgs(freshDisabledHooksDir()), 'worktree', 'add', '-q', '-b', branch, worktree, request.accepted.fixture.commit], request.invokingRepo);
     // The app's launch root and repo keys are real paths, so the launch names the worktree by its own.
     const workingFolder = realpathSync(worktree);
     restoreArtifacts(request.fixtureDir, workingFolder);

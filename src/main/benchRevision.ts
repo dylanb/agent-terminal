@@ -22,8 +22,9 @@ export interface PromptRevisionQuery {
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 
-export function flowDefinitionRevision(flowText: string): string {
-  return sha256(flowText);
+export function flowDefinitionRevision(flowText: string, stepFiles?: ReadonlyMap<string, string>): string {
+  if (!stepFiles?.size) return sha256(flowText);
+  return sha256(JSON.stringify([flowText, [...stepFiles.keys()].sort().map((name) => [name, stepFiles.get(name)])]));
 }
 
 /** The hash of `file`'s bytes, or what kept them from being read: never a message, which can name a per-run path. */
@@ -57,7 +58,7 @@ export function promptRevision(query: PromptRevisionQuery): string {
   for (const loop of loops) {
     const resolved = resolveLoopDefV2(loop, ctx);
     if (!resolved.ok) lines.push(JSON.stringify([loop, 'unresolved']));
-    else lines.push(...loopLines(loop, resolved.defDir, [{ role: 'definition', file: resolved.defFile }, ...loopDefPromptFiles(resolved.def)]));
+    else lines.push(...loopLines(loop, resolved.defDir, [{ role: 'definition', file: resolved.definitionFile }, ...loopDefPromptFiles(resolved.def)]));
   }
   return sha256(lines.sort().join('\n'));
 }

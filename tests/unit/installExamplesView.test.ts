@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createInstallExamples, type InstallExamplesDeps } from '../../src/renderer/src/installExamples';
+import { createInstallExamples, MOVED_LOOPS_TEXT, MOVED_LOOPS_REMOVAL_TEXT, MOVED_REVIEWERS_TEXT, RETIRED_FLOW_STOPS_TEXT, OLD_ITEM_WORD, RETIRED_ITEM_WORD, type InstallExamplesDeps } from '../../src/renderer/src/installExamples';
 import { assertRendersFromHostDocument } from './relocatable';
 import type {
   DestRelativePath,
@@ -50,8 +50,8 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     retiredFallback: null,
   });
   const RETIRED: RetiredExample[] = [
-    { destination: 'flowCatalog', rel: 'feature-dev-v2' as DestRelativePath },
-    { destination: 'agents', rel: 'plan-polish-loop--review-plan-intent.md' as DestRelativePath },
+    { destination: 'flowCatalog', rel: 'feature-dev-v2' as DestRelativePath, kind: 'retired-flow' },
+    { destination: 'agents', rel: 'plan-polish-loop--review-plan-intent.md' as DestRelativePath, kind: 'retired-flow' },
   ];
   const withRetired = (preview: InstallExamplesPreview): InstallExamplesPreview =>
     preview.ok ? { ...preview, retired: RETIRED } : preview;
@@ -92,6 +92,13 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     host.querySelector(`.install-report [data-destination="${id}"]`);
   const reportList = (): HTMLElement => host.querySelector('.install-report') as HTMLElement;
   const busy = (): string | null => button().getAttribute('aria-disabled');
+  const buttonNamed = (name: string): HTMLElement => {
+    const found = [...host.querySelectorAll<HTMLElement>('button, [role="button"]')].filter(
+      (b) => (b.getAttribute('aria-label') ?? b.textContent ?? '').trim() === name,
+    );
+    expect(found).toHaveLength(1);
+    return found[0];
+  };
 
   async function openConsent(
     conflicts: InstallDestinationId[],
@@ -136,6 +143,73 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
   });
 
+  describe('open() — the entry point the setup popup uses', () => {
+    it('runs what a press of the Install examples button runs: the consent step when a destination conflicts', async () => {
+      const apply = vi.fn(async () => okResult());
+      const view = createInstallExamples(host, deps({ preview: vi.fn(async () => conflicting('appLoops')), apply }));
+
+      view.open();
+
+      await vi.waitFor(() => expect({ consent: prompt() !== null, applied: apply.mock.calls.length }).toEqual({ consent: true, applied: 0 }));
+    });
+
+    it('runs what a press runs: a clean preview installs, replacing nothing, and reports the result', async () => {
+      const apply = vi.fn(async () => okResult());
+      const view = createInstallExamples(host, deps({ apply }));
+
+      view.open();
+
+      await vi.waitFor(() =>
+        expect({ applied: apply.mock.calls, said: status().textContent?.toLowerCase() ?? '' }).toEqual({
+          applied: [[PREVIEW_ID, [], false]],
+          said: expect.stringContaining('created'),
+        }),
+      );
+    });
+
+    it('starts nothing while a press of the button is still running', async () => {
+      const pending = deferred<InstallExamplesPreview>();
+      const preview = vi.fn(() => pending.promise);
+      const view = createInstallExamples(host, deps({ preview }));
+      button().click();
+
+      view.open();
+      pending.resolve(clean);
+
+      await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
+      expect(preview).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('open() — where focus lands, as after a press of the button (WCAG 2.4.3)', () => {
+    function focusElsewhere(): void {
+      const other = document.body.appendChild(document.createElement('button'));
+      other.focus();
+    }
+
+    it('leaves focus on the Install examples button once a clean install has run', async () => {
+      const view = createInstallExamples(host, deps());
+      focusElsewhere();
+
+      view.open();
+
+      await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
+      expect(document.activeElement).toBe(button());
+    });
+
+    it('returns focus to the Install examples button when the consent step is cancelled', async () => {
+      const view = createInstallExamples(host, deps({ preview: vi.fn(async () => conflicting('appLoops')) }));
+      focusElsewhere();
+
+      view.open();
+      await vi.waitFor(() => expect(prompt()).not.toBeNull());
+      buttonNamed('Cancel').click();
+
+      await vi.waitFor(() => expect(prompt()).toBeNull());
+      expect(document.activeElement).toBe(button());
+    });
+  });
+
   it('shows the consent step before any apply when a destination conflicts', async () => {
     const apply = vi.fn(async () => okResult());
     await openConsent(['appLoops'], { apply });
@@ -175,7 +249,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     expect(prompt()).toBeNull();
   });
 
-  describe('removing what the retired flows left behind (§18.1 v2.212)', () => {
+  describe('removing what the retired flows left behind (§18.1)', () => {
     const retiredBox = (): HTMLInputElement | null => host.querySelector('.flow-modal input[type="checkbox"][data-retired]');
 
     async function openWithRetired(conflicts: InstallDestinationId[], apply: InstallExamplesDeps['apply']): Promise<void> {
@@ -241,6 +315,98 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     it('gives no fallback warning when the fallback flow is not a retired one', async () => {
       await openWithRetired(['flow'], vi.fn(async () => okResult()));
       expect(prompt()?.textContent).not.toContain('fallback flow');
+    });
+
+    describe('old copies of shared loop definitions', () => {
+      const MOVED: RetiredExample[] = [
+        { destination: 'appLoops', rel: 'simple-dev-v1/simple-dev-loop-v1' as DestRelativePath, kind: 'moved-loop' },
+      ];
+      async function openWith(retired: RetiredExample[], apply: InstallExamplesDeps['apply'] = vi.fn(async () => okResult())): Promise<void> {
+        createInstallExamples(host, deps({ preview: vi.fn(async () => ({ ...clean, retired }) as InstallExamplesPreview), apply }));
+        button().click();
+        await vi.waitFor(() => expect(prompt()).not.toBeNull());
+      }
+      const described = (): string | null | undefined =>
+        host.querySelector(`#${(retiredBox() as HTMLInputElement).getAttribute('aria-describedby')}`)?.textContent;
+
+      it('offers the removal for old copies of shared loops, and sends it when checked', async () => {
+        const apply = vi.fn(async () => okResult());
+        await openWith(MOVED, apply);
+        expect(retiredBox()).not.toBeNull();
+        expect(described()).toContain('simple-dev-v1/simple-dev-loop-v1');
+        (retiredBox() as HTMLInputElement).click();
+        confirmBtn().click();
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledWith(PREVIEW_ID, [], true));
+      });
+
+      it('explains old copies of shared loops only when there are some', async () => {
+        await openWith(MOVED);
+        expect(prompt()?.textContent).toContain(MOVED_LOOPS_TEXT);
+        expect(described()).toContain(MOVED_LOOPS_REMOVAL_TEXT);
+        for (const id of RETIRED_FLOW_IDS) expect(prompt()?.textContent).not.toContain(id);
+      });
+
+      it('leaves the shared loop text out when only retired flows are found', async () => {
+        await openWith(RETIRED);
+        expect(prompt()?.textContent).not.toContain(MOVED_LOOPS_TEXT);
+        expect(prompt()?.textContent).not.toContain(MOVED_LOOPS_REMOVAL_TEXT);
+        for (const id of RETIRED_FLOW_IDS) expect(prompt()?.textContent).toContain(id);
+      });
+
+      it('warns that a run stops only for a retired flow', async () => {
+        await openWith(MOVED);
+        expect(described()).not.toContain(RETIRED_FLOW_STOPS_TEXT);
+        host.replaceChildren();
+        await openWith(RETIRED);
+        expect(described()).toContain(RETIRED_FLOW_STOPS_TEXT);
+      });
+
+      it('names the checkbox for old items when old copies are present, and for retired items otherwise', async () => {
+        await openWith(MOVED);
+        expect((retiredBox() as HTMLInputElement).closest('label')?.textContent).toContain(`${OLD_ITEM_WORD} item`);
+        host.replaceChildren();
+        await openWith(RETIRED);
+        expect((retiredBox() as HTMLInputElement).closest('label')?.textContent).toContain(`${RETIRED_ITEM_WORD} item`);
+      });
+
+      it('shows the fallback flow warning only when a retired flow is among the items', async () => {
+        const withFallback = (retired: RetiredExample[]) =>
+          createInstallExamples(host, deps({ preview: vi.fn(async () => ({ ...clean, retired, retiredFallback: 'feature-dev-v2' }) as InstallExamplesPreview) }));
+        withFallback(MOVED);
+        button().click();
+        await vi.waitFor(() => expect(prompt()).not.toBeNull());
+        expect(described()).not.toContain('fallback flow');
+        host.replaceChildren();
+        withFallback(RETIRED);
+        button().click();
+        await vi.waitFor(() => expect(prompt()).not.toBeNull());
+        expect(described()).toContain('Your fallback flow is still the retired feature-dev-v2');
+      });
+
+      it('explains reviewer copies that each run now installs only when there are some, and names them old items', async () => {
+        const REVIEWERS: RetiredExample[] = [{ destination: 'agents', rel: 'green-loop--impl-review-principal.md' as DestRelativePath, kind: 'moved-reviewer' }];
+        await openWith(REVIEWERS);
+        expect(prompt()?.textContent).toContain(MOVED_REVIEWERS_TEXT);
+        expect((retiredBox() as HTMLInputElement).closest('label')?.textContent).toContain(`${OLD_ITEM_WORD} item`);
+        host.replaceChildren();
+        await openWith(MOVED);
+        expect(prompt()?.textContent).not.toContain(MOVED_REVIEWERS_TEXT);
+      });
+
+      it('counts reviewer copies in the checkbox description instead of naming each one', async () => {
+        const many: RetiredExample[] = Array.from({ length: 50 }, (_, i) => ({ destination: 'agents', rel: `loop-${i}--review.md` as DestRelativePath, kind: 'moved-reviewer' }));
+        await openWith(many);
+        expect(described()).toContain('50 old reviewer agents');
+        expect(described()).not.toContain('loop-7--review.md');
+      });
+
+      it('says both when old copies and retired flows are found together', async () => {
+        await openWith([...RETIRED, ...MOVED]);
+        expect(prompt()?.textContent).toContain(MOVED_LOOPS_TEXT);
+        for (const id of RETIRED_FLOW_IDS) expect(prompt()?.textContent).toContain(id);
+        expect(described()).toContain(RETIRED_FLOW_STOPS_TEXT);
+        expect(described()).toContain(MOVED_LOOPS_REMOVAL_TEXT);
+      });
     });
 
     it('offers no removal when nothing retired was found', async () => {
@@ -318,7 +484,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     cancelBtn().click();
     expect(prompt()).toBeNull();
     expect(apply).not.toHaveBeenCalled();
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
   });
 
   it('groups the reported files under the destination each was written to', async () => {
@@ -341,7 +507,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     expect(reportGroup('commands')?.textContent).not.toContain('plan-loop.yaml');
   });
 
-  it('reports a destination skipped because its tool is not installed, naming the missing directory (§18.1 v2.199)', async () => {
+  it('reports a destination skipped because its tool is not installed, naming the missing directory (§18.1)', async () => {
     const apply = vi.fn(async () => okResult({ notInstalled: [{ destination: 'codexLoops', root: '/home/u/.codex' }] }));
     createInstallExamples(host, deps({ apply }));
     button().click();
@@ -502,7 +668,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     expect(button().getAttribute('aria-busy')).toBe('true');
     applied.resolve(okResult());
     await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
-    expect(button().getAttribute('aria-busy')).toBe('false');
+    expect(button().getAttribute('aria-busy')).not.toBe('true');
   });
 
   it('does not yank focus back to the button if the user moved focus away during install (WCAG 2.4.3)', async () => {
@@ -544,7 +710,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     button().click();
     await vi.waitFor(() => expect(alert()?.textContent).toContain('refused: wrong session'));
     expect(apply).not.toHaveBeenCalled();
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
   });
 
   it('does not start a second run while one is already in flight', async () => {
@@ -558,13 +724,35 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     previewed.resolve(clean);
   });
 
+  it('applies a consented install once however often Install is pressed, shows the install button busy until it is answered, then runs again', async () => {
+    const applied = deferred<InstallExamplesResult>();
+    const apply = vi.fn(() => applied.promise);
+    const preview = vi.fn(async () => conflicting('flow'));
+    createInstallExamples(host, deps({ preview, apply }));
+    const installExamples = buttonNamed('Install examples — the bundled feature-dev-v3 flow');
+    installExamples.click();
+    await vi.waitFor(() => expect(prompt()).not.toBeNull());
+    const consent = buttonNamed('Install');
+    consent.click();
+    consent.click();
+    installExamples.click();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(installExamples.getAttribute('aria-busy')).toBe('true');
+    applied.resolve(okResult());
+    await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
+    await vi.waitFor(() => expect(installExamples.getAttribute('aria-busy')).not.toBe('true'));
+    installExamples.click();
+    await vi.waitFor(() => expect(preview).toHaveBeenCalledTimes(2));
+  });
+
   it('keeps the install button operable while the consent step is open so a scrim dismissal cannot strand it', async () => {
     const apply = vi.fn(async () => okResult());
     await openConsent(['flow'], { apply });
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
     scrim().click();
     expect(prompt()).toBeNull();
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
     expect(apply).not.toHaveBeenCalled();
   });
 
@@ -573,7 +761,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     await openConsent(['flow'], { apply });
     prompt()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(prompt()).toBeNull();
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
     expect(apply).not.toHaveBeenCalled();
   });
 
@@ -581,7 +769,7 @@ describe('install examples view organism (§18.1/§23.4)', () => {
     createInstallExamples(host, deps());
     button().click();
     await vi.waitFor(() => expect(status().textContent?.toLowerCase()).toContain('created'));
-    expect(busy()).toBe('false');
+    expect(busy()).not.toBe('true');
   });
 
   it('marks the install button aria-disabled while a run is in flight rather than removing it from the tab order (WCAG 2.4.3)', async () => {

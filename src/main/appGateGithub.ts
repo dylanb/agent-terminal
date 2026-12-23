@@ -1,21 +1,29 @@
 import { readFile } from 'node:fs/promises';
+import { createGitHubPullRequestBodies } from './pullRequestBody';
 import { errMsg } from './errno';
+import { GH_ACTION, TICKET_RUN_EFFECTS } from './gateEffects';
 import type { AppLoopBootstrap } from './appLoopState';
+import type { RunPickup } from './trustedPickups';
+import { isAdoptedPickup } from '../shared/appBootstrap';
 import { runAppCommand } from './appCommand';
 import { createGitHubRepositorySource, type GitHubRepositoryIdentity } from './githubRepository';
 import { createRealPullRequestLookup, pickupMismatch, type PullRequest } from './pullRequestLookup';
+import { createRealPublishPrReviewPorts, publishPrReview, type PublishPrReviewRequest } from './publishPrReview';
 
 export interface AppGateSideEffectCtx {
   pr: number | null;
   ticket: number | null;
   bodyFile: string | null;
-  bootstrap: AppLoopBootstrap | null;
+  pickup: RunPickup | null;
 }
+
+/** §27.13 — `no-target` when the run has no PR or issue for the action to act on. */
+export type AppGateSideEffectResult = { outcome: 'done' } | { outcome: 'no-target'; reason: string };
 
 export type RunAppGateSideEffect = (
   action: string,
   ctx: AppGateSideEffectCtx,
-) => Promise<void>;
+) => Promise<AppGateSideEffectResult>;
 
 export type AppGatePullRequest = PullRequest;
 
@@ -28,19 +36,20 @@ export interface AppGateGitHubOperations {
     bodyFile: string,
     closingIssue: number | null,
   ): Promise<void>;
+  /** §27.13 `publish-pr-review`: publishes an adopting run's review into the PR it adopted, or throws having
+   *  written nothing. */
+  publishPullRequestReview(request: PublishPrReviewRequest): Promise<void>;
 }
 
-/** The `gh` gate actions that act on the pickup pull request, so the gate verifies the bootstrap's PR identity
- *  before each. */
+/** A PR write needs the pickup's identity, whether the run created the PR or adopted it. */
 export function actsOnPickupPullRequest(action: string): boolean {
-  return action === 'mark-ready' || action === 'publish-pr-body';
+  return action === GH_ACTION.markReady || action === GH_ACTION.publishPrBody || action === GH_ACTION.publishPrReview;
 }
 
 export function createAppGateGitHub(
   github: AppGateGitHubOperations,
 ): RunAppGateSideEffect {
-  const verifyBootstrap = async (ctx: AppGateSideEffectCtx): Promise<void> => {
-    const bootstrap = ctx.bootstrap;
+  const verifyBootstrap = async (ctx: AppGateSideEffectCtx, bootstrap: AppLoopBootstrap | null): Promise<void> => {
     if (bootstrap === null) return;
     if (ctx.pr !== bootstrap.pr || ctx.ticket !== bootstrap.issue) {
       throw new Error('bootstrap PR identity does not match the gate refs');
@@ -56,41 +65,46 @@ export function createAppGateGitHub(
     const mismatch = pickupMismatch(pullRequest, bootstrap);
     if (mismatch !== null) throw new Error(`bootstrap PR identity does not match GitHub: ${mismatch}`);
   };
-  const verifyIfPullRequestActing = async (action: string, ctx: AppGateSideEffectCtx): Promise<void> => {
-    if (actsOnPickupPullRequest(action)) await verifyBootstrap(ctx);
-  };
 
   return async (action, ctx) => {
+    if (ctx.pickup !== null && isAdoptedPickup(ctx.pickup) && TICKET_RUN_EFFECTS.has(action)) {
+      throw new Error(
+        `${action} acts on a ticket run's own PR and ticket, and this run adopted PR #${ctx.pickup.pr}; it wrote nothing — remove ${action} from this gate, or terminate the run`,
+      );
+    }
+    const bootstrap = ctx.pickup === null || isAdoptedPickup(ctx.pickup) ? null : ctx.pickup;
     switch (action) {
-      case 'mark-ready':
-        if (ctx.pr === null) throw new Error('no PR to mark ready');
-        await verifyIfPullRequestActing(action, ctx);
+      case GH_ACTION.markReady:
+        if (ctx.pr === null) return { outcome: 'no-target', reason: 'no PR to mark ready' };
+        if (actsOnPickupPullRequest(action)) await verifyBootstrap(ctx, bootstrap);
         await github.markPullRequestReady(ctx.pr);
-        return;
-      case 'update-issue-body':
+        return { outcome: 'done' };
+      case GH_ACTION.updateIssueBody:
         if (ctx.ticket === null) {
-          throw new Error('no issue to publish the body to');
+          return { outcome: 'no-target', reason: 'no issue to publish the body to' };
         }
         if (ctx.bodyFile === null) {
           throw new Error('no body artifact to publish');
         }
-        await verifyIfPullRequestActing(action, ctx);
         await github.updateIssueBody(ctx.ticket, ctx.bodyFile);
-        return;
-      case 'publish-pr-body':
+        return { outcome: 'done' };
+      case GH_ACTION.publishPrBody:
         if (ctx.pr === null) {
-          throw new Error('no PR to publish the body to');
+          return { outcome: 'no-target', reason: 'no PR to publish the body to' };
         }
         if (ctx.bodyFile === null) {
           throw new Error('no body artifact to publish');
         }
-        await verifyIfPullRequestActing(action, ctx);
+        if (actsOnPickupPullRequest(action)) await verifyBootstrap(ctx, bootstrap);
         await github.publishPullRequestBody(
           ctx.pr,
           ctx.bodyFile,
-          ctx.bootstrap?.issue ?? null,
+          bootstrap?.issue ?? null,
         );
-        return;
+        return { outcome: 'done' };
+      case GH_ACTION.publishPrReview:
+        await github.publishPullRequestReview({ pickup: ctx.pickup, pr: ctx.pr, report: ctx.bodyFile });
+        return { outcome: 'done' };
       default:
         throw new Error(`unknown approve side-effect action: ${action}`);
     }
@@ -102,6 +116,7 @@ export function createRealAppGateGitHub(
 ): RunAppGateSideEffect {
   const repositorySource = createGitHubRepositorySource(repoDir);
   const pullRequests = createRealPullRequestLookup(repoDir);
+  const bodies = createGitHubPullRequestBodies(repoDir);
   const repository = (): Promise<GitHubRepositoryIdentity> =>
     repositorySource.resolve();
   const github: AppGateGitHubOperations = {
@@ -151,7 +166,6 @@ export function createRealAppGateGitHub(
       bodyFile,
       closingIssue,
     ) => {
-      const identity = await repository();
       let body: string;
       try {
         body = await readFile(bodyFile, 'utf8');
@@ -161,39 +175,12 @@ export function createRealAppGateGitHub(
       if (body.trim().length === 0) {
         throw new Error('refused to publish an empty PR body artifact');
       }
-      if (closingIssue === null) {
-        await runAppCommand(
-          'gh',
-          [
-            'pr',
-            'edit',
-            String(pullRequest),
-            '--body-file',
-            '-',
-            '--repo',
-            identity.selector,
-          ],
-          repoDir,
-          body,
-        );
-        return;
-      }
-      const artifact = body.trimEnd();
-      const closingLine = `closes #${closingIssue}`;
-      await runAppCommand(
-        'gh',
-        [
-          'pr',
-          'edit',
-          String(pullRequest),
-          '--body-file',
-          '-',
-          '--repo',
-          identity.selector,
-        ],
-        repoDir,
-        `${artifact}\n\n${closingLine}\n`,
-      );
+      await bodies.replaceBody(pullRequest, closingIssue === null
+        ? body
+        : `${body.trimEnd()}\n\ncloses #${closingIssue}\n`);
+    },
+    publishPullRequestReview: async (request) => {
+      await publishPrReview(createRealPublishPrReviewPorts(repoDir), request);
     },
   };
   return createAppGateGitHub(github);

@@ -1,3 +1,5 @@
+import { createStepLibrary } from '../../src/main/stepLibrary';
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
@@ -72,7 +74,7 @@ const expectedState = (commit: string): PreparedState => ({
 /** The bound catalog entry's flow file in `workingFolder` and its `TEMPLATE_REF` todo template, as bytes; null
  *  when resolution bound no entry. */
 function installedFlow(workingFolder: string, appHome: string): { flow: string; template: string | null } | null {
-  const { binding } = createRunResolver(appHome)(workingFolder);
+  const { binding } = createRunResolver(appHome, resolveAppLoopDefTiers({ packaged: false, appPath: process.cwd() }, null))(workingFolder);
   if (binding?.source !== 'catalog') return null;
   const def = catalogEntryDefFile(workingFolder, binding.id);
   return { flow: readFileSync(def, 'utf8'), template: loadTodoTemplateFile(todoTemplatesDir(dirname(def)), TEMPLATE_REF) };
@@ -554,6 +556,11 @@ const recordedFlow = (runFolder: string | undefined): BenchRunRecord['flow'] | n
 
 const promptRevisionOf = (record: BenchRunRecord | { unparsable: string } | null): string | null => (record !== null && 'promptRevision' in record ? record.promptRevision : null);
 
+function v3Revision(text: string): string {
+  const names = ['dev-preparation', 'dev-plan-approve', 'dev-impl-approve', 'dev-finalize'];
+  return flowDefinitionRevision(text, new Map(names.map((name) => [name, readFileSync(join(process.cwd(), 'example', 'steps', name + '.yaml'), 'utf8')])));
+}
+
 describe('the run record', () => {
   it.each([
     { script: 'left span', ending: 'left span' },
@@ -573,12 +580,12 @@ describe('the run record', () => {
     const result = await runBench(runRequest(s, roots, {}, { github, launcher, clock }));
 
     const wf = launcher.launches[0]?.workingFolder ?? '';
-    const { load } = readUntrustedFlowDefinition(V3_FLOW_FILE);
+    const { load } = readUntrustedFlowDefinition(V3_FLOW_FILE, createStepLibrary([{ name: 'bundled', dir: join(process.cwd(), 'example', 'steps') }]));
     if (!load.ok) throw new Error('setup: feature-dev-v3 does not load');
     expect(result.runFolders.map(recordIn)).toEqual([
       {
         schema_version: BENCH_RUN_RECORD_SCHEMA,
-        flow: { id: 'feature-dev-v3', definitionRevision: flowDefinitionRevision(V3_FLOW) },
+        flow: { id: 'feature-dev-v3', definitionRevision: v3Revision(V3_FLOW) },
         promptRevision: promptRevision({ definition: load.definition, span: { first: 'red', last: 'refactor' }, appBundle: roots.bundle, userConfigRoot: roots.configDir, repoDir: wf }),
         fixture: s.fixture,
         span: { first: 'red', last: 'refactor' },
@@ -609,12 +616,28 @@ describe('the run record', () => {
 
     expect({ flows, distinctRevisions: new Set(Object.values(flows).map((f) => f?.definitionRevision)).size }).toEqual({
       flows: {
-        id: { id: 'feature-dev-v3', definitionRevision: flowDefinitionRevision(V3_FLOW) },
-        path: { id: 'feature-dev-v3', definitionRevision: flowDefinitionRevision(V3_FLOW) },
-        edited: { id: 'feature-dev-v3', definitionRevision: flowDefinitionRevision(EDITED_V3_FLOW) },
+        id: { id: 'feature-dev-v3', definitionRevision: v3Revision(V3_FLOW) },
+        path: { id: 'feature-dev-v3', definitionRevision: v3Revision(V3_FLOW) },
+        edited: { id: 'feature-dev-v3', definitionRevision: v3Revision(EDITED_V3_FLOW) },
       },
       distinctRevisions: 2,
     });
+  });
+
+  it('freezes referenced steps in each worktree and includes their bytes in the flow revision', async () => {
+    fresh();
+    const s = await capturedSetup(b, roots);
+    const rel = join('.agent-terminal', 'steps', 'dev-plan-approve.yaml');
+    const original = readFileSync(join(s.repo, rel), 'utf8');
+    const launcher = createFakeLauncher({ scripts: [{}, {}] });
+    const clock = createFakeBenchClock(['before', 'after']);
+    const run = () => runBench(runRequest(s, roots, {}, { launcher, clock }));
+    const before = await run();
+    const edited = original + '# changed step definition\n';
+    writeFileSync(join(s.repo, rel), edited);
+    const after = await run();
+    expect(launcher.launches.map(({ workingFolder }) => readFileSync(join(workingFolder, rel), 'utf8'))).toEqual([original, edited]);
+    expect(recordedFlow(before.runFolders[0])?.definitionRevision).not.toBe(recordedFlow(after.runFolders[0])?.definitionRevision);
   });
 
   it('gives two commands from one fixture equal prompt revisions with no edit between them and different ones after a charter edit, the flow-definition revision equal throughout', async () => {
@@ -702,7 +725,7 @@ describe('the run record', () => {
     const result = await runBench(runRequest(s, roots, {}, { launcher }));
 
     const wf = launcher.launches[0]?.workingFolder ?? '';
-    const { load } = readUntrustedFlowDefinition(V3_FLOW_FILE);
+    const { load } = readUntrustedFlowDefinition(V3_FLOW_FILE, createStepLibrary([{ name: 'bundled', dir: join(process.cwd(), 'example', 'steps') }]));
     if (!load.ok) throw new Error('setup: feature-dev-v3 does not load');
     const revisionIn = (repoDir: string): string =>
       promptRevision({ definition: load.definition, span: { first: 'red', last: 'refactor' }, appBundle: roots.bundle, userConfigRoot: roots.configDir, repoDir });

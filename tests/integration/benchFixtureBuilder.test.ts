@@ -1,3 +1,4 @@
+import { createStepLibrary } from '../../src/main/stepLibrary';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -49,7 +50,7 @@ describe('the bench fixture builder', () => {
     const { dir } = b.makeRepository('bench-flow');
     b.seedFlow(dir, 'feature-dev-v3', V3_FLOW);
     expect(readActiveFlow(dir)).toEqual({ kind: 'value', id: 'feature-dev-v3' });
-    const load = loadUntrustedFlowDefinition(catalogEntryDefFile(dir, 'feature-dev-v3'));
+    const load = loadUntrustedFlowDefinition(catalogEntryDefFile(dir, 'feature-dev-v3'), createStepLibrary([{ name: 'bundled', dir: join(process.cwd(), 'example', 'steps') }]));
     expect(load.ok && load.definition.name).toBe('feature-dev-v3');
   });
 

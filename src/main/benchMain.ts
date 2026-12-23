@@ -1,3 +1,5 @@
+import { resolveAppLoopDefTiers } from './appLoopDefTiers';
+import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { runAppCommand } from './appCommand';
@@ -83,7 +85,7 @@ function parseSpan(value: string): BenchSpan {
 
 /** The top level of the repository `dir` is in, as a real path: the folder the app keys a repository on. */
 async function repositoryRoot(dir: string): Promise<string> {
-  return realpathSync(await runAppCommand('git', ['rev-parse', '--show-toplevel'], dir).then((out) => out.trim()));
+  return realpathSync(await runAppCommand('git', [...coreExecHardeningArgs(freshDisabledHooksDir()), 'rev-parse', '--show-toplevel'], dir).then((out) => out.trim()));
 }
 
 /** Writes `text` where the operator reads it, as soon as it is known. */
@@ -117,6 +119,7 @@ async function benchCaptureCommand(args: string[], env: NodeJS.ProcessEnv, invok
     workingFolder: path.resolve(invoking, workingFolder),
     fixtureDir: fixture,
     appHome: resolveAppHome(env, env.HOME ?? ''),
+    tiers: resolveAppLoopDefTiers(deps.appBundle, userConfigRootFrom(env, env.HOME ?? '')),
     github: deps.github,
   });
   if (!result.ok) return { exitCode: 1, output: `bench capture refused (${result.code}): ${CAPTURE_REFUSALS[result.code]}\n` };

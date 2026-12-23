@@ -1,3 +1,4 @@
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -96,7 +97,7 @@ describe('a GREEN turn in a run prepared from a fixture captured after RED', () 
     const r = redApprovedRepo();
     recordBaselineCommit(r.repo, 'main', r[baseline]);
     const fixture = join(b.outsideDir('bench-baseline-fx'), 'fx');
-    const captured = await captureFixture({ workingFolder: r.repo, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
+    const captured = await captureFixture({ tiers: resolveAppLoopDefTiers(roots.bundle, roots.configDir), workingFolder: r.repo, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
     if (!captured.ok) throw new Error(`setup: capture refused (${captured.code})`);
     const launcher = createFakeLauncher();
     await runBench(runRequest({ repo: r.repo, fixture }, roots, { span: { first: 'green', last: 'green' } }, { launcher }));

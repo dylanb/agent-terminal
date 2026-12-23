@@ -3,7 +3,7 @@
 
 import { readFileSync } from 'node:fs';
 import { atomicWriteFileSync } from './atomicFile';
-import { DEFAULT_UI_SETTINGS, type KeymapProfileSetting, type TabId, type Theme, type UiSettings } from '../shared/ipc';
+import { DEFAULT_UI_SETTINGS, isTheme, type KeymapProfileSetting, type TabId, type Theme, type UiSettings } from '../shared/ipc';
 import { KEY_ACTION_IDS, type Chord, type KeyActionId } from '../shared/keymap';
 import { isRecord } from './yamlRecord';
 
@@ -43,11 +43,15 @@ function coerceTab(raw: unknown, fallback: TabId): TabId {
 }
 
 function coerceTheme(raw: unknown, fallback: Theme): Theme {
-  return raw === 'light' || raw === 'dark' ? raw : fallback;
+  return isTheme(raw) ? raw : fallback;
 }
 
 function coerceKeymapProfile(raw: unknown, fallback: KeymapProfileSetting): KeymapProfileSetting {
   return raw === 'auto' || raw === 'mac' || raw === 'pc' ? raw : fallback;
+}
+
+function coerceBoolean(raw: unknown, fallback: boolean): boolean {
+  return typeof raw === 'boolean' ? raw : fallback;
 }
 
 function coerceChord(raw: unknown): Chord | null {
@@ -83,6 +87,7 @@ function coerce(raw: unknown, base: UiSettings): UiSettings {
     theme: coerceTheme(r.theme, base.theme),
     artifactTreeWidth: coerceWidth(r.artifactTreeWidth, base.artifactTreeWidth),
     keymapProfile: coerceKeymapProfile(r.keymapProfile, base.keymapProfile),
+    showTokenCounts: coerceBoolean(r.showTokenCounts, base.showTokenCounts),
   };
   const fs = coerceFsWidth(r.artifactFullscreenTreeWidth, base.artifactFullscreenTreeWidth);
   if (fs !== undefined) out.artifactFullscreenTreeWidth = fs; // omit when unset so it never persists as null

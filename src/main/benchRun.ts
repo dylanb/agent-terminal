@@ -114,7 +114,7 @@ export async function runBench(request: BenchRunRequest): Promise<BenchRunResult
     }
     if (!prepared.ok) return { ok: false, code: prepared.code, runFolders, reason: prepared.reason };
     const { launch } = prepared;
-    const definitionRevision = flowDefinitionRevision(accepted.flowText);
+    const definitionRevision = flowDefinitionRevision(accepted.flowText, accepted.stepFiles);
     const prompt = promptRevision({ definition: accepted.definition, span: request.span, appBundle: request.deps.appBundle, userConfigRoot: request.userConfigRoot, repoDir: launch.workingFolder });
     const startedAt = clock.now();
     const app = await launcher.open(launch);

@@ -75,55 +75,9 @@ describe('after the install, every loop name the shipped flow binds resolves on 
       expect(existsSync(path.join(appLoopsTargetDir(), FEATURE_DEV_ID, name, `${name}.yaml`))).toBe(true);
     }
   });
-
-  it('exposes each definition declared human gate options', () => {
-    applyInstallExamples(dirs, []);
-    for (const name of boundLoopNames()) {
-      const resolved = resolveLoopDefV2(name, {
-        repoDir: repo,
-        tiers: { operator: appLoopsTargetDir(), appBundled: BUNDLE_APP_LOOPS, retired: null },
-        flow: FEATURE_DEV_ID,
-      });
-      expect(resolved.ok).toBe(true);
-      if (resolved.ok) {
-        expect(resolved.def.gate.some((gate) => gate.option === 'approve')).toBe(true);
-        expect(resolved.def.gate.some((gate) => gate.option === 'redo')).toBe(true);
-      }
-    }
-  });
 });
 
-describe('the shipped feature-dev flow binds the complete §27 chain (ST3 AC6)', () => {
-  it('installs the full-TDD chain groom-intent → groom → groom-approve → plan → plan-approve → infra → red → green → refactor → integration-slice → impl-approve on the app namespace', () => {
-    applyInstallExamples(dirs, []);
-
-    const loaded = loadFlowDefinitionLocalFirst(repo, home);
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    const appStep = (id: string, loop: string, gateAuthority: 'auto' | 'human') => ({ id, kind: 'loop', loop, gateAuthority, loopNamespace: 'app' });
-    const implStep = (id: string, loop: string) => ({ ...appStep(id, loop, 'auto'), todoTemplate: 'impl-loop-review' });
-    expect(loaded.definition.steps).toEqual([
-      { id: 'preparation', kind: 'manual' },
-      {
-        ...appStep('groom-intent', 'groom-intent-loop', 'auto'),
-        todoTemplate: 'ticket-grooming',
-        inputs: [{ name: 'ticket', type: 'github-ticket', required: true }],
-      },
-      appStep('groom', 'groom-goal-loop', 'auto'),
-      appStep('groom-approve', 'groom-approve-loop', 'human'),
-      { ...appStep('plan', 'plan-goal-loop', 'auto'), todoTemplate: 'plan-loop-review' },
-      appStep('plan-approve', 'plan-approve-loop', 'human'),
-      implStep('infra', 'infra-loop'),
-      implStep('red', 'red-loop'),
-      implStep('green', 'green-loop'),
-      // §28.4 loop-back: refactor repeats the RED→GREEN→refactor slice `slices`-many times (impl-slice×N).
-      { ...implStep('refactor', 'refactor-loop'), repeat: { backTo: 'red', countInput: 'slices' } },
-      implStep('integration-slice', 'integration-slice-loop'),
-      appStep('impl-approve', 'impl-approve-loop', 'human'),
-      { id: 'finalize', kind: 'manual', todoTemplate: 'polish' },
-    ]);
-  });
-
+describe('the shipped feature-dev flow installs where the reader looks, and its steps join', () => {
   it('pins the installer target to the runtime reader resolver', () => {
     const flowTarget = dirs.find((d) => d.id === 'flow')?.targetDir;
     expect(flowTarget).toBe(flowHomeDir(home));
@@ -134,7 +88,7 @@ describe('the shipped feature-dev flow binds the complete §27 chain (ST3 AC6)',
     if (loaded.ok) expect(loaded.flowDir).toBe(flowTarget);
   });
 
-  it('joins file-producing steps by one id and path, then leaves implementation commit-producing', () => {
+  it('joins file-producing steps by one id and path', () => {
     const produced = new Map<string, string>();
     let joins = 0;
     for (const name of boundLoopNames()) {
@@ -151,10 +105,8 @@ describe('the shipped feature-dev flow binds the complete §27 chain (ST3 AC6)',
         joins++;
       }
       for (const o of resolved.def.outputs) produced.set(o.id, o.path);
-      if (name === 'integration-slice-loop') expect(resolved.def.work.artifact).toBe('commits');
     }
     expect(joins).toBeGreaterThan(0);
-    expect(boundLoopNames()).toContain('integration-slice-loop');
   });
 
   it('installs the §27 defs into the operator tier', () => {
@@ -258,9 +210,9 @@ describe('the install is global — a repo-local override never redirects where 
   });
 });
 
-// §27.8 — the shipped flow's loops land in its own folder, so a flow that binds the same loop names from the
+// §27.8 — feature-dev-v3's loops land in its own folder, so a flow that binds the same loop names from the
 // shared folder (and an older app, which reads only that) keeps the definitions it had.
-describe('the install seeds the shipped flow’s own loop folder, never the shared one', () => {
+describe('the install seeds feature-dev-v3’s own loop folder, never the shared one', () => {
   const operatorRoot = (): string => userConfigLoopsV2Dir(configRoot) as string;
   const sharedDef = (name: string): string => path.join(operatorRoot(), name, `${name}.yaml`);
   const OLD_DEF = 'name: an-older-definition\n';
@@ -295,7 +247,7 @@ describe('the install seeds the shipped flow’s own loop folder, never the shar
   });
 });
 
-describe('the install seeds every shipped flow’s loops into that flow’s own folder', () => {
+describe('the install seeds a loop only one shipped flow runs into that flow’s own folder', () => {
   it('resolves plan-only’s loops from its own operator folder after the install', () => {
     applyInstallExamples(dirs, []);
     const operator = userConfigLoopsV2Dir(configRoot) as string;

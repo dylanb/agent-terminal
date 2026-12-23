@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writePhaseResult } from '../helpers/phaseResults';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +33,9 @@ import { completionMarker } from '../../src/main/appWorkTurn';
 import { exampleRoundReport } from '../../src/shared/roundReport';
 import { roundReportWithDisposition, roundReportWithStatuses } from '../helpers/roundReports';
 import type { LoopDefV2 } from '../../src/main/loopDefV2';
+import { createFlowMachine, type FlowStepDef } from '../../src/main/flow';
+import { readStepDecision } from '../../src/main/stepDecision';
+import { exampleDecisionFile } from '../../src/shared/flowBranch';
 import type { FlowStateView } from '../../src/shared/ipc';
 import {
   CONSOLIDATE_KEY,
@@ -48,6 +51,7 @@ import {
   flushRedGate,
 } from '../helpers/appLoopEngineHarness';
 import { verdictOutput } from '../helpers/consolidatorOutputs';
+import { linkDecisionFile, resolveDecidingLoop } from '../helpers/linkedDecisionLoop';
 
 // §27.3/§27.12 — the §27 work-turn engine, driven at its observable boundary with REAL fs (the run-state
 // file, the completion artifact) and its domain ports as controllable fakes (hostedAgent injectability, the
@@ -158,6 +162,30 @@ describe('§28.4.2 — the back-to-RED slice brief reaches the TDD phase turns',
     expect(h.injected[h.injected.length - 1]).not.toContain(BRIEF.text);
   });
 
+  it('the loop at the step back-to-red returns to sees the brief even when it is not a TDD phase', () => {
+    h.defResult = resolved(commitDef());
+    const engine = makeEngine();
+    h.sliceBriefResult = BRIEF;
+    h.reopenStepResult = STEP;
+    engine.enter(h.repo, 'dev-loop', STEP, 'chain-advance');
+    engine.onInjectable();
+    const workPrompt = h.injected[h.injected.length - 1];
+    expect(workPrompt).toContain(BRIEF.text);
+    // It does the whole redo, so it is told the work came back to its step, not that it is one phase of a slice.
+    expect(workPrompt).toContain(`back to the ${STEP} step from the ${BRIEF.fromStep} gate`);
+    expect(workPrompt).not.toMatch(/impl-slice 1/i);
+  });
+
+  it('a loop that is neither a TDD phase nor at the return step never sees the brief', () => {
+    h.defResult = resolved(commitDef());
+    const engine = makeEngine();
+    h.sliceBriefResult = BRIEF;
+    h.reopenStepResult = 'some-earlier-step';
+    engine.enter(h.repo, 'integration-loop', STEP, 'chain-advance');
+    engine.onInjectable();
+    expect(h.injected[h.injected.length - 1]).not.toContain(BRIEF.text);
+  });
+
   it('no brief, no redo block', () => {
     h.defResult = resolved(redDef());
     const engine = makeEngine();
@@ -205,11 +233,53 @@ describe('§28.4 D2 — a RED phase entry clears the prior baseline (#123)', () 
 
 describe('§27.4 — a review round runs only when every reviewer is installed carrying this run\'s charter', () => {
   const MISSING = 'review-plan-security';
-  const problemFor = (missing: () => boolean) => (reviewer: { loop: string; persona: string }): string | null =>
-    missing() && reviewer.persona === MISSING ? `no sub-agent ${reviewer.loop}--${reviewer.persona} is installed` : null;
+  const problemFor = (missing: () => boolean) => (_repoDir: string, reviewers: readonly { loop: string; persona: string }[]): string[] =>
+    reviewers.filter((r) => missing() && r.persona === MISSING).map((r) => `no sub-agent ${r.loop}--${r.persona} is installed`);
+
+  it('still installs the reviewers when no agent is at the prompt, so the agent started next loads them', () => {
+    const installed = join(h.repo, 'installed-reviewers');
+    let agentAtPrompt = true;
+    const engine = makeEngine(undefined, undefined, undefined, {
+      hostedAgent: () => (agentAtPrompt ? 'idle' : 'absent'),
+      unrunnableReviewers: (repoDir: string) => {
+        writeFileSync(join(repoDir, 'installed-reviewers'), '');
+        return [];
+      },
+    });
+    enterAndInjectWork(engine);
+    agentAtPrompt = false;
+    writeArtifact(true);
+    engine.onDoneSignal();
+    engine.onInjectable();
+    engine.onInjectable();
+    expect(existsSync(installed)).toBe(true);
+    engine.onAgentWaitElapsed();
+    expect(engine.liveErrorFor(h.repo)?.reason).toBe('no hosted agent at the prompt');
+  });
+
+  it('refuses a turn without reviewers while the flow reports a reviewer that cannot be installed', () => {
+    const engine = makeEngine(undefined, undefined, undefined, {
+      ensureReviewerInstallation: () => ['cannot install review-later of a later step'],
+    });
+    enterAndInjectWork(engine);
+    expect(h.injected.some((p) => p.includes('Produce the plan.'))).toBe(false);
+    expect(engine.liveErrorFor(h.repo)?.reason).toContain('cannot install review-later of a later step');
+  });
+
+  it('checks the reviewers in the run folder the review round runs in', () => {
+    const engine = makeEngine(undefined, undefined, undefined, {
+      unrunnableReviewers: (repoDir: string) => [`no sub-agent is installed in ${repoDir}`],
+    });
+    enterAndInjectWork(engine);
+    writeArtifact(true);
+    engine.onDoneSignal();
+    engine.onInjectable();
+    engine.onInjectable();
+    expect(engine.liveErrorFor(h.repo)?.reason).toContain(`no sub-agent is installed in ${h.repo}`);
+  });
 
   it('refuses the review round before injecting it, naming the reviewer, while the work turn ran as usual', () => {
-    const engine = makeEngine(undefined, undefined, undefined, { reviewerAgentProblem: problemFor(() => true) });
+    const engine = makeEngine(undefined, undefined, undefined, { unrunnableReviewers: problemFor(() => true) });
     enterAndInjectWork(engine);
     expect(h.injected.some((p) => p.includes('Produce the plan.'))).toBe(true);
     writeArtifact(true);
@@ -226,7 +296,7 @@ describe('§27.4 — a review round runs only when every reviewer is installed c
 
   it('Retry stays refused while a reviewer is still missing, and runs the round once it is installed', () => {
     let missing = true;
-    const engine = makeEngine(undefined, undefined, undefined, { reviewerAgentProblem: problemFor(() => missing) });
+    const engine = makeEngine(undefined, undefined, undefined, { unrunnableReviewers: problemFor(() => missing) });
     enterAndInjectWork(engine);
     writeArtifact(true);
     engine.onDoneSignal();
@@ -302,6 +372,21 @@ describe('§27.10 — every turn after pickup runs on the branch pickup created'
     expect(reason).toContain('fatal: not a git repository');
     expect(reason).toContain(PICKUP_BRANCH);
     expect(reason).not.toContain('detached');
+  });
+
+  it("an adopting run whose branch probe fails is held naming its fix branch, PR and primary ticket with its repository (#304 AC 5)", () => {
+    const fixBranch = 'agent-terminal/review-pr-41-1700000000000';
+    const engine = makeEngine(undefined, undefined, null, {
+      pickupBranch: () => ({ kind: 'fix-branch', branch: fixBranch, pr: 41, primary: { repo: 'contributor/fork', number: 177 } }),
+      currentBranch: () => ({ ok: false, detail: 'fatal: not a git repository' }),
+    });
+    enterAndInjectWork(engine);
+    expect(h.injected.some((p) => p.includes('Produce the plan.'))).toBe(false);
+    const reason = engine.liveErrorFor(h.repo)?.reason ?? '';
+    expect.soft(reason).toContain('fatal: not a git repository');
+    expect.soft(reason).toContain(fixBranch);
+    expect.soft(reason).toMatch(/#41(\D|$)/);
+    expect.soft(reason).toContain('contributor/fork#177');
   });
 
   it('an unreadable pickup record refuses the turn with its read error instead of lifting the guard', () => {
@@ -380,7 +465,220 @@ describe('§27 engine — entry, boundary, and the work injection (AC1, AC9)', (
     engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance');
     engine.onInjectable(); // boundary drained + idle-confirm → the work prompt injects
     expect(h.injected[1]).toContain('#133');
-    expect(h.injected[1].toLowerCase()).toContain('do not infer');
+  });
+
+  describe('a deciding step is told where its decision goes', () => {
+    const VERDICT_REL = '.agent-terminal/loop/artifacts/verdict.json';
+    const decidingDef = (): LoopDefV2 => {
+      const base = h.fileDef();
+      const verdict = binding('verdict', join(h.repo, '.agent-terminal', 'loop', 'artifacts', 'verdict.json'));
+      return { ...base, outputs: [...base.outputs, verdict], decision: { output: 'verdict', path: verdict.path, rel: verdict.rel } };
+    };
+
+    it('the work prompt of a deciding step names its decision output', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance');
+      engine.onInjectable();
+      expect(h.injected[1]).toContain(VERDICT_REL);
+      expect(h.injected[1]).toContain('check-artifact decision');
+      expect(h.injected[1]).toContain('a,b');
+    });
+
+    it('a step whose flow declares no decides gets no decision check', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = null;
+      engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance');
+      engine.onInjectable();
+      expect(h.injected[1]).not.toContain(VERDICT_REL);
+      expect(h.injected[1]).not.toContain('check-artifact decision');
+    });
+
+    it('a deciding turn resumed after a relaunch names its decision output again', () => {
+      h.defResult = h.resolved(decidingDef());
+      writeAppLoopState(h.repo, { loop: 'plan-loop', step: STEP, turnKey: TURN_KEY, status: 'error', errorReason: 'stalled' }, FIXED);
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      engine.resume(h.repo);
+      engine.routeOut(h.repo, STEP, TURN_KEY, 'retry');
+      engine.onInjectable();
+      engine.onInjectable();
+      const prompt = h.injected.find((p) => p.includes('Produce the plan.'));
+      expect(prompt).toContain(VERDICT_REL);
+      expect(prompt).toContain('check-artifact decision');
+    });
+
+    const reachGate = (engine: ReturnType<typeof makeEngine>): void => {
+      driveToConsolidateInjected(engine);
+      completeConsolidate(engine, 1, verdictOutput('clean'));
+    };
+
+    it("a deciding step's review-and-fix round names its decision output", () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      reachGate(engine);
+      engine.requestChanges(h.repo, STEP, CONSOLIDATE_KEY, 'The verdict should be b.');
+      engine.onInjectable();
+      engine.onInjectable();
+      const prompt = h.injected[h.injected.length - 1];
+      expect(prompt).toContain('The verdict should be b.');
+      expect(prompt).toContain(VERDICT_REL);
+      expect(prompt).toContain('check-artifact decision');
+      expect(prompt).toContain('a,b');
+    });
+
+    it('a review-and-fix round of a step whose flow declares no decides gets no decision check', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = null;
+      reachGate(engine);
+      engine.requestChanges(h.repo, STEP, CONSOLIDATE_KEY, 'The verdict should be b.');
+      engine.onInjectable();
+      engine.onInjectable();
+      const prompt = h.injected[h.injected.length - 1];
+      expect(prompt).toContain('The verdict should be b.');
+      expect(prompt).not.toContain(VERDICT_REL);
+      expect(prompt).not.toContain('check-artifact decision');
+    });
+
+    const decisionFile = (): string => join(h.repo, VERDICT_REL);
+    const leaveDecision = (value: string): void => {
+      mkdirSync(dirname(decisionFile()), { recursive: true });
+      writeFileSync(decisionFile(), exampleDecisionFile(value));
+    };
+
+    it('entering a deciding step removes the decision an earlier run left', () => {
+      h.defResult = h.resolved(decidingDef());
+      leaveDecision('b');
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      expect(engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance')).toBe('entered');
+      expect(existsSync(decisionFile())).toBe(false);
+    });
+
+    it('entering a deciding step whose decision output is a link removes the link, keeps its target, and names the declared file', () => {
+      const tierRoot = mkdtempSync(join(tmpdir(), 'linked-decision-tier-'));
+      try {
+        const linked = linkDecisionFile(h.repo, 'b');
+        const r = resolveDecidingLoop(tierRoot, h.repo);
+        if (!r.ok) throw new Error(r.reason);
+        h.defResult = r;
+        const engine = makeEngine();
+        h.stepDecidesResult = ['a', 'b'];
+        expect(engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance')).toBe('entered');
+        expect(() => lstatSync(linked.link)).toThrow(/ENOENT/);
+        expect(readFileSync(linked.target, 'utf8')).toBe(linked.targetText);
+        engine.onInjectable();
+        const prompt = h.injected.find((p) => p.includes('Produce the plan.'));
+        expect(prompt).toContain(VERDICT_REL);
+        expect(prompt).not.toContain('saved.json');
+      } finally {
+        rmSync(tierRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('entering a step whose flow declares no decides leaves the file alone', () => {
+      h.defResult = h.resolved(decidingDef());
+      leaveDecision('b');
+      const engine = makeEngine();
+      h.stepDecidesResult = null;
+      expect(engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance')).toBe('entered');
+      expect(readFileSync(decisionFile(), 'utf8')).toBe(exampleDecisionFile('b'));
+    });
+
+    it('a redo of a deciding step removes the decision its last run wrote', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      reachGate(engine);
+      leaveDecision('b');
+      expect(engine.redo(h.repo, STEP, CONSOLIDATE_KEY, 'Decide again.')).toBe(true);
+      expect(existsSync(decisionFile())).toBe(false);
+    });
+
+    it('a redo of a step whose flow declares no decides leaves the file alone', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = null;
+      reachGate(engine);
+      leaveDecision('b');
+      expect(engine.redo(h.repo, STEP, CONSOLIDATE_KEY, 'Decide again.')).toBe(true);
+      expect(readFileSync(decisionFile(), 'utf8')).toBe(exampleDecisionFile('b'));
+    });
+
+    const plantDirectoryAtDecision = (): void => {
+      mkdirSync(join(decisionFile(), 'stuck'), { recursive: true });
+    };
+
+    it('entering a deciding step whose decision cannot be cleared still starts the work turn and records the failed clear', () => {
+      h.defResult = h.resolved(decidingDef());
+      plantDirectoryAtDecision();
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      expect(engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance')).toBe('entered');
+      engine.onInjectable();
+      expect(h.injected.some((p) => p.includes('Produce the plan.'))).toBe(true);
+      expect(h.audit).toHaveBeenCalledWith(h.repo, expect.stringContaining('clear-decision failed'), 1);
+    });
+
+    it('a redo of a deciding step whose decision cannot be cleared still starts the work turn and records the failed clear', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      reachGate(engine);
+      plantDirectoryAtDecision();
+      const before = h.injected.length;
+      expect(engine.redo(h.repo, STEP, CONSOLIDATE_KEY, 'Decide again.')).toBe(true);
+      engine.onInjectable();
+      engine.onInjectable();
+      expect(h.injected.slice(before).some((p) => p.includes('Decide again.'))).toBe(true);
+      expect(h.audit).toHaveBeenCalledWith(h.repo, expect.stringContaining('clear-decision failed'), 1);
+    });
+
+    it('a deciding turn resumed after a relaunch and retried keeps its decision file', () => {
+      h.defResult = h.resolved(decidingDef());
+      leaveDecision('b');
+      writeAppLoopState(h.repo, { loop: 'plan-loop', step: STEP, turnKey: TURN_KEY, status: 'error', errorReason: 'stalled' }, FIXED);
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      engine.resume(h.repo);
+      engine.routeOut(h.repo, STEP, TURN_KEY, 'retry');
+      engine.onInjectable();
+      engine.onInjectable();
+      expect(readFileSync(decisionFile(), 'utf8')).toBe(exampleDecisionFile('b'));
+    });
+
+    it('a bootstrap rollback onto a deciding step keeps its decision, and the run advances on it', () => {
+      h.defResult = h.resolved(decidingDef());
+      const engine = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      const steps: FlowStepDef[] = [
+        { id: STEP, kind: 'loop', loop: 'plan-loop', decides: ['a', 'b'] },
+        { id: 'build', kind: 'loop', loop: 'build-loop', bootstrap: 'pickup', when: { step: STEP, value: 'b' } },
+      ];
+      const flow = createFlowMachine({ ok: true, definition: { name: 'f', steps }, flowDir: join(h.repo, '.agent-terminal') }, undefined, (step) => {
+        if (step.id === STEP) engine.enter(h.repo, 'plan-loop', STEP, 'chain-advance');
+      });
+      flow.start();
+      engine.onInjectable();
+      driveFromWorkToGate(engine);
+      leaveDecision('b');
+      const read = readStepDecision(steps, STEP, decidingDef());
+      expect(read).toMatchObject({ kind: 'ok', decision: { value: 'b' } });
+      if (read.kind === 'ok') flow.recordDecision(STEP, read.decision);
+      expect(flow.advance().stepName).toBe('build');
+
+      expect(flow.revertStep('build').stepName).toBe(STEP);
+      const relaunched = makeEngine();
+      h.stepDecidesResult = ['a', 'b'];
+      relaunched.resume(h.repo);
+
+      expect(readStepDecision(steps, STEP, decidingDef())).toMatchObject({ kind: 'ok', decision: { value: 'b' } });
+      expect(flow.advance().stepName).toBe('build');
+    });
   });
 
   it('emits no ticket line in the work prompt when the flow resolved no ticket', () => {
@@ -447,12 +745,12 @@ describe('§27 engine — entry, boundary, and the work injection (AC1, AC9)', (
   });
 });
 
-// §B.20a / §B.5 item 6 (AC10) — a step whose bound def declares a `pickup:` block has its skill injected by
+// AC10 — a step whose bound def declares a `pickup:` block has its skill injected by
 // the COORDINATOR after work entry is accepted, so `enter` must ACCEPT the turn WITHOUT REQUESTING it: it
 // answers 'entered' having deferred `start`'s `requestTurn` to a caller-supplied trigger the coordinator fires
 // from the injection's completion. The accepted-but-not-yet-requested turn OCCUPIES the runner (a second entry
 // in the gap is refused), and the deferral is abandonable so the coordinator's deadline-lapse revert frees it.
-describe('§27 engine — deferred work-turn request (§B.20a / §B.5 item 6)', () => {
+describe('§27 engine — deferred work-turn request', () => {
   it('deferRequest accepts the turn WITHOUT requesting it — nothing injected, runner occupied, second entry busy', () => {
     const engine = makeEngine();
     h.hosted = 'idle'; // an idle instance would inject the boundary synchronously on the initial arm — the deferral must not
@@ -708,6 +1006,28 @@ describe('§27 engine — stall (AC6)', () => {
     expect(state?.turnKey).not.toBe(TURN_KEY); // advanced to the review round
     expect(engine.liveErrorFor(h.repo)).toBeNull();
     expect(h.audit).toHaveBeenCalledWith(h.repo, expect.stringContaining('resumed after a stall'), 0);
+  });
+
+  it('a stall after injection tells the gate it is resumable, naming the done-file the turn was told to write', () => {
+    const loopRunEvent = vi.fn();
+    const engine = makeEngine(undefined, undefined, undefined, { loopRunEvent });
+    enterAndInjectWork(engine);
+    engine.onStall();
+    const event = loopRunEvent.mock.calls.at(-1)?.[3] as { resumableStall?: { doneRelPath: string } } | undefined;
+    const doneRelPath = event?.resumableStall?.doneRelPath;
+    expect(doneRelPath).toEqual(expect.any(String));
+    expect(h.injected.join('\n')).toContain(doneRelPath);
+  });
+
+  it('a turn error that is not a stall reaches the gate as a plain error', () => {
+    const loopRunEvent = vi.fn();
+    const engine = makeEngine(undefined, undefined, undefined, { loopRunEvent });
+    enterAndInjectWork(engine);
+    engine.onDoneSignal();
+    engine.onInjectable();
+    engine.onDoneSignal();
+    expect(readAppLoopState(h.repo)?.status).toBe('error');
+    expect(loopRunEvent).toHaveBeenLastCalledWith(h.repo, STEP, TURN_KEY, 'error');
   });
 
   it('a done file after the operator accepted a stalled turn does not advance it a second time', () => {
@@ -1397,7 +1717,6 @@ describe('§27 engine — the review-and-fix turn (AC3, AC4, AC5, AC7)', () => {
     expect(retry).not.toBe(firstPrompt);
     expect(retry).toContain(`no record for ${ROSTER[1]}`);
     expect(retry).toContain(roundReportRel(1));
-    expect(retry.toLowerCase()).toContain('do not re-run the reviewers');
     expect(retry).not.toContain('Spawn each reviewer');
     expect(retry).toContain(`check-artifact report ${roundReportRel(1)}`);
     expect(retry).toContain(REVIEW_KEY);
@@ -2682,7 +3001,7 @@ describe('§28.5.3 — the GREEN completion gate (Option C + non-blocking frozen
     expect(reviewChained()).toBe(false);
   });
 
-  // §28.5.5 (v2.202) — the raw run is evidence the result is required to keep beside it.
+  // §28.5.5 — the raw run is evidence the result is required to keep beside it.
   it('IT-GREEN-3d: passed and built but with no captured run, or an empty one, does NOT complete, naming the run file', async () => {
     for (const captured of [null, '  \n']) {
       const engine = makeEngine(undefined, greenFake());

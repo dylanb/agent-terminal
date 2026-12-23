@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
+import { chromium } from '@playwright/test';
 import { availableParallelism } from 'node:os';
 import { maxWorkersForEnv } from './vitest.poolSizing';
 
@@ -17,11 +18,11 @@ export default defineConfig({
           name: 'node',
           include: ['tests/unit/**/*.test.ts', 'tests/integration/**/*.test.ts'],
           environment: 'node',
+          setupFiles: ['tests/setup/claudeConfig.ts'],
+          env: { TEST_CHROMIUM_EXECUTABLE: chromium.executablePath() },
         },
       },
       {
-        // The contrast pins resolve var(), color-mix() and the cascade — the engine's job, not a
-        // regex's. Chromium computes the painted value; the test only does the WCAG arithmetic.
         test: {
           name: 'browser',
           include: ['tests/browser/**/*.test.ts'],

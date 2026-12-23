@@ -1,3 +1,4 @@
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
 // The invoking repository, fixture and request the bench runner's tests start from (#180), and the prepared
 // working-folder state they read back through the app's own readers.
 
@@ -43,7 +44,7 @@ export async function capturedSetup(b: BenchFixtureBuilder, roots: BenchRoots, p
   createFlowStateStore(dir).write({ step: 'red', status: 'not_started', inputs: { ticket: '180', ...FIXTURE_INPUTS }, repeatCounts: FIXTURE_REPEAT_COUNTS });
   b.writeArtifacts(dir, FIXTURE_ARTIFACTS);
   const fixture = join(b.outsideDir(`${prefix}-fixtures`), 'fx');
-  const captured = await captureFixture({ workingFolder: dir, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
+  const captured = await captureFixture({ tiers: resolveAppLoopDefTiers(roots.bundle, roots.configDir), workingFolder: dir, fixtureDir: fixture, appHome: roots.appHome, github: createFakeBenchGithub() });
   if (!captured.ok) throw new Error(`setup: capture refused (${captured.code})`);
   return { repo: dir, commit, fixture };
 }
@@ -102,7 +103,7 @@ export interface PreparedState {
 /** What the app reads in a prepared working folder, read through its own readers. */
 export function preparedState(b: BenchFixtureBuilder, workingFolder: string, appHome: string): PreparedState {
   const branch = b.git(workingFolder, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  const { load, binding } = createRunResolver(appHome)(workingFolder);
+  const { load, binding } = createRunResolver(appHome, resolveAppLoopDefTiers({ packaged: false, appPath: process.cwd() }, null))(workingFolder);
   return {
     head: b.git(workingFolder, ['rev-parse', 'HEAD']),
     onNewBranch: branch !== 'main' && branch !== 'HEAD',

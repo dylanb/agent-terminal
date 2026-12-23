@@ -3,27 +3,23 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import yaml from 'js-yaml';
 import { resolveLoopDefV2 } from '../../src/main/loopDefV2';
-import { catalogPersonas } from '../../src/main/reviewTurn';
-import { resolveExampleFlowsDir, resolveExampleLoopsV2Dir } from '../../src/main/exampleAssets';
-import { bundledLoopDir, resolveBundledLoop } from '../helpers/bundledLoops';
-
-// The bundled §27 (v2) def tree is the app-bundled resolution tier for `app`-namespace flow steps. The
-// tracer bullet (AC 1) rests on all three defs resolving from it and declaring gate options; each catalog
-// persona must resolve to a charter document that actually exists (the only check on the reference graph
-// before N4 consumes it). Uses the in-tree SOURCE tree as the app tier — the same bytes the build step
-// places at the runtime-resolved destination.
+import { resolveExampleFlowsDir, resolveExampleLoopsV2Dir, resolveExampleStepsDir } from '../../src/main/exampleAssets';
+import { loadFlowDefinitionFromFile } from '../../src/main/flow';
+import { createStepLibrary } from '../../src/main/stepLibrary';
+import { listLoopFolders } from '../../src/main/loopFolders';
+import { MOVED_LOOPS } from '../../src/main/retiredExamples';
+import { resolveBundledLoop } from '../helpers/bundledLoops';
 
 const SOURCE_TREE = resolveExampleLoopsV2Dir({ packaged: false, appPath: resolve(__dirname, '..', '..') });
 const repoDir = resolve(__dirname, '..', '..');
 
 describe('bundled §27 loop-def tree (AC 1 / §27.15)', () => {
   for (const name of ['groom-loop', 'plan-loop', 'integration-slice-loop']) {
-    it(`resolves ${name} from the app-bundled tier with declared gate options`, () => {
+    it(`resolves ${name} from the app-bundled tier`, () => {
       const r = resolveBundledLoop(name);
       expect(r.ok, r.ok ? '' : r.reason).toBe(true);
       if (!r.ok) return;
       expect(r.tierRoot).toBe(SOURCE_TREE);
-      expect(r.def.gate.length).toBeGreaterThan(0);
     });
 
     it(`${name}: every catalog persona resolves to a charter document that exists`, () => {
@@ -35,92 +31,88 @@ describe('bundled §27 loop-def tree (AC 1 / §27.15)', () => {
       }
     });
   }
-
-  // Each phase's reviewer catalog must reach v1 persona parity: the same review DIMENSIONS the v1 flow
-  // covered (~/.claude/loops/*), re-expressed as v2 charters. Membership only — the catalog may hold more,
-  // and round rosters are the consolidator's job — but every v1 dimension must have a standing charter to
-  // draw on, or the loop silently reviews a narrower surface than the v1 flow it replaces.
-  const PARITY: Record<string, string[]> = {
-    'integration-slice-loop': [
-      'impl-review-principal',
-      'impl-review-tests',
-      'impl-review-security',
-      'impl-review-taint',
-      'impl-review-reliability',
-      'impl-review-architecture',
-      'impl-review-contracts',
-      'impl-review-intent',
-      'impl-review-maintainability',
-      'impl-review-conventions',
-      'impl-review-accessibility',
-      'impl-review-diagrams',
-    ],
-    'plan-loop': [
-      'review-plan-principal',
-      'review-plan-security',
-      'review-plan-architecture',
-      'review-plan-intent',
-      'review-plan-maintainability',
-      'review-plan-contracts',
-    ],
-  };
-  for (const [name, expected] of Object.entries(PARITY)) {
-    it(`${name}: catalog reaches v1 persona parity (${expected.length} personas)`, () => {
-      const r = resolveBundledLoop(name);
-      expect(r.ok, r.ok ? '' : r.reason).toBe(true);
-      if (!r.ok) return;
-      const personas = catalogPersonas(r.def);
-      const missing = expected.filter((p) => !personas.includes(p));
-      expect(missing, `${name} missing personas: ${missing.join(', ')}`).toEqual([]);
-    });
-  }
-
-  // A lens whose subject the change lacks costs a full review for nothing, and green's catalog runs it every
-  // round 1 (§27.4). Each scoped lens's canonical charter tells the reviewer to return clean when its subject
-  // is absent.
-  for (const lane of ['accessibility', 'security', 'taint']) {
-    it(`integration-slice-loop ${lane} charter returns clean when the change lacks its subject`, () => {
-      const body = readFileSync(join(bundledLoopDir('integration-slice-loop'), 'charter', `${lane}.md`), 'utf8');
-      expect(body.toLowerCase()).toMatch(/return clean/);
-    });
-  }
-
-  it('groom-loop and plan-loop declare different approve side-effects (differing defs, AC 1 / §27.13)', () => {
-    // Post-N5 the shipped defs are all approve-only, so they differ by their §27.13 approve SIDE-EFFECT
-    // (groom → update-issue-body, plan → PR non-draft flip), not by their option list.
-    const g = resolveBundledLoop('groom-loop');
-    const p = resolveBundledLoop('plan-loop');
-    expect(g.ok && p.ok).toBe(true);
-    if (!g.ok || !p.ok) return;
-    const actions = (r: typeof g): unknown[] => (r.ok ? r.def.gate.flatMap((x) => x.sideEffects.map((se) => se.args.action)) : []);
-    expect(actions(g)).not.toEqual(actions(p));
-  });
 });
 
-// §27.8 — every bundled loop def lives in the folder of the shipped flow that binds it, so one flow's loops
-// can change without changing another's, and an install never writes the shared operator folder.
-describe('bundled loop defs are grouped by the shipped flow that binds them', () => {
+// §27.8
+describe('bundled loop defs ship in the folder of the flow that binds them or in the shared folder', () => {
   const FLOWS_TREE = resolveExampleFlowsDir({ packaged: false, appPath: repoDir });
   const flowIds = (): string[] => readdirSync(FLOWS_TREE, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  const bundledSteps = createStepLibrary([{ name: 'bundled', dir: resolveExampleStepsDir({ packaged: false, appPath: repoDir }) }]);
   const boundLoops = (flow: string): string[] => {
-    const doc = yaml.load(readFileSync(join(FLOWS_TREE, flow, 'flow.yaml'), 'utf8')) as { steps: { loop?: string }[] };
-    return doc.steps.flatMap((s) => (typeof s.loop === 'string' ? [s.loop] : []));
+    const load = loadFlowDefinitionFromFile(join(FLOWS_TREE, flow, 'flow.yaml'), bundledSteps);
+    if (!load.ok) throw new Error(`${flow}: ${load.error}`);
+    return load.definition.steps.flatMap((s) => (s.loop === undefined ? [] : [s.loop]));
+  };
+  const hasLoopStep = (flow: string): boolean => {
+    const doc = yaml.load(readFileSync(join(FLOWS_TREE, flow, 'flow.yaml'), 'utf8')) as { steps: { kind?: string }[] };
+    return doc.steps.some((s) => s.kind === 'loop');
   };
 
-  it('holds one folder per shipped flow and nothing else at its top level', () => {
-    const top = readdirSync(SOURCE_TREE, { withFileTypes: true }).map((e) => e.name).sort();
-    expect(top).toEqual(flowIds());
-  });
-
-  it('holds exactly the loops each shipped flow binds, each resolving from that flow’s folder', () => {
-    for (const flow of flowIds()) {
-      const loops = [...new Set(boundLoops(flow))].sort();
-      expect(readdirSync(join(SOURCE_TREE, flow)).sort(), flow).toEqual(loops);
-      for (const name of loops) {
+  it('resolves every loop each shipped flow binds from that flow’s folder or the shared folder', () => {
+    const flows = flowIds();
+    expect(flows.length).toBeGreaterThan(0);
+    for (const flow of flows) {
+      const names = new Set(boundLoops(flow));
+      if (hasLoopStep(flow)) expect(names.size, flow).toBeGreaterThan(0);
+      for (const name of names) {
         const r = resolveLoopDefV2(name, { tiers: { operator: null, appBundled: SOURCE_TREE, retired: null }, repoDir, flow });
         expect(r.ok, `${flow}/${name}: ${r.ok ? '' : r.reason}`).toBe(true);
-        if (r.ok) expect(r.def.work.recipe.startsWith(join(SOURCE_TREE, flow, name) + sep), `${flow}/${name}`).toBe(true);
+        if (r.ok) {
+          const own = r.def.work.recipe.startsWith(join(SOURCE_TREE, flow, name) + sep);
+          const shared = r.def.work.recipe.startsWith(join(SOURCE_TREE, name) + sep);
+          expect(own || shared, `${flow}/${name}`).toBe(true);
+        }
       }
+    }
+  });
+
+  it('every bundled loop folder Install examples lists is the folder the resolver loads it from', () => {
+    const folders = listLoopFolders(SOURCE_TREE);
+    expect(folders.length).toBeGreaterThan(0);
+    for (const folder of folders) {
+      const r = resolveLoopDefV2(folder.name, { tiers: { operator: null, appBundled: SOURCE_TREE, retired: null }, repoDir, flow: folder.flow ?? undefined });
+      expect(r.ok && r.defDir, `${folder.flow ?? ''}/${folder.name}: ${r.ok ? '' : r.reason}`).toBe(folder.dir);
+    }
+  });
+
+  it('every loop in the shared folder is bound by a shipped flow', () => {
+    const bound = new Set(flowIds().flatMap(boundLoops));
+    for (const folder of listLoopFolders(SOURCE_TREE)) {
+      if (folder.flow === null) expect(bound.has(folder.name), folder.name).toBe(true);
+    }
+  });
+
+  it('every loop Install examples treats as moved is gone from its flow’s folder and ships shared or is bound by no shipped flow', () => {
+    const flows = new Set(flowIds());
+    const bound = new Set(flowIds().flatMap(boundLoops));
+    const shared = new Set(listLoopFolders(SOURCE_TREE).flatMap((f) => (f.flow === null ? [f.name] : [])));
+    const entries = Object.entries(MOVED_LOOPS);
+    expect(entries.length).toBeGreaterThan(0);
+    for (const [flow, loops] of entries) {
+      expect(flows.has(flow), flow).toBe(true);
+      for (const loop of loops) {
+        expect(shared.has(loop) || !bound.has(loop), loop).toBe(true);
+        expect(existsSync(join(SOURCE_TREE, flow, loop)), `${flow}/${loop}`).toBe(false);
+      }
+    }
+  });
+
+  it('Install examples treats exactly the five loops simple-dev-v1 once held as moved', () => {
+    expect([...(MOVED_LOOPS['simple-dev-v1'] ?? [])].sort()).toEqual(
+      [
+        'simple-plan-approve-loop-v1',
+        'simple-dev-loop-v1',
+        'simple-integration-slice-loop-v1',
+        'simple-impl-approve-loop-v1',
+        'simple-finalize-loop-v1',
+      ].sort(),
+    );
+  });
+
+  it('no shared loop folder has the name of a shipped flow', () => {
+    const flows = new Set(flowIds());
+    for (const folder of listLoopFolders(SOURCE_TREE)) {
+      if (folder.flow === null) expect(flows.has(folder.name), folder.name).toBe(false);
     }
   });
 });

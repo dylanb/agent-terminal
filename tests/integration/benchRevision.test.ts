@@ -1,3 +1,4 @@
+import { createStepLibrary } from '../../src/main/stepLibrary';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +29,7 @@ function fresh(): void {
 }
 
 function definitionOf(file: string): FlowDefinition {
-  const { load } = readUntrustedFlowDefinition(file);
+  const { load } = readUntrustedFlowDefinition(file, createStepLibrary([{ name: 'bundled', dir: join(process.cwd(), 'example', 'steps') }]));
   if (!load.ok) throw new Error(`setup: ${file} does not load`);
   return load.definition;
 }

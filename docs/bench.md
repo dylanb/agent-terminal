@@ -31,6 +31,12 @@ Relative paths resolve against the directory `pnpm` was run from (`INIT_CWD`).
   The next run is prepared only after the previous run's app has exited and its record is written. The command
   prints each run's folder.
 
+Start Agent Terminal Controller with the same app home before running a span. The terminal waits for controller registration before starting its shell.
+
+The runner resolves step references from the invoking repository and then the global step library.
+A global catalog id uses only the global library. Each worktree gets the validated step files so that
+the app runs the same steps the runner checked. Install examples first if the library is missing.
+
 Each refusal, and each failure of the label, a run's preparation or its output, prints a stable code (for example
 `fixture-unparsable`, `pr-acting-gate`, `label-failed`) and a sentence naming it, and exits non-zero. Any other
 failure, such as running outside a git repository, prints `bench <command> failed:` with its cause and exits
@@ -128,7 +134,7 @@ their records.
 ```
 
 - `flow.id` — the flow definition's `name`, whether the flow was named by catalog id or by path.
-- `flow.definitionRevision` — changes when, and only when, the bytes of the `flow.yaml` the run loaded change.
+- `flow.definitionRevision` — changes when, and only when, the bytes of `flow.yaml` or a referenced step file change.
 - `promptRevision` — changes when, and only when, the bytes of any loop-definition file, brief, recipe or
   charter that the span's loop steps resolve to change, from whichever loop-definition tier the app resolves
   them from.
@@ -156,4 +162,5 @@ A run loads, and the prompt revision hashes, the copy of each loop file the app 
 loop definition has been copied to the operator tier under `~/.claude` (by its first use, or by Install
 examples), that copy wins over the shipped one. So either edit the operator-tier copy, or edit the shipped file
 under `example/loops-v2/`, then rebuild (the `bench` script builds) and run Install examples from this build to
-refresh the operator copy and the installed reviewer sub-agents.
+refresh the operator copy. Start installs reviewers in the run’s working folder. If the app reports that
+your agent session predates those reviewers, restart the agent in that folder before continuing.

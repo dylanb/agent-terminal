@@ -11,10 +11,12 @@ import {
   confinedRealPathResult,
   resolveJail,
   resolveOwnedDirJail,
+  realpathBoundedResult,
 } from './confinedPath';
 import { isRecord } from './yamlRecord';
 import { isSafePathSegment } from '../shared/pathSegment';
-import { isErrno } from './errno';
+import { isErrno, errMsg } from './errno';
+import { repairAdvice, within } from './fileRepairAdvice';
 import { APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR } from './appLoopPaths';
 import type {
   AppBootstrapLabelMutation,
@@ -61,7 +63,7 @@ export interface BoundaryPolicy {
  *  an open def-declared set. NOT the §27.8 executable capability: a program a def names is declared once,
  *  on the top-level `exec` field (`ExecSideEffect`), which `toGate` refuses to let a gate side-effect name —
  *  one surface, not scattered (CWE-829). Def tiers carry no trust distinction and the executable side-effect
- *  is unshipped; shipping it requires deciding trust afresh (v2.129). */
+ *  is unshipped; shipping it requires deciding trust afresh. */
 export interface GateSideEffect {
   kind: string;
   args: Record<string, unknown>;
@@ -93,6 +95,14 @@ export function requiresResultBinding(mode: WorkCompletion): boolean {
   return !COMPLETIONS_EXEMPT_FROM_RESULT_BINDING.has(mode);
 }
 
+/** The checks a work turn's agent can be handed to run on what it wrote (§29). Prompt-only: no engine gate. */
+export const SELF_CHECKS = ['loop-capabilities'] as const;
+export type SelfCheck = (typeof SELF_CHECKS)[number];
+const SELF_CHECK_SET: ReadonlySet<string> = new Set(SELF_CHECKS);
+function isSelfCheck(value: string): value is SelfCheck {
+  return SELF_CHECK_SET.has(value);
+}
+
 /** The work recipe (§27.3): the prompt recipe reference (confined), the id of the artifact it produces, and —
  *  §28.4 — the optional completion mode (absent for the existing §27 loops). */
 export interface WorkRecipe {
@@ -105,6 +115,7 @@ export interface WorkRecipe {
   checkpoint?: { passes: number };
   /** §28.5.1 */
   frozenCheck?: true;
+  selfCheck?: SelfCheck;
 }
 
 /** §27.3 — the longest goal condition a def may declare: the agent caps a goal at 4000 characters, and the
@@ -142,6 +153,18 @@ export interface PickupContractV2 extends PickupExecutionV2 {
   wipe: WipePolicy;
 }
 
+/** A pickup that adopts the existing pull request the step's `pr`-typed input names, instead of opening one for a
+ *  ticket. */
+export interface AdoptPickupV2 {
+  adopt: 'pr';
+}
+
+export type PickupV2 = PickupContractV2 | AdoptPickupV2;
+
+export function isAdoptPickup(pickup: PickupV2): pickup is AdoptPickupV2 {
+  return 'adopt' in pickup;
+}
+
 /** §27.8 — whether a loop's review-and-fix rounds fix polish-only findings or defer them to a later
  *  full-catalog sweep. Closed set, recognized by exact string. */
 export const POLISH_POLICIES = ['fix', 'defer'] as const;
@@ -159,7 +182,7 @@ export interface ReportStructure {
 
 /** The def-supplied executable side-effect (§27.8): a def MAY name a program to run. INERT in this slice —
  *  no execution surface runs one. Def tiers carry no trust distinction; shipping the executable side-effect
- *  requires deciding trust afresh (v2.129). */
+ *  requires deciding trust afresh. */
 export interface ExecSideEffect {
   program: string;
 }
@@ -176,21 +199,23 @@ export interface LoopDefV2 {
   boundaries: BoundaryPolicy[];
   report: ReportStructure;
   gate: GateOptionDef[];
-  pickup: PickupContractV2 | null;
+  pickup: PickupV2 | null;
   inputs: ArtifactBinding[];
   outputs: ArtifactBinding[];
   exec: ExecSideEffect | null;
   /** §27.3 */
   brief?: string;
+  decision?: { output: string; path: string; rel: string };
+}
+
+export function decisionOutput(def: LoopDefV2): ArtifactBinding | undefined {
+  return def.decision === undefined ? undefined : { id: def.decision.output, path: def.decision.path, rel: def.decision.rel };
 }
 
 /** Resolution result: the parsed def plus the tier root it resolved from (read by the composition root and
  *  by AC 5's entry-seam migration trigger — a structural fact about where resolution stopped, not a trust
  *  label), or a human-readable reason surfaced in the UI (AC 6). */
-export type LoopDefV2Result = { ok: true; def: LoopDefV2; tierRoot: string; defDir: string } | { ok: false; reason: string };
-
-/** A resolution that also names the def file it read, as a real path. */
-export type LoopDefV2Located = { ok: true; def: LoopDefV2; tierRoot: string; defDir: string; defFile: string } | { ok: false; reason: string };
+export type LoopDefV2Result = { ok: true; def: LoopDefV2; tierRoot: string; defDir: string; definitionFile: string } | { ok: false; reason: string; reviewerDiagnostics?: Pick<LoopDefV2, 'name' | 'reviewers'> & { definitionFile: string } };
 
 export interface LoopDefPromptFile {
   role: string;
@@ -215,9 +240,16 @@ export interface LoopDefV2Context {
   flow?: string;
 }
 
+export interface LoopDefLocation {
+  defDir: string;
+  defPath: string;
+}
+
 /** §27.8. */
-function flowLoopsDir(loopsRoot: string, flow: string): string | null {
-  return isSafePathSegment(flow) ? path.join(loopsRoot, flow) : null;
+export function loopDefLocation(loopsRoot: string, name: string, flow: string | null): LoopDefLocation | null {
+  if (!isSafePathSegment(name) || (flow !== null && !isSafePathSegment(flow))) return null;
+  const defDir = flow === null ? path.join(loopsRoot, name) : path.join(loopsRoot, flow, name);
+  return { defDir, defPath: path.join(defDir, `${name}.yaml`) };
 }
 
 const ALLOWED_TOP_KEYS = new Set([
@@ -234,11 +266,17 @@ const ALLOWED_TOP_KEYS = new Set([
   'outputs',
   'exec',
   'brief',
+  'decision',
 ]);
 
 const UNEXPANDED_SLOT = /\{[^}]*\}/;
 
 class DefError extends Error {}
+class ReviewerDefError extends DefError {
+  constructor(reason: string, readonly reviewers: ReviewerCatalogEntry[]) {
+    super(reason);
+  }
+}
 function fail(reason: string): never {
   throw new DefError(reason);
 }
@@ -250,9 +288,13 @@ function confineDefRelative(tierRoot: string, defDir: string, ref: string, what:
   if (UNEXPANDED_SLOT.test(ref)) fail(`${what} reference carries an unexpanded slot: ${ref}`);
   const jail = resolveJail(tierRoot);
   if (jail === null) fail(`${what} tier root is unresolvable`);
-  const confined = confinedRealPath(jail, path.resolve(defDir, ref));
-  if (confined === null) fail(`${what} reference escapes the tier root: ${ref}`);
-  return confined;
+  const target = path.resolve(defDir, ref);
+  const confined = confinedRealPathResult(jail, target);
+  if (!confined.ok) {
+    if (confined.cause === 'escapes') fail(`${what} reference escapes the tier root: ${ref}`);
+    fail(`${what} ${target} is unresolvable: ${errMsg(confined.error)}. ${repairAdvice(confined.error, target, 'read', within(jail))}`);
+  }
+  return confined.path;
 }
 
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
@@ -289,6 +331,18 @@ function confineArtifact(repoDir: string, pattern: string, what: string): { path
   return { path: confined, rel };
 }
 
+function confineDecisionFile(repoDir: string, pattern: string): { path: string; rel: string } {
+  const jail = resolveJail(repoDir, ...APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR);
+  if (jail === null) fail('decision output loop area is unresolvable');
+  const declared = path.resolve(jail, pattern);
+  const folder = confinedRealPath(jail, path.dirname(declared));
+  if (folder === null) fail(`decision output path escapes the artifacts subtree: ${pattern}`);
+  const file = path.join(folder, path.basename(declared));
+  const rel = [...APP_LOOP_DIR_SEGMENTS, ARTIFACTS_SUBDIR, ...path.relative(jail, file).split(path.sep)].join('/');
+  if (CONTROL_CHAR.test(rel)) fail('decision output path resolves through a name containing a control character');
+  return { path: file, rel };
+}
+
 function requireSegment(value: unknown, what: string): string {
   if (typeof value !== 'string' || !isSafePathSegment(value)) fail(`${what} is not a single safe path segment: ${String(value)}`);
   return value;
@@ -312,17 +366,24 @@ function requireRecord(value: unknown, what: string): Record<string, unknown> {
 
 function toReviewers(raw: unknown, tierRoot: string, defDir: string): ReviewerCatalogEntry[] {
   if (!Array.isArray(raw)) fail('reviewers must be a list');
-  return (raw as unknown[]).map((r) => {
-    if (!isRecord(r)) fail('each reviewer must be a mapping');
-    const rec = r as Record<string, unknown>;
-    const persona = requireSegment(rec.persona, 'reviewer persona');
-    const charter = confineDefRelative(tierRoot, defDir, requireString(rec.charter, 'reviewer charter'), 'charter');
-    if (rec.tools === undefined) return { persona, charter, tools: 'all' };
-    if (!Array.isArray(rec.tools) || !(rec.tools as unknown[]).every((t) => typeof t === 'string')) {
-      fail(`reviewer ${persona} tools must be a list of strings`);
+  const problems: string[] = [];
+  const reviewers = (raw as unknown[]).flatMap((r): ReviewerCatalogEntry[] => {
+    try {
+      if (!isRecord(r)) fail('each reviewer must be a mapping');
+      const persona = requireSegment(r.persona, 'reviewer persona');
+      const charter = confineDefRelative(tierRoot, defDir, requireString(r.charter, `reviewer ${persona} charter`), `reviewer ${persona} charter`);
+      if (r.tools === undefined) return [{ persona, charter, tools: 'all' }];
+      if (!Array.isArray(r.tools) || !(r.tools as unknown[]).every((t) => typeof t === 'string')) {
+        fail(`reviewer ${persona} tools must be a list of strings`);
+      }
+      return [{ persona, charter, tools: r.tools as string[] }];
+    } catch (error) {
+      problems.push(errMsg(error));
+      return [];
     }
-    return { persona, charter, tools: rec.tools as string[] };
   });
+  if (problems.length > 0) throw new ReviewerDefError(problems.join('\n'), reviewers);
+  return reviewers;
 }
 
 function toBoundaries(raw: unknown): BoundaryPolicy[] {
@@ -351,7 +412,7 @@ function toGate(raw: unknown): GateOptionDef[] {
       const kind = requireString(seRec.kind, `gate option ${option} side-effect kind`);
       // The §27.8 executable capability is declared once, on the top-level `exec` field — never smuggled
       // through a gate side-effect, so the executable surface is single rather than scattered (CWE-829). Def
-      // tiers carry no trust distinction (v2.129).
+      // tiers carry no trust distinction.
       if (kind === 'exec') fail(`gate option ${option} side-effect must not name kind: exec (declare a program on the top-level exec field)`);
       const { kind: _k, ...args } = seRec;
       return { kind, args };
@@ -397,9 +458,15 @@ function toPickupLabels(raw: unknown): PickupLabelV2[] {
   });
 }
 
-function toPickup(raw: unknown): PickupContractV2 | null {
+function toPickup(raw: unknown): PickupV2 | null {
   if (raw === undefined) return null;
   const pickup = requireRecord(raw, 'pickup');
+  if ('adopt' in pickup) {
+    if (pickup.adopt !== 'pr') fail(`pickup adopt must be pr: ${String(pickup.adopt)}`);
+    const stray = Object.keys(pickup).find((key) => key !== 'adopt');
+    if (stray !== undefined) fail(`pickup adopt: pr takes no other key: ${stray}`);
+    return { adopt: 'pr' };
+  }
   return {
     initialStatus: requireString(pickup.initial_status, 'pickup initial_status'),
     branchTemplate: requireString(pickup.branch_template, 'pickup branch_template'),
@@ -413,7 +480,7 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
   try {
     doc = yaml.load(body);
   } catch (e) {
-    fail(`malformed yaml: ${e instanceof Error ? e.message : String(e)}`);
+    fail(`malformed yaml: ${errMsg(e)}`);
   }
   if (!isRecord(doc)) fail('def is not a mapping');
   const rec = doc as Record<string, unknown>;
@@ -439,6 +506,12 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
   }
   if (work.frozen_check !== undefined && work.frozen_check !== true) fail('work frozen_check must be true when declared');
   const workFrozenCheck = work.frozen_check === true;
+  let workSelfCheck: SelfCheck | undefined;
+  if (work.self_check !== undefined) {
+    const c = requireString(work.self_check, 'work self_check');
+    if (!isSelfCheck(c)) fail(`unknown work self_check: ${c} (expected ${SELF_CHECKS.join(' or ')})`);
+    workSelfCheck = c;
+  }
 
   let workGoal: string | undefined;
   if (work.goal !== undefined) {
@@ -494,6 +567,13 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
   if (workCompletion !== undefined && requiresResultBinding(workCompletion) && !outputs.some((o) => o.id === workArtifact)) {
     fail(`work.completion: ${workCompletion} requires work.artifact "${workArtifact}" to name an output binding`);
   }
+  let decision: LoopDefV2['decision'];
+  if (rec.decision !== undefined) {
+    const output = requireString(requireRecord(rec.decision, 'decision').output, 'decision output');
+    const declared = (rec.outputs as Record<string, unknown>[] | undefined)?.find((o) => o.id === output);
+    if (declared === undefined) fail(`decision.output "${output}" is not an output`);
+    decision = { output, ...confineDecisionFile(repoDir, requireString(declared.path, `output ${output} path`)) };
+  }
 
   return {
     version: LOOP_DEF_V2_VERSION,
@@ -505,6 +585,7 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
       ...(workGoal !== undefined ? { goal: workGoal } : {}),
       ...(workCheckpoint !== undefined ? { checkpoint: workCheckpoint } : {}),
       ...(workFrozenCheck ? { frozenCheck: true as const } : {}),
+      ...(workSelfCheck !== undefined ? { selfCheck: workSelfCheck } : {}),
     },
     reviewers,
     rounds,
@@ -516,6 +597,7 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
     outputs,
     exec,
     ...(brief !== undefined ? { brief } : {}),
+    ...(decision !== undefined ? { decision } : {}),
   };
 }
 
@@ -523,7 +605,7 @@ function parse(body: string, tierRoot: string, defDir: string, name: string, rep
  *  EXISTING file wins). The loop name is held to a single safe segment BEFORE it is joined to any tier root.
  *  A found-but-malformed def surfaces its reason rather than falling through to a different tier. Each
  *  candidate carries the jail its own construction site resolved and a plain display name used only to
- *  compose failure messages — no tier carries a trust label (v2.129). */
+ *  compose failure messages — no tier carries a trust label. */
 interface DefCandidate {
   tierRoot: string;
   defDir: string;
@@ -538,7 +620,7 @@ function repoCandidate(name: string, repoDir: string): DefCandidate | { reason: 
     raw = readFileSync(path.join(repoDir, '.agent-loop.yaml'), 'utf8');
   } catch (e) {
     if (isErrno(e, 'ENOENT')) return null;
-    return { reason: `cannot read repo loop registry: ${e instanceof Error ? e.message : String(e)}` };
+    return { reason: `cannot read repo loop registry: ${errMsg(e)}. ${repairAdvice(e, path.join(repoDir, '.agent-loop.yaml'), 'read', within(resolveJail(repoDir)))}` };
   }
   let doc: unknown;
   try {
@@ -556,41 +638,44 @@ function repoCandidate(name: string, repoDir: string): DefCandidate | { reason: 
   if (jail === null || (target !== root && !target.startsWith(root + path.sep))) {
     return { reason: `repo loop override for ${name} escapes the repository` };
   }
-  const defPath = confinedRealPath(jail, target);
-  if (defPath === null) return { reason: `repo loop override for ${name} is unresolvable` };
+  const confined = confinedRealPathResult(jail, target);
+  if (!confined.ok) {
+    if (confined.cause === 'escapes') return { reason: `repo loop override for ${name} escapes the repository` };
+    return { reason: `repo loop override for ${name} at ${target} is unresolvable: ${errMsg(confined.error)}. ${repairAdvice(confined.error, target, 'read', within(jail))}` };
+  }
+  const defPath = confined.path;
   return { tierRoot: root, defDir: path.dirname(defPath), defPath, tierName: 'repo', jail };
 }
 
-export function resolveLoopDefV2(name: string, ctx: LoopDefV2Context): LoopDefV2Located {
+export function resolveLoopDefV2(name: string, ctx: LoopDefV2Context): LoopDefV2Result {
   if (!isSafePathSegment(name)) return { ok: false, reason: `loop name is not a single safe path segment: ${name}` };
-  const candidates: DefCandidate[] = [];
+  const candidates: (DefCandidate | { reason: string })[] = [];
   const repo = repoCandidate(name, ctx.repoDir);
   if (repo && 'reason' in repo) return { ok: false, reason: repo.reason };
   if (repo) candidates.push(repo);
-  // The operator and app-bundled tier roots are ground the app derives itself and either may be absent (the
-  // operator's on a first run) — resolveOwnedDirJail. A tier whose jail is unresolvable FALLS THROUGH to the
-  // next tier (an absent ~/.claude must not turn every loop step unresolvable), so a null jail is simply not
-  // pushed as a candidate.
-  // §27.8 lookup order.
-  const tierCandidates = [
+  const tierCandidates: ({ root: string; tierName: string; jail: string } | { reason: string })[] = [];
+  for (const { root, tierName } of [
     { root: ctx.tiers.operator, tierName: 'operator' },
     { root: ctx.tiers.appBundled, tierName: 'app-bundled' },
-  ].flatMap(({ root, tierName }) => {
-    if (root === null) return [];
-    const jail = resolveOwnedDirJail(root);
-    return jail === null ? [] : [{ root, tierName, jail }];
-  });
-  const candidateIn = (tier: (typeof tierCandidates)[number], dir: string): DefCandidate => {
-    const defDir = path.join(dir, name);
-    return { tierRoot: tier.root, defDir, defPath: path.join(defDir, `${name}.yaml`), tierName: tier.tierName, jail: tier.jail };
-  };
-  for (const tier of tierCandidates) {
-    const flowDir = ctx.flow === undefined ? null : flowLoopsDir(tier.root, ctx.flow);
-    if (flowDir !== null) candidates.push(candidateIn(tier, flowDir));
+  ]) {
+    if (root === null) continue;
+    const resolved = realpathBoundedResult(root);
+    if (resolved.ok) tierCandidates.push({ root, tierName, jail: resolved.path });
+    else {
+      tierCandidates.push({ reason: `cannot resolve ${tierName} tier ${root}: ${errMsg(resolved.error)}. ${repairAdvice(resolved.error, root, 'enter-folder')}` });
+    }
   }
-  for (const tier of tierCandidates) candidates.push(candidateIn(tier, tier.root));
+  const candidateIn = (tier: (typeof tierCandidates)[number], flow: string | null): typeof candidates => {
+    if ('reason' in tier) return [tier];
+    const at = loopDefLocation(tier.root, name, flow);
+    return at === null ? [] : [{ tierRoot: tier.root, ...at, tierName: tier.tierName, jail: tier.jail }];
+  };
+  if (ctx.flow !== undefined) for (const tier of tierCandidates) candidates.push(...candidateIn(tier, ctx.flow));
+  for (const tier of tierCandidates) candidates.push(...candidateIn(tier, null));
 
-  for (const { tierRoot, defDir, defPath, tierName, jail } of candidates) {
+  for (const candidate of candidates) {
+    if ('reason' in candidate) return { ok: false, reason: candidate.reason };
+    const { tierRoot, defDir, defPath, tierName, jail } = candidate;
     const confinedDefPath = confinedRealPathResult(jail, defPath);
     if (!confinedDefPath.ok) {
       return {
@@ -598,7 +683,7 @@ export function resolveLoopDefV2(name: string, ctx: LoopDefV2Context): LoopDefV2
         reason:
           confinedDefPath.cause === 'escapes'
             ? `def ${name} in the ${tierName} tier escapes its tier root`
-            : `def ${name} in the ${tierName} tier is unresolvable`,
+            : `def ${name} at ${defPath} in the ${tierName} tier is unresolvable: ${errMsg(confinedDefPath.error)}. ${repairAdvice(confinedDefPath.error, defPath, 'read', within(jail))}`,
       };
     }
     let body: string;
@@ -606,22 +691,25 @@ export function resolveLoopDefV2(name: string, ctx: LoopDefV2Context): LoopDefV2
       body = readFileSync(confinedDefPath.path, 'utf8');
     } catch (e) {
       if (isErrno(e, 'ENOENT')) continue;
-      return { ok: false, reason: `cannot read def ${name}: ${e instanceof Error ? e.message : String(e)}` };
+      return { ok: false, reason: `cannot read def ${name}: ${errMsg(e)}. ${repairAdvice(e, confinedDefPath.path, 'read', within(jail))}` };
     }
     try {
-      return { ok: true, def: parse(body, tierRoot, defDir, name, ctx.repoDir), tierRoot, defDir, defFile: confinedDefPath.path };
+      return { ok: true, def: parse(body, tierRoot, defDir, name, ctx.repoDir), tierRoot, defDir, definitionFile: defPath };
     } catch (e) {
-      if (e instanceof DefError) return { ok: false, reason: e.message };
-      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+      return {
+        ok: false,
+        reason: `${defPath}: ${errMsg(e)}`,
+        ...(e instanceof ReviewerDefError ? { reviewerDiagnostics: { name, reviewers: e.reviewers, definitionFile: defPath } } : {}),
+      };
     }
   }
   const bareReason = `no §27 def named ${name} in any tier`;
-  // AC 5 (§B.6): with no surviving tier answering, a retired-schema def of the same name — if PRESENT —
+  // AC 5: with no surviving tier answering, a retired-schema def of the same name — if PRESENT —
   // turns the bare miss into a reason naming why it stopped resolving, on the same per-step loop-error path
   // AC 4 uses. PRESENCE only: the retired def's content is never read, parsed, moved or deleted. The retired
   // root is the operator's own ground and may be absent on a first run, so it jails through resolveOwnedDirJail
   // (a null jail — no ~/.claude — is simply "no retired def", the bare reason); the reason-surfacing branch
-  // uses confinedRealPathResult so an unresolvable entry is never reported as an escape (§B.6).
+  // uses confinedRealPathResult so an unresolvable entry is never reported as an escape.
   if (ctx.tiers.retired !== null) {
     const retiredJail = resolveOwnedDirJail(ctx.tiers.retired);
     if (retiredJail !== null) {

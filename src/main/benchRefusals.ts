@@ -1,3 +1,5 @@
+import { createStepLibrary, runtimeStepTiers, type FlowSourceTier } from './stepLibrary';
+import { coreExecHardeningArgs, freshDisabledHooksDir } from './gitHardening';
 import path from 'node:path';
 import type { BenchGithub } from './benchGithub';
 import type { BundleLocation } from './bundleLocation';
@@ -42,6 +44,7 @@ export interface BenchAccepted {
   definition: FlowDefinition;
   /** The validated `flow.yaml` text, which a run installs byte for byte. */
   flowText: string;
+  stepFiles: ReadonlyMap<string, string>;
   /** The directory the validated `flow.yaml` sits in: its flow home. */
   flowHome: string;
   fixture: BenchFixture;
@@ -59,10 +62,10 @@ const MAX_FIXTURE_MANIFEST_BYTES = 64 * 1024;
 
 const refused = (code: BenchRefusal): BenchRefusalCheck => ({ ok: false, code });
 
-function flowFile(request: BenchRefusalRequest): string | null {
-  if (request.flow.kind === 'path') return request.flow.file;
+function flowFile(request: BenchRefusalRequest): { file: string; tier: FlowSourceTier } | null {
+  if (request.flow.kind === 'path') return { file: request.flow.file, tier: 'repo' };
   const entry = resolveCatalogEntry({ worktreeDir: request.invokingRepo, globalRoot: request.appHome }, request.flow.id);
-  return entry.ok ? path.join(entry.flowDir, FLOW_DEF_FILE) : null;
+  return entry.ok ? { file: path.join(entry.flowDir, FLOW_DEF_FILE), tier: entry.tier } : null;
 }
 
 const parseRuns = (runs: string): number | null => (/^[1-9]\d*$/.test(runs) && Number.isSafeInteger(Number(runs)) ? Number(runs) : null);
@@ -78,7 +81,7 @@ function readFixture(fixtureDir: string, ticketInput: string | null): BenchFixtu
 
 async function commitPresent(repo: string, commit: string): Promise<boolean> {
   try {
-    await runAppCommand('git', ['cat-file', '-e', `${commit}^{commit}`], repo);
+    await runAppCommand('git', [...coreExecHardeningArgs(freshDisabledHooksDir()), 'cat-file', '-e', `${commit}^{commit}`], repo);
     return true;
   } catch {
     return false;
@@ -107,9 +110,16 @@ const actsOnPullRequest = (def: LoopDefV2 | null): boolean =>
   def !== null && def.gate.some((o) => o.sideEffects.some((se) => se.kind === 'gh' && typeof se.args.action === 'string' && actsOnPickupPullRequest(se.args.action)));
 
 export async function checkBenchRefusals(request: BenchRefusalRequest): Promise<BenchRefusalCheck> {
-  const file = flowFile(request);
-  if (file === null) return refused('flow-unloadable');
-  const { load, text } = readUntrustedFlowDefinition(file);
+  const source = flowFile(request);
+  if (source === null) return refused('flow-unloadable');
+  const { file, tier } = source;
+  const library = createStepLibrary(runtimeStepTiers(request.invokingRepo, request.appHome, tier));
+  const stepFiles = new Map<string, string>();
+  const { load, text } = readUntrustedFlowDefinition(file, (name) => {
+    const step = library(name);
+    if (step.ok) stepFiles.set(name, step.raw);
+    return step;
+  });
   if (!load.ok || text === null) return refused('flow-unloadable');
   const definition = load.definition;
 
@@ -138,5 +148,5 @@ export async function checkBenchRefusals(request: BenchRefusalRequest): Promise<
   if (prActing === null) return refused('flow-unloadable');
   if (prActing) return refused('pr-acting-gate');
 
-  return { ok: true, accepted: { definition, flowText: text, flowHome: path.dirname(file), fixture, runs, ticketInput, prActingIn } };
+  return { ok: true, accepted: { definition, stepFiles, flowText: text, flowHome: path.dirname(file), fixture, runs, ticketInput, prActingIn } };
 }

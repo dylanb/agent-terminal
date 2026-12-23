@@ -1,3 +1,4 @@
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,7 +51,7 @@ function launchedApp(launch: BenchLaunch): App {
   const setup = setupBenchLaunch(encodeBenchLaunch(launch), launch.workingFolder, () => void quits++);
   if (!setup.ok || setup.ports === null) throw new Error('setup: the launch value was not honoured');
   const entered: string[] = [];
-  const resolve = createRunResolver(roots.appHome);
+  const resolve = createRunResolver(roots.appHome, resolveAppLoopDefTiers(roots.bundle, roots.configDir));
   const flow = createFlowManager({
     globalDir: roots.appHome,
     loadDefinition: (k) => resolve(k),
@@ -77,6 +78,8 @@ function lifecycleOver(flow: FlowManager, ports: BenchSpanPorts): FlowLifecycle 
     loopTurnActive: () => false,
     forgetRunEntry: none,
     endRun: none,
+    removeReviewers: () => [],
+    recordRollback: none,
     recordTerminate: none,
     spanTerminated: (k) => ports.terminated(k),
     clearTodos: none,

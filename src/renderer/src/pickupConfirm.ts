@@ -1,4 +1,4 @@
-// §27.13 v2.211 — the operator's confirm of a held run's ticket and pull request: a status line with a way back
+// §27.13 — the operator's confirm of a held run's ticket and pull request: a status line with a way back
 // into the dialog, and the blocking dialog itself (UI-STANDARDS §5) the app raises on its own.
 
 import type { ConfirmRunPickupResult, PickupConfirmView } from '../../shared/ipc';
@@ -6,6 +6,7 @@ import { runKeyOf, type RunIdentity } from '../../shared/runIdentity';
 import type { FlowViewArgs } from './flowView';
 import { createModalShell } from './modalShell';
 import { captureFocusReturn, captureSubtreeFocus } from './dom';
+import { onPress } from './pressable';
 
 type Proposed = Extract<PickupConfirmView, { state: 'proposed' }>;
 
@@ -40,7 +41,7 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
   /** `opener` is the control that opened it; the app's own raise returns focus to wherever the operator was. */
   const openDialog = (repoKey: string, held: Proposed, opener?: HTMLElement): void => {
     openFor = runKey(repoKey, held.run);
-    shell.render(({ doc: d, titleId, close, confirm: accept }) => {
+    shell.render(({ doc: d, titleId, close, confirm: accept, presses: footer }) => {
       const describedById = `${titleId}-desc`;
       const card = d.createElement('div');
       card.className = 'card';
@@ -55,7 +56,7 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
       ph.textContent =
         held.branch === null
           ? 'This run is past its pickup, but the app has no saved pull request for it and no branch is checked out. Nothing in the run continues until you confirm its ticket and pull request.'
-          : `This run is past its pickup, but the app has no saved pull request for it. This is what it found for ${held.branch}. Nothing in the run continues until you confirm, or correct, these.`;
+          : `This run is past its pickup, but the app has no saved pull request for it. This is what it found for ${held.branch}. Nothing in the run continues until you confirm${held.adopted === undefined ? ', or correct,' : ''} these.`;
       body.append(ph);
       let describedBy = describedById;
       if (held.problems.length > 0) {
@@ -70,6 +71,21 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
         }
         body.append(list);
       }
+      const readOnlyField = (parent: HTMLElement, label: string, value: string): void => {
+        const field = d.createElement('div');
+        field.className = 'field';
+        const lab = d.createElement('div');
+        lab.className = 'flab';
+        const nm = d.createElement('span');
+        nm.className = 'nm';
+        nm.textContent = label;
+        lab.append(nm);
+        const text = d.createElement('p');
+        text.className = 'ph';
+        text.textContent = value;
+        field.append(lab, text);
+        parent.append(field);
+      };
       const numberField = (label: string, value: number | null): HTMLInputElement => {
         const field = d.createElement('div');
         field.className = 'field';
@@ -87,8 +103,23 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
         body.append(field);
         return input;
       };
-      const prInput = numberField('Pull request', held.pr);
-      const ticketInput = numberField('Ticket', held.ticket);
+      const { adopted } = held;
+      let numbers: () => { pr: number | null; ticket: number | null } | string;
+      let initialInput: HTMLInputElement | null = null;
+      if (adopted === undefined) {
+        const prInput = numberField('Pull request', held.pr);
+        const ticketInput = numberField('Ticket', held.ticket);
+        initialInput = prInput;
+        numbers = () => ({ pr: parseNumber(prInput.value), ticket: parseNumber(ticketInput.value) });
+      } else {
+        const values = d.createElement('div');
+        values.id = `${titleId}-values`;
+        readOnlyField(values, 'Pull request', held.pr === null ? 'unknown' : `#${held.pr}`);
+        readOnlyField(values, 'Primary ticket', adopted.recoverable ? `${adopted.primary.repo}#${adopted.primary.number}` : 'cannot be recovered');
+        body.append(values);
+        describedBy = `${describedBy} ${values.id}`;
+        numbers = () => (adopted.recoverable ? { pr: held.pr, ticket: adopted.primary.number } : adopted.reason);
+      }
       const error = d.createElement('p');
       error.className = 'ph';
       error.setAttribute('role', 'alert');
@@ -100,32 +131,33 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
       const later = d.createElement('button');
       later.className = 'pill cancel';
       later.textContent = 'Not now';
-      later.addEventListener('click', () => {
-        openFor = null;
-        close();
-      });
       const ok = d.createElement('button');
       ok.className = 'pill signal confirm';
       ok.textContent = 'Confirm';
-      ok.addEventListener('click', () => {
-        const pr = parseNumber(prInput.value);
-        const ticket = parseNumber(ticketInput.value);
+      footer.bind(later, () => {
+        openFor = null;
+        close();
+      });
+      footer.bind(ok, () => {
+        const picked = numbers();
+        if (typeof picked === 'string') {
+          error.textContent = picked;
+          return;
+        }
+        const { pr, ticket } = picked;
         if (pr === null || ticket === null) {
           error.textContent = 'Enter the pull request and ticket as numbers.';
           return;
         }
         error.textContent = '';
         const returnFocus = captureFocusReturn(ok);
-        ok.disabled = true;
         const refused = (reason: string): void => {
-          ok.disabled = false;
           error.textContent = reason;
           returnFocus();
         };
-        deps.confirm(repoKey, held.run, pr, ticket).then(
+        return deps.confirm(repoKey, held.run, pr, ticket).then(
           (result) => {
             if (!result.ok) return refused(result.reason);
-            ok.disabled = false;
             openFor = null;
             accept();
           },
@@ -134,7 +166,7 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
       });
       foot.append(later, ok);
       card.append(foot);
-      const initialFocus = held.pr === null || held.problems.length > 0 ? prInput : ok;
+      const initialFocus = initialInput !== null && (held.pr === null || held.problems.length > 0) ? initialInput : ok;
       return { card, initialFocus, describedById: describedBy, grow: body, scroll: body, role: 'alertdialog' };
     }, opener);
   };
@@ -145,7 +177,7 @@ export function createPickupConfirm(host: HTMLElement, deps: PickupConfirmDeps):
   reopen.className = 'pill';
   reopen.textContent = 'Confirm ticket and PR…';
   reopen.setAttribute('aria-haspopup', 'dialog');
-  reopen.addEventListener('click', () => {
+  onPress(reopen, () => {
     if (shown !== null) openDialog(shown.repoKey, shown.held, reopen);
   });
 

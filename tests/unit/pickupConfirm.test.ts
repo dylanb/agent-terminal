@@ -5,7 +5,7 @@ import { assertRendersFromHostDocument } from './relocatable';
 import type { ConfirmRunPickupResult, FlowStateView, PickupConfirmView } from '../../src/shared/ipc';
 import type { FlowViewArgs } from '../../src/renderer/src/flowView';
 
-// §27.13 v2.211 — a run held for its ticket and pull request asks the operator to confirm (or correct) what the app
+// §27.13 — a run held for its ticket and pull request asks the operator to confirm (or correct) what the app
 // found, and keeps asking until a confirm GitHub backs.
 
 const RUN = { flow: 'feature-dev-v3', startedAt: 1792407818398 };
@@ -214,7 +214,6 @@ describe('the dialog’s accessibility (UI-STANDARDS §4.5–§4.6, §5; WCAG 2.
     const ok = button(dialog()!, 'Confirm');
     ok.focus();
     confirm.mockImplementationOnce(async () => {
-      // Chromium blurs a control that is disabled while focused; jsdom does not, so strand focus on <body> directly.
       const elsewhere = document.body.appendChild(document.createElement('input'));
       elsewhere.focus();
       elsewhere.remove();
@@ -232,7 +231,29 @@ describe('the dialog’s accessibility (UI-STANDARDS §4.5–§4.6, §5; WCAG 2.
     ok.click();
     await flush();
     expect(dialog()!.querySelector('[role="alert"]')?.textContent).toContain('could not reach its main process');
-    expect(ok.disabled).toBe(false);
+    ok.click();
+    await flush();
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores Confirm and Not now while a confirm is still being answered, and shows Confirm busy', async () => {
+    let answer!: (r: ConfirmRunPickupResult) => void;
+    confirm.mockImplementationOnce(() => new Promise((res) => (answer = res)));
+    push('/repo', view(proposed()));
+    const ok = button(dialog()!, 'Confirm');
+    ok.click();
+    ok.click();
+    button(dialog()!, 'Not now').click();
+    document.querySelector('.flow-modal')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    document.querySelector<HTMLElement>('.flow-scrim')?.click();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(dialog()).not.toBeNull();
+    expect(ok.getAttribute('aria-busy')).toBe('true');
+    answer({ ok: false, reason: 'pull request #233 is not open (closed)' });
+    await flush();
+    expect(ok.getAttribute('aria-busy')).toBeNull();
+    ok.click();
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 
   it('a refresh of the side-panel line keeps focus on its button', () => {
@@ -286,5 +307,43 @@ describe('relocation (UI-STANDARDS §3.3)', () => {
       });
       cb?.('/repo', view(proposed()));
     });
+  });
+});
+
+describe('an adopting run held for its pull request and primary ticket (#304 AC 24)', () => {
+  const PRIMARY = { repo: 'contributor/fork', number: 177 };
+  const adopted = (over: Partial<Extract<PickupConfirmView, { state: 'proposed' }>> = {}): PickupConfirmView =>
+    proposed({ branch: 'agent-terminal/review-pr-41-1792407818398', pr: 41, ticket: 177, adopted: { recoverable: true, primary: PRIMARY }, ...over });
+  const description = (d: HTMLElement): string =>
+    (d.getAttribute('aria-describedby') ?? '').split(/\s+/).map((id) => modalHost.ownerDocument.getElementById(id)?.textContent ?? '').join(' ');
+
+  it('shows the PR and the primary with its repository as text, with nothing to edit, in the dialog’s description', () => {
+    push('/repo', view(adopted()));
+    const d = dialog()!;
+    expect.soft(d.querySelectorAll('input, textarea, select')).toHaveLength(0);
+    expect.soft(description(d)).toMatch(/#41/);
+    expect.soft(description(d)).toMatch(/contributor\/fork#177/);
+    expect.soft(description(d)).not.toMatch(/correct/i);
+    expect.soft(d.ownerDocument.activeElement).toBe(button(d, 'Confirm'));
+  });
+
+  it('confirms the recorded PR and the primary’s number', async () => {
+    push('/repo', view(adopted({ problems: ['Pull request #41 is closed, not open.'] })));
+    const d = dialog()!;
+    expect.soft(d.ownerDocument.activeElement).toBe(button(d, 'Confirm'));
+    button(d, 'Confirm').click();
+    await flush();
+    expect.soft(confirm).toHaveBeenCalledWith('/repo', RUN, 41, 177);
+  });
+
+  it('with no recoverable primary, says so and asks nothing of main on Confirm', async () => {
+    const reason = 'This run’s primary ticket cannot be recovered. Terminate the run and start it again.';
+    push('/repo', view(adopted({ ticket: null, problems: [reason], adopted: { recoverable: false, reason } })));
+    const d = dialog()!;
+    expect.soft(description(d)).toMatch(/cannot be recovered/);
+    button(d, 'Confirm').click();
+    await flush();
+    expect.soft(confirm).not.toHaveBeenCalled();
+    expect.soft(d.querySelector('[role="alert"]')?.textContent).toBe(reason);
   });
 });

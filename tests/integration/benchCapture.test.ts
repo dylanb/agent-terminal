@@ -1,3 +1,4 @@
+import { resolveAppLoopDefTiers } from '../../src/main/appLoopDefTiers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -68,7 +69,7 @@ function runFolder(inputs: Record<string, string> = { [TICKET_INPUT]: '180', sli
 }
 
 function capture(dir: string, fixtureDir: string, github: BenchGithub = createFakeBenchGithub()): Promise<BenchCaptureResult> {
-  return captureFixture({ workingFolder: dir, fixtureDir, appHome: roots.appHome, github });
+  return captureFixture({ tiers: resolveAppLoopDefTiers(roots.bundle, roots.configDir), workingFolder: dir, fixtureDir, appHome: roots.appHome, github });
 }
 
 /** The fake GitHub, running `meanwhile` when capture asks for the repository: after every check, before the write. */
@@ -209,6 +210,7 @@ describe('bench capture refusals', () => {
   it.each([
     ['has no value', {}],
     ['is `#180`', { [TICKET_INPUT]: '#180' }],
+    ['has a leading zero', { [TICKET_INPUT]: '0180' }],
     ['is `1e2`', { [TICKET_INPUT]: '1e2' }],
     ['is `0`', { [TICKET_INPUT]: '0' }],
     ['is an issue URL', { [TICKET_INPUT]: 'https://github.com/fake/repo/issues/180' }],

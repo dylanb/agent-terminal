@@ -1,3 +1,4 @@
+import { seedBundledStepLibrary } from '../e2e/fakeTools';
 // Real-git fixtures for the bench runner (#180): the invoking repository a capture or run starts from, a flow
 // installed the way the app reads it, the loop artifacts, and the symlink shapes the confinement refusals
 // meet. Every path comes from the app's own resolvers; state the app writes (flow-state, phase baseline) is
@@ -63,10 +64,12 @@ export function createBenchFixtureBuilder(): BenchFixtureBuilder {
       return { dir, commit: repos.commitAll(dir, 'fixture base') };
     },
     seedFlow(dir, id, flowYaml) {
+      seedBundledStepLibrary(dir);
       write(catalogEntryDefFile(dir, id), flowYaml);
       writeActiveFlow(dir, id);
     },
     seedGlobalFlow(dir, globalRoot, id, flowYaml) {
+      seedBundledStepLibrary(globalRoot);
       write(catalogEntryDefFile(globalRoot, id), flowYaml);
       writeActiveFlow(dir, id);
     },
